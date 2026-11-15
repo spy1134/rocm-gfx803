@@ -191,7 +191,7 @@ Open targets in recommended order, then the done ones.
 | LLM-1b | SDWA dot product losses (2-token decode) | 1-11% on 2-token decode | Open, minor |
 | LLM-13 | MoE generation: llama.cpp's own expert cache with a CPU share (b12191+) instead of the hot list | upstream's cache + CPU share gains 11-19% on stock llama.cpp, the hot list 27% on this stack | Measured, not adopted: the hot list stays |
 | LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Done: what is left is the CPU experts (~22 of 45 ms per token) |
-| LLM-15 | Qwen3.8 27B (dense) on an 8 GB card | about 8 GB of the 15.4 GiB Q4_K_M stays in system RAM and is read once per token, so generation is bound near 2.5-3 tok/s (estimate, not yet measured); the model ships MTP and DFlash draft heads, and llama.cpp b11232 has --spec-type draft-mtp and draft-dflash | Open, not measured |
+| LLM-15 | Qwen3.8 27B (dense) on an 8 GB card | about 8 GB of the 15.4 GiB Q4_K_M stays in system RAM and is read once per token: generation 2.87 tok/s, bound by the CPU's RAM reads; MTP with one drafted token 3.29 tok/s (+15%); prompt ~60 tok/s, bound by the fp32 SGEMM; GPU vs CPU KL divergence 0.0017 | Measured; MTP n=1 is the best setting, no code change |
 | LLM-12 | MoE generation: the hottest experts in VRAM instead of whole layers | Qwen3.6 35B-A3B through llama-server's fit, chat prompts: 31.5 -> 39.2 tok/s (async hand-off copies 139: 33.2; HIP graphs off: 33.8; hot experts 140/141); the hot set serves 50% of a chat's expert selections against 20% for whole layers | Done: the per-layer CPU hand-off and the CPU's remaining experts are what is left |
 | TRAIN-1 | fp16 LoRA training against fp32 | 2.87 -> 2.47 s/step, 5.8 -> 3.6 GB; without checkpointing 2.07 -> 1.73 s/step, 7.1 -> 4.9 GB | Done (fp16 is `gfx803-train`'s default) |
 | TRAIN-2 | fp16 LoRA training over a full-length run | checks `gfx803-train`'s default: same loss and images as fp32 over 1200 steps | Done |
@@ -1100,25 +1100,61 @@ to what DDR4-2800 delivers for the bytes they read.
 layers to one full-attention layer, head size 256, 24 query heads over 4
 K/V heads), the architecture of Qwen3.5/3.6 without the experts. Its Q4_K_M
 is 15.4 GiB, so on an 8 GB card about half its weights stay in system RAM,
-and every generated token reads all of them: at the 24-31 GB/s the MoE
-models measure for their CPU experts, about 8 GB per token bounds
-generation near 2.5-3 tok/s. That is an estimate from the MoE measurements,
-not yet measured on this model.
+and every generated token reads all of them.
 
-**Plan.**
-- Load it through llama-server's fit with a q8_0 cache and measure
-  generation and prompt speed at 2k and 16k tokens of context.
-- Speculative decoding: the model ships a multi-token-prediction head and a
-  DFlash draft model, and llama.cpp b11232 runs both (`--spec-type
-  draft-mtp`, `draft-dflash`). Verifying k drafted tokens reads the
-  weights once, so on a card bound by reading weights the gain is close to
-  the number of drafted tokens accepted per pass. Measure acceptance on
-  prose and code separately.
-- Correctness: KL divergence against the CPU backend over 2048-token chunks,
-  and the draft heads' output against generation without them (greedy, the
-  same text).
-- Profile a token (rocprof) for layers that fall off the gfx803 kernels, as
-  Gemma 4's head-512 layers did (LLM-14).
+**Measured** (unsloth UD-Q4_K_M, llama-server b11232 from the Ollama image,
+fit-sized offload, 32k context, q8_0 cache, 8 threads on a Ryzen 7 2700X with
+DDR4-2800; 200-token generations after 2k-token prompts):
+
+| setting | generation tok/s | prompt tok/s | draft acceptance |
+|---|---|---|---|
+| plain, `-t 8` | 2.87 | 61 | |
+| plain, `-t 16` | 0.94 | | |
+| MTP head, `--spec-draft-n-max 1` | 3.29 | 58 | 69% |
+| MTP head, n-max 2 | 2.82 | | 52% |
+| MTP head, n-max 3 | 2.21 | | 45% |
+| MTP head, n-max 3, draft on the GPU (`-ngld all -devd ROCm0`) | 2.28 | | 43% |
+| DFlash draft, n-max 3 (`-fitt 2560`) | 2.49 | | 46% |
+| plain, `--no-host` | 2.97 | 24 | |
+| MTP n-max 1, `--no-host` | 3.17 | 22 | 70% |
+
+- Generation is bound by the CPU half: a profiled token spends about 45 ms
+  of its ~350 ms on the GPU, and the rest reading the weights in system
+  RAM. Sixteen threads on the 8-core, 16-thread CPU run three times slower
+  than eight.
+- A batch of tokens costs more than one token here, which is what limits
+  speculative decoding. Two parallel requests (`-np 2`) give 2 tokens per
+  435 ms (1.25x the time of one token), four give 4 per 830 ms (2.4x): past
+  two tokens the CPU half stops being bound by memory and becomes bound by
+  compute. A verify pass of three drafted tokens therefore costs about three
+  plain tokens, and longer drafts lose. One drafted token at 69% acceptance
+  gains 15%.
+- Where the draft runs makes no difference (CPU or GPU at n-max 3: 2.21 vs
+  2.28). DFlash needs `-fitt 2560`: the default fit target leaves no room
+  for its draft model, and the server fails to pin its buffers and exits.
+- `--no-host` keeps the CPU weights out of the pinned host buffer, which
+  lets llama.cpp use its other CPU buffer types (the repacked AVX2 layouts):
+  generation gains 3.5%, but the prompt drops from 61 to 24 tok/s, most
+  likely because the prompt's matrix products no longer stream those
+  weights to the GPU from pinned memory. Not worth it.
+- The prompt is bound by the GPU's fp32 SGEMM: `gfx803_w2_kernel` takes
+  about 70% of a 2k-token prompt at about 65% of the card's fp32 peak, and
+  streaming the system-RAM weights to the card for each ubatch takes most
+  of the rest. The ceiling is near 80 tok/s; nothing cheap is left there.
+- Correctness: KL divergence against the CPU backend over two 2048-token
+  chunks is 0.0017 (same top token 97.8%, PPL 4.763 vs 4.758), and 0.0017
+  again with `-ub 2` (97.8%), the batch-2 path an MTP verify pass with one
+  drafted token uses. The MTP head's greedy text still drifts from plain
+  generation after tens to hundreds of words, into coherent alternatives,
+  which fits a batch of two rounding differently from a batch of one and
+  flipping a greedy choice between near-tied tokens.
+
+Recommended setting: `-t 8 --spec-type draft-mtp --spec-draft-n-max 1`
+with the MTP head (`-md mtp-Qwen3.8-27B-Q4_0.gguf`), on llama-server.
+
+**Open.**
+- Speed at 16k tokens of context.
+- MTP acceptance on code, measured separately from prose.
 - Quantization: a smaller quant keeps more layers on the card; measure the
   speed it buys against its KL divergence.
 
