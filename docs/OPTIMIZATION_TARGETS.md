@@ -1091,6 +1091,14 @@ layer), which ran after the CPU's experts, into the window where the GPU
 waits for them, as patch 112 does for Qwen's shared expert: 20.6 -> 22.0
 tok/s.
 
+Sampling on the GPU (`LLAMA_ARG_BACKEND_SAMPLING=1`, Ollama with the
+model's own sampler: temperature 1, top-k 64, top-p 0.95; ten 400-token
+chats, two interleaved rounds) gave 22.54 tok/s against 22.42, inside the
+1% the shipped image varies between rounds, with the same text. Only the
+top-k step moves to the GPU, the one that reads the whole 262k vocabulary;
+top-p stays on the CPU because the ROCm backend does not offer the ARGSORT
+it needs, and after top-k it sorts only 64 candidates. Not adopted.
+
 **Left.** The CPU experts themselves: about 22 ms of a 45 ms token, close
 to what DDR4-2800 delivers for the bytes they read.
 
