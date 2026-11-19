@@ -772,6 +772,17 @@ measurements and a reproduction. In short:
   layer for a 512-token batch at 16k keys. Gemma 4 26B-A4B prompts 220 ->
   305 tok/s at ~2,000 tokens, 74 -> 265 at 19,500; KL divergence against the
   CPU unchanged.
+- **148-moe-expert-f32-gemm-q5_0-q8_0.patch**: 118's grouped fp32 GEMM took
+  only Q4_K and Q6_K experts, so Gemma 4's down experts (Q8_0 and Q5_0, K =
+  704) stayed on mmq at 0.6-1.0 TFLOPS. It now takes both types: one block
+  is one 32-value stage, each weight dequantizes to exactly the CPU's value
+  with one v_cvt_f32_ubyteN and one v_mad_f32, and the shape check asks for
+  K to be a multiple of the block size. A down call at 512 tokens 15.7 ->
+  5.3 ms (Q5_0), 26.5 -> 5.2 ms (Q8_0). Gemma 4 26B-A4B prompts 299-307 ->
+  368-383 tok/s at ~2,000 tokens, 282-293 -> 362-365 at 8,000; generation
+  unchanged; mean KL divergence against the CPU 0.379 -> 0.404 (8 x 512),
+  inside the error bars, with activations now in fp32 where mmq and the CPU
+  round them to 8 bits.
 - **113-116: fewer dispatches per generated token.** On gfx803 every GPU
   dispatch costs about 4.3 us of command-processor time however small the
   kernel, and a Qwen3.6 35B-A3B token issues about 1,425 of them. Four

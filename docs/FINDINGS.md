@@ -124,6 +124,7 @@ run with wrong numbers, not a crash. "It runs" was never taken as evidence.
 | MoE generation: Gemma 4's dense MLP waits for the CPU experts | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/146-*` |
 | MoE generation: ~1,425 GPU dispatches per token at ~4.3 us each | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp/113-*` to `116-*` |
 | MoE prompts: the DeltaNet recurrence spends a wave per state column (26% of a Qwen3.6 prompt batch) | Faster (all GPUs; prompts +26%) | 9 | `patches/ollama/llama-cpp/117-*` |
+| MoE prompts: expert matmuls on emulated int8 (mmq) | Faster (grouped fp32 GEMM: Q4_K and Q6_K +21%, Gemma 4's Q5_0/Q8_0 down experts +20-28%) | 9 | `patches/ollama/llama-cpp/118-*`, `148-*` |
 | Ollama rejects argument-less tools | Fixed (all GPUs) | 9 | `patches/ollama/ollama/` |
 | llama.cpp reserves a vision projector's memory on the wrong device | Fixed (all GPUs) | 9 | `patches/ollama/llama-cpp-server/` |
 | Ollama keeps stale free-memory figures on slow-starting GPUs | Fixed (all GPUs) | 9 | `patches/ollama/ollama/` |
@@ -1782,7 +1783,10 @@ multiplying in fp32 (v_mac_f32, one per lane per clock) is faster and also more
 accurate, because the activations are no longer rounded to 8 bits: patch 118
 does that for prompt batches as one grouped GEMM per call, 1.56-2.65x per call,
 pp2048 450 -> 547 tok/s, mean KL divergence against CPU logits 0.0097 against
-mmq's 0.0107. Chips with a native dot instruction keep mmq.
+mmq's 0.0107. Patch 148 adds Q5_0 and Q8_0, the types of Gemma 4 26B-A4B's
+down experts, which had stayed on mmq at 0.6-1.0 TFLOPS: Gemma 4 prompts
++20-28% (299-307 -> 368-383 tok/s at ~2,000 tokens). Chips with a native
+dot instruction keep mmq.
 
 Each patch header in `patches/ollama/` has the full measurements and
 a reproduction.

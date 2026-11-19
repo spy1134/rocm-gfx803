@@ -1,0 +1,217 @@
+llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+118): patch 118's grouped fp32 GEMM also takes MoE experts in Q5_0 and
+Q8_0, which Gemma 4 26B-A4B uses for its down projections.
+gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4), as 118.
+
+WHY
+---
+Gemma 4 26B-A4B Q4_K_M (128 experts, 8 per token, expert ffn 704, hidden
+2816) stores its expert gate/up weights in Q4_K and its expert down
+weights in Q8_0 (14 layers) and Q5_0 (16 layers). Patch 118 takes only
+Q4_K and Q6_K with K a multiple of 256, so the down projections of every
+prompt batch stayed on mmq, which on gfx803 builds each int8 dot product
+from about three instructions. rocprof of a 2,000- and an 8,000-token
+prompt (llama-server, 512-token batches, experts in system RAM): of 24.2 s
+of kernel time, the Q4_K gate/up matmuls on 118's kernel took 5.3 s, the
+Q8_0 and Q5_0 down matmuls on mmq 6.3 s and 5.2 s, although the down
+projection does half of gate/up's work. At 512 tokens test-backend-ops
+times a Q5_0 down call at 15.7 ms (1.03 TFLOPS) and a Q8_0 call at 26.5 ms
+(0.61 TFLOPS), against 10.5 ms (3.1 TFLOPS) for the twice as large Q4_K
+gate/up call.
+
+WHAT
+----
+Two more weight types for mmid_f32_gemm, and the shape check asks for K
+to be a multiple of the type's block size instead of 256. A Q5_0 or Q8_0
+block holds exactly the 32 K values of one LDS stage, so a stage reads one
+block per row: the two threads of a row take values 0-15 and 16-31.
+- Q8_0: the fp16 scale and 16 int8 values (one 16-byte load).
+- Q5_0: the fp16 scale, the 32 fifth bits and the 16 nibble bytes; the
+  thread's 16 fifth bits go to bit 4 of each byte with one 24-bit multiply
+  and a mask per four values.
+Both write a value as (q + bias)*d + (-bias*d) with q + bias an unsigned
+byte (bias 128 for Q8_0, by flipping the sign bit, and 16 for Q5_0), so
+the dequantization stays one v_cvt_f32_ubyteN and one v_mad_f32 per value,
+as for the K-quants. An integer of at most 8 bits times an fp16 scale and
+the sum both fit in 19 significant bits, so the non-fused v_mad_f32
+rounds nothing and every weight equals ggml's CPU dequantization.
+block_q5_0 is 22 bytes and block_q8_0 34, so half of the loads start 2
+bytes off a 4-byte boundary, as with block_q6_K in 118.
+
+Both kernels use 110 (Q5_0) and 108 (Q8_0) VGPRs, no scratch and the same
+24 KB of shared memory as 118's: two blocks, two waves per SIMD, per CU.
+
+Measured on an RX 590. test-backend-ops MUL_MAT_ID passes 974 of 974
+cases against the CPU backend, including cases added for the check:
+Gemma 4's down shape (128 experts, 8 used, 2816 x 704) at 300, 512 and
+2048 tokens in Q5_0 and Q8_0, K of 32, 96 and 704, broadcast src1, and
+token counts per expert of 64-129 on 4 experts, which give last tiles of
+1, 15, 16, 17, 32 and 33 tokens (the split-K cases) for Q5_0, Q8_0 and
+Q4_K. Op time at Gemma 4's down shape against mmq: Q5_0 15.7 -> 5.3 ms at
+512 tokens and 37.8 -> 14.0 ms at 2048, Q8_0 26.5 -> 5.2 ms and 37.3 ->
+13.9 ms; the Q4_K gate/up call is unchanged (10.5 ms).
+
+Gemma 4 26B-A4B heretic-ara Q4_K_M through the image's llama-server (fit-
+sized offload with experts in system RAM, 32k context, q8_0 KV cache,
+512-token batches), two rounds alternating with and without the patch:
+prompts of 1,977 tokens 299 / 307 -> 383 / 368 tok/s, of 8,005 tokens
+282 / 293 -> 362 / 365 tok/s; generation 20.84 -> 20.85 tok/s.
+
+Numerics: not bit-identical to mmq, which rounds the activations to 8
+bits; this kernel keeps them in fp32 with exact weights. Against
+CPU-computed logits (llama-perplexity, q8_0 KV cache, prompt batches of
+512): 8 chunks of 512 tokens mean KLD 0.379 with mmq and 0.404 with this
+patch (+- 0.03 each), 2 chunks of 2048 tokens 0.339 and 0.350; same top
+token 82.3 / 81.3% and 83.1 / 82.5%. The CPU backend also rounds the
+activations of Q5_0 and Q8_0 matmuls to 8 bits (its vec_dot type is
+Q8_0), so mmq shares its rounding; the shift is a tenth of the 0.36 by
+which the CPU's own repacked and plain code paths differ on this model.
+Greedy chat answers over a 2,000-token passage differ in wording from
+mmq's and state the same facts.
+
+diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
+index db6ea75..7b44884 100644
+--- a/ggml/src/ggml-cuda/mmid-f32.cuh
++++ b/ggml/src/ggml-cuda/mmid-f32.cuh
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-// Grouped fp32 GEMM for MUL_MAT_ID prompt batches with Q4_K or Q6_K experts on
++// Grouped fp32 GEMM for MUL_MAT_ID prompt batches with Q4_K, Q6_K, Q5_0 or Q8_0 experts on
+ // GCN4 (gfx803 class), which has no int8 dot instruction for mmq.
+ 
+ #include "common.cuh"
+@@ -8,7 +8,7 @@
+ 
+ #define MMID_F32_BM 128 // weight rows (dst columns) per tile
+ #define MMID_F32_NW 4   // waves per block, 16 tokens each
+-#define MMID_F32_KT 32  // K values per LDS stage: one Q4_K sub-block, one Q6_K scale pair
++#define MMID_F32_KT 32  // K values per LDS stage: one Q4_K sub-block, one Q6_K scale pair, one Q5_0 or Q8_0 block
+ 
+ // Below this many tokens per expert on average most tiles hold one partly
+ // filled wave of 16 tokens, so the dequantization, done once per tile, is
+@@ -79,8 +79,9 @@ static __device__ __forceinline__ void mmid_f32_put4(float * v, const int i, con
+ // The weight operand of one stage for one thread: VPT consecutive K values of
+ // one row, starting at value VPT*part of the 32-value stage. load() issues the
+ // global loads; dequant() runs after the stage's multiply-adds, when they have
+-// arrived. A stage is one Q4_K sub-block, or one Q6_K group with two 16-value
+-// scales, so the scale selection is uniform across the block.
++// arrived. A stage is one Q4_K sub-block, one Q6_K group with two 16-value
++// scales, or one Q5_0 or Q8_0 block, so the scale selection is uniform across
++// the block.
+ template <ggml_type type, int VPT> struct mmid_f32_wq;
+ 
+ template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q4_K, VPT> {
+@@ -173,6 +174,78 @@ template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q6_K, VPT> {
+     }
+ };
+ 
++// Q5_0 and Q8_0 values are small integers q times an fp16 scale d. Both write
++// them as (q + bias)*d + (-bias*d) with q + bias unsigned, which keeps one
++// v_cvt_f32_ubyteN and one v_mad_f32 per value as for the K-quants. Every
++// product and the sum fit in 19 significant bits, so the non-fused
++// multiply-add rounds nothing and each value equals ggml's CPU dequantization.
++// block_q5_0 is 22 bytes and block_q8_0 34, so their loads sit 2 bytes off a
++// 4-byte boundary as often as not, like block_q6_K's.
++template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q5_0, VPT> {
++    static constexpr int NQ = VPT/16;
++    static_assert(NQ == 1, "a thread holds one half of the block: values 0-15 or 16-31");
++    uint4    qs; // the low nibbles are values 0-15, the high nibbles values 16-31
++    uint32_t qh; // bit j is the fifth bit of value j
++    uint32_t d;
++
++    __device__ __forceinline__ void load(const char * xr, const int k0, const int part) {
++        GGML_UNUSED(part);
++        const char * b = xr + (k0/QK5_0)*sizeof(block_q5_0);
++        d  = *(const uint16_t *) b;
++        qh = *(const uint32_t *) (b + 2);
++        qs = *(const uint4 *) (b + 6);
++    }
++
++    __device__ __forceinline__ void dequant(const int k0, const int part, const uint32_t m4, const uint32_t m2, float v[VPT]) const {
++        GGML_UNUSED(k0);
++        GGML_UNUSED(m2);
++        const int      sh = 4*part;
++        const uint32_t h  = qh >> (16*part);
++        const float    s  = mmid_f32_half(d);
++        const float    c  = -16.0f*s;
++        // Four bits b0-b3 to bit 4 of bytes 0-3: the multiplier puts bit i at
++        // 7i past its place, and those positions never collide or carry.
++        auto hi = [&](const int i) { return ((((h >> (4*i)) & 0xF)*0x00204081u) & 0x01010101u) << 4; };
++        mmid_f32_put4(v, 0, ((qs.x >> sh) & m4) | hi(0), s, c);
++        mmid_f32_put4(v, 1, ((qs.y >> sh) & m4) | hi(1), s, c);
++        mmid_f32_put4(v, 2, ((qs.z >> sh) & m4) | hi(2), s, c);
++        mmid_f32_put4(v, 3, ((qs.w >> sh) & m4) | hi(3), s, c);
++    }
++};
++
++template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q8_0, VPT> {
++    static constexpr int NQ = VPT/16;
++    uint4    qs[NQ];
++    uint32_t d;
++
++    __device__ __forceinline__ void load(const char * xr, const int k0, const int part) {
++        const char * b = xr + (k0/QK8_0)*sizeof(block_q8_0);
++        d = *(const uint16_t *) b;
++#pragma unroll
++        for (int i = 0; i < NQ; ++i) {
++            qs[i] = *(const uint4 *) (b + 2 + VPT*part + 16*i);
++        }
++    }
++
++    __device__ __forceinline__ void dequant(const int k0, const int part, const uint32_t m4, const uint32_t m2, float v[VPT]) const {
++        GGML_UNUSED(k0);
++        GGML_UNUSED(part);
++        GGML_UNUSED(m4);
++        GGML_UNUSED(m2);
++        const float s = mmid_f32_half(d);
++        const float c = -128.0f*s;
++        // Flipping the sign bit maps int8 q to the unsigned byte q + 128.
++        const uint32_t flip = mmid_f32_opaque(0x80808080);
++#pragma unroll
++        for (int i = 0; i < NQ; ++i) {
++            mmid_f32_put4(v, 4*i + 0, qs[i].x ^ flip, s, c);
++            mmid_f32_put4(v, 4*i + 1, qs[i].y ^ flip, s, c);
++            mmid_f32_put4(v, 4*i + 2, qs[i].z ^ flip, s, c);
++            mmid_f32_put4(v, 4*i + 3, qs[i].w ^ flip, s, c);
++        }
++    }
++};
++
+ // dst[ids_dst[j], mt*BM + r] = sum_k W_e[r, k] * src1[ids_src1[j], k] for the
+ // tokens j of one tile entry. A block of NW waves computes 128 weight rows x
+ // 16*NW tokens. A wave takes one group of 16 tokens for all 128 rows, each
+@@ -365,8 +438,10 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+         return false;
+     }
+ 
+-    const bool supported = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
+-        nb00 == ggml_type_size(src0->type) && ne00 % QK_K == 0 && ne01 % MMID_F32_BM == 0 &&
++    const bool type_ok = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K ||
++        src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q8_0;
++    const bool supported = type_ok && nb00 == ggml_type_size(src0->type) &&
++        ne00 % ggml_blck_size(src0->type) == 0 && ne01 % MMID_F32_BM == 0 &&
+         ne03 == 1 && ne13 == 1 && ne1 == n_expert_used && ids->nb[0] == sizeof(int32_t) &&
+         src1->type == GGML_TYPE_F32 && nb10 == sizeof(float) && nb11 % 16 == 0 && nb12 % nb11 == 0 &&
+         (uintptr_t) src1->data % 16 == 0 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+@@ -407,12 +482,15 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+     const char * y = (const char *) src1->data;
+     float      * d = (float *) dst->data;
+     const int64_t s1 = nb1 / sizeof(float);
+-    if (src0->type == GGML_TYPE_Q4_K) {
+-        mmid_f32_gemm<GGML_TYPE_Q4_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
+-            ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
+-    } else {
+-        mmid_f32_gemm<GGML_TYPE_Q6_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
++    auto launch = [&](auto kernel) {
++        kernel<<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
+             ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
++    };
++    switch (src0->type) {
++        case GGML_TYPE_Q4_K: launch(mmid_f32_gemm<GGML_TYPE_Q4_K>); break;
++        case GGML_TYPE_Q6_K: launch(mmid_f32_gemm<GGML_TYPE_Q6_K>); break;
++        case GGML_TYPE_Q5_0: launch(mmid_f32_gemm<GGML_TYPE_Q5_0>); break;
++        default:             launch(mmid_f32_gemm<GGML_TYPE_Q8_0>); break;
+     }
+     CUDA_CHECK(cudaGetLastError());
+     return true;
