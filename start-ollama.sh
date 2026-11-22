@@ -19,6 +19,9 @@
 #               reload costs tens of seconds to minutes for the large models
 # OLLAMA_FLASH_ATTENTION, OLLAMA_CONTEXT_LENGTH, OLLAMA_DEBUG
 #               passed to the server when set
+# OLLAMA_NUM_PARALLEL  requests a loaded model serves at once, each with its
+#               own cache of num_ctx tokens (the context's VRAM grows with it);
+#               2 lets an agent and its action reviewer keep separate caches
 # GFX803_OLLAMA_HEADROOM_MIB  VRAM kept free for the desktop beyond what it
 #               uses when the server starts (default 512); the card's in-use
 #               VRAM is read at start, so start the server with your usual
@@ -98,7 +101,7 @@ if ! running; then
       break
     done
   fi
-  for v in OLLAMA_KV_CACHE_TYPE OLLAMA_FLASH_ATTENTION OLLAMA_CONTEXT_LENGTH OLLAMA_KEEP_ALIVE OLLAMA_DEBUG LLAMA_ARG_FIT_TARGET; do
+  for v in OLLAMA_KV_CACHE_TYPE OLLAMA_FLASH_ATTENTION OLLAMA_CONTEXT_LENGTH OLLAMA_KEEP_ALIVE OLLAMA_DEBUG OLLAMA_NUM_PARALLEL LLAMA_ARG_FIT_TARGET; do
     [ -n "${!v:-}" ] && GFX803_ARGS+=(-e "$v")
   done
   home=/home/gfx803
