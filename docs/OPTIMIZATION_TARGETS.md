@@ -190,7 +190,7 @@ Open targets in recommended order, then the done ones.
 | LLM-3 | mmvq vs mmq for 9-16 tokens | speculative/parallel decoding | Open |
 | LLM-1b | SDWA dot product losses (2-token decode) | 1-11% on 2-token decode | Open, minor |
 | LLM-13 | MoE generation: llama.cpp's own expert cache with a CPU share (b12191+) instead of the hot list | upstream's cache + CPU share gains 11-19% on stock llama.cpp, the hot list 27% on this stack | Measured, not adopted: the hot list stays |
-| LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Generation done: what is left is the CPU experts (~22 of 45 ms per token). Prompts: patch 148 (Q5_0/Q8_0 down experts on 118's grouped GEMM) +20-28%, then `num_batch 1024` +11% (generation -3%); left: the expert copies, head-512 attention at long context |
+| LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Generation (48 ms token at 64k, profiled): CPU experts 20 ms, kernels 17, dispatch gaps 6, hand-offs 3.4. Prompts: patch 148 (Q5_0/Q8_0 down experts on 118's grouped GEMM) +20-28%, then `num_batch 1024` +11% (generation -3%); left: the expert copies, head-512 attention at long context |
 | LLM-15 | Qwen3.8 27B (dense) on an 8 GB card | about 8 GB of the 15.4 GiB Q4_K_M stays in system RAM and is read once per token: generation 2.87 tok/s, bound by the CPU's RAM reads; MTP with one drafted token 3.29 tok/s (+15%); prompt ~60 tok/s, bound by the fp32 SGEMM; GPU vs CPU KL divergence 0.0017 | Measured; MTP n=1 is the best setting, no code change |
 | LLM-12 | MoE generation: the hottest experts in VRAM instead of whole layers | Qwen3.6 35B-A3B through llama-server's fit, chat prompts: 31.5 -> 39.2 tok/s (async hand-off copies 139: 33.2; HIP graphs off: 33.8; hot experts 140/141); the hot set serves 50% of a chat's expert selections against 20% for whole layers | Done: the per-layer CPU hand-off and the CPU's remaining experts are what is left |
 | TRAIN-1 | fp16 LoRA training against fp32 | 2.87 -> 2.47 s/step, 5.8 -> 3.6 GB; without checkpointing 2.07 -> 1.73 s/step, 7.1 -> 4.9 GB | Done (fp16 is `gfx803-train`'s default) |
@@ -1097,15 +1097,44 @@ top-k step moves to the GPU, the one that reads the whole 262k vocabulary;
 top-p stays on the CPU because the ROCm backend does not offer the ARGSORT
 it needs, and after top-k it sorts only 64 candidates. Not adopted.
 
-**Left.** The CPU experts themselves: about 22 ms of a 45 ms token, close
-to what DDR4-2800 delivers for the bytes they read.
+**Where a generated token goes.** rocprof --hip-trace of llama-server as
+Ollama runs the 64k Modelfile (64k context, `-b`/`-ub` 1024, fit-sized,
+KDE running): 96 greedy tokens after a 297-token prompt, 21.2 tok/s under
+the profiler, 48.0 ms per token. About 24 of the 30 layers run their
+experts on the CPU (one GPU idle gap of 0.3-1.5 ms per such layer).
+
+| Part | ms/token | What it is |
+| --- | --- | --- |
+| CPU experts, not hidden | 20.1 | the host thread computing while the GPU waits (~0.84 ms per layer; patch 146's dense MLP runs under the rest) |
+| GPU kernels | 16.9 | 1,051 dispatches; median 6.6 us, 75% under 10 us |
+| Gaps between back-to-back kernels | 6.0 | ~1,000 per token, median 5.4 us: the dispatch cost FINDINGS section 4 measures (4.1 us for an empty kernel, with the vector-L1 invalidate that correctness needs) |
+| Hand-off after each CPU layer | 3.4 | ~145 us from the CPU's last expert to the next kernel: an event and a stream synchronize, a 512-byte copy and its own synchronize, the expert output copy, an event record, the launch |
+| Token boundary and the rest | 1.6 | logits copy, sampling, the next token's first launches |
+
+The kernels by count: `mul_mat_vec_q` 131 per token (8.1 ms), the grouped
+`mul_mat_vec_q_group` 30 (2.3 ms), flash-attention decode 30 (1.3 ms), then
+small kernels: RMS norms 271 (1.9 ms), `quantize_q8_1` 132 (0.4 ms), the
+K/V Hadamard rotation (`fwht_*`) 120 (0.6 ms), broadcasts 89 (0.4 ms).
+HIP graphs stay off (Dockerfile-Ollama): a replayed graph starts later after
+each CPU hand-off, and the dispatch cost inside a replayed graph is the same.
+
+**Left.** The CPU experts: close to what DDR4-2800 delivers for the bytes
+they read; fewer bytes (a smaller down-projection type for the Q8_0
+layers) or more experts in VRAM. Then the dispatch count (fusing the small
+kernels of each layer) and the hand-off chain (its stream synchronize
+waits on a stream that is already idle, and the 512-byte copy gets a
+synchronize of its own).
 
 **Prompts.** rocprof of a 258-, a 1,977- and an 8,005-token prompt through
 llama-server (512-token batches, fit-sized offload, 32k context; 258 and
 290 tok/s for the two long prompts under the profiler, against 303 and 297
-without it): 37.9 s of wall time, 24.2 s of kernels, 10.8 s of barrier
-packets on the compute queue, 19.9 s of host-to-device expert copies beside
-them. The expert matmuls split by weight type:
+without it): 37.9 s of wall time, 24.2 s of kernels and 19.9 s of
+host-to-device expert copies beside them. The trace also records 10.8 s of
+barrier packets (each `hipStreamWaitEvent` on the copy stream's expert
+upload), but that time is not a wait: the same compute queue runs kernels
+through 93% of it, and the next kernel starts a median 0.5 ms after a
+barrier begins. A second trace placed every barrier's start 4 hours before
+the run began. rocprof's barrier times on this stack are not usable. The expert matmuls split by weight type:
 
 | Expert matmul | Kernel | Time | Per layer and batch |
 | --- | --- | --- | --- |
@@ -1144,9 +1173,8 @@ Gemma 4 Modelfile sets `num_batch 1024`; the 32k one, used for prose,
 where generation dominates, keeps 512.
 
 **Left for prompts.** The expert copies (19.9 s in the trace) are now
-longer than the kernels that hide them. What the barrier packets wait for
-is not yet attributed: they do not end with the expert copies. At long
-context, prompt attention at head size 512 (patch 145, ~2.1 TFLOPS).
+longer than the kernels that hide them. At long context, prompt attention
+at head size 512 (patch 145, ~2.1 TFLOPS).
 
 ### LLM-15: Qwen3.8 27B, a dense model larger than the card
 
