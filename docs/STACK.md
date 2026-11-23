@@ -593,6 +593,14 @@ measurements and a reproduction. In short:
   router through 112's hook, with the experts' input norm placed before the
   router. Gemma 4 26B-A4B generation 20.6 -> 22.0 tok/s, the same text and
   KL divergence.
+- **149-moe-expert-scales-in-vram.patch**: the patterns that move a layer's
+  experts to system RAM (llama.cpp's fit, `--cpu-moe`, `--n-cpu-moe`) also
+  matched the experts' per-expert output scales, which the GPU applies after
+  the CPU's experts, so every such layer uploaded its scale again with a
+  blocking copy. The patterns now leave the `.scale` tensors on the device.
+  Gemma 4 26B-A4B generation 22.0 -> 22.6 tok/s at a 64k context, the same
+  text and KL divergence. It changes `common/` (libllama-common), which
+  only the CPU build installs, so it sits with the scheduler patches.
 - **126-moe-prefetch-slots.patch**: 108's prefetch kept two device slots, so
   the copy of an expert split could only start once the split two back had
   finished; with the copies already at the PCIe link's limit (13.3 GB/s) and

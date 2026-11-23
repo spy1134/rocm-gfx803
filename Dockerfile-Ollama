@@ -81,6 +81,10 @@ RUN cmake -S llama/server --preset cpu \
     && { grep -q "moe_expand_after_weights = cur_mlp" \
              build/llama-server-cpu/_deps/llama_cpp-src/src/models/gemma4.cpp \
          || { echo "146-gemma4-dense-mlp-overlap.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF 'exps(?!\\.scale)' \
+             build/llama-server-cpu/_deps/llama_cpp-src/common/common.h \
+         && [ "$(grep -cF 'exps(?!\\.scale)' build/llama-server-cpu/_deps/llama_cpp-src/common/fit.cpp)" = 2 ] \
+         || { echo "149-moe-expert-scales-in-vram.patch was not applied" >&2; exit 1; }; } \
     && cmake --build build/llama-server-cpu --parallel "$(nproc)" \
     && cmake --install build/llama-server-cpu --component llama-server --strip \
     && { grep -q GGML_SCHED_EXPERT_PREFETCH dist/lib/ollama/libggml-base.so.0.* \
@@ -90,6 +94,8 @@ RUN cmake -S llama/server --preset cpu \
          || { echo "the installed libggml-base.so lacks the scheduler patches" >&2; exit 1; }; } \
     && { grep -q "hot experts of" dist/lib/ollama/libllama.so.0.* \
          || { echo "the installed libllama.so lacks 140-moe-hot-experts.patch" >&2; exit 1; }; } \
+    && { grep -qF 'exps(?!' dist/lib/ollama/libllama-common.so.0.* \
+         || { echo "the installed libllama-common.so lacks 149-moe-expert-scales-in-vram.patch" >&2; exit 1; }; } \
     && install -m 755 build/llama-server-cpu/bin/llama-imatrix dist/lib/ollama/
 
 # Ollama applies every *.patch under llama/compat to the llama.cpp source it

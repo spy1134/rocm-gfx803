@@ -122,6 +122,7 @@ run with wrong numbers, not a crash. "It runs" was never taken as evidence.
 | GPU resets: `ring sdma0 timeout` with SDMA copies on | Fixed in the image (trigger removed): a kernel waiting for scratch, the page-table update that maps it, and a user SDMA queue polling for a kernel behind it deadlock engine 0 once a second process tips page-table jobs onto that engine; CLR now waits for dependencies on the CPU (prompt speed unchanged). The engine's behaviour remains | 3 | `ROC_CPU_WAIT_FOR_SIGNAL=1` in Dockerfile-Ollama |
 | MoE generation: the GPU idles during the CPU experts, the shared expert waits for them | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/112-*` |
 | MoE generation: Gemma 4's dense MLP waits for the CPU experts | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/146-*` |
+| MoE generation: per-expert scales placed in system RAM with the experts, uploaded on every layer | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/149-*` |
 | MoE generation: ~1,425 GPU dispatches per token at ~4.3 us each | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp/113-*` to `116-*` |
 | MoE prompts: the DeltaNet recurrence spends a wave per state column (26% of a Qwen3.6 prompt batch) | Faster (all GPUs; prompts +26%) | 9 | `patches/ollama/llama-cpp/117-*` |
 | MoE prompts: expert matmuls on emulated int8 (mmq) | Faster (grouped fp32 GEMM: Q4_K and Q6_K +21%, Gemma 4's Q5_0/Q8_0 down experts +20-28%) | 9 | `patches/ollama/llama-cpp/118-*`, `148-*` |
@@ -1625,6 +1626,21 @@ bullets are the original findings (patches 100-105); the rest build on them.
   26B-A4B generation 20.6 -> 22.0 tok/s, the waits on the CPU 26.2 -> 21.9
   ms per token, the same greedy text and the same KL divergence against the CPU
   to every printed digit.
+- **Gemma 4's per-expert scales were uploaded on every layer.** Gemma 4
+  scales each expert's output by a per-expert factor
+  (`blk.N.ffn_down_exps.scale`, 128 floats), applied on the GPU right after
+  the CPU's experts. llama.cpp moves a layer's experts to system RAM with
+  the pattern `\.ffn_(up|down|gate_up|gate)_(ch|)exps`, and the loader
+  matches overrides with `std::regex_search`, so the scale went to RAM as
+  well. The GPU split after the CPU's experts then read a host weight, which
+  the scheduler copies blocking: a stream synchronization, the 512-byte
+  upload on another stream and its synchronization, about 66 us on each of
+  the ~24 layers whose experts sit in RAM at a 64k context. Patch 149 ends
+  the patterns with `(?!\.scale)`: the hand-off from the CPU's last expert
+  to the next GPU kernel 145 -> 79 us, Gemma 4 26B-A4B generation 22.0 ->
+  22.6 tok/s, the same greedy text and KL divergence against the CPU to
+  every printed digit (0.350355 at 2 x 2048, 0.457802 at 8 x 512 one-token
+  batches). Qwen3.6 35B-A3B has no such tensors; its text is unchanged.
 - **Every dispatch costs ~4.3 us on gfx803, and a MoE token issued ~1,425.**
   The command processor needs ~2.65 us per kernel launch, plus 1.65 us for
   the vector-L1 invalidate slot (section 4), however small the kernel; a
