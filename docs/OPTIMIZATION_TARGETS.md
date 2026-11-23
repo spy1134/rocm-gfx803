@@ -1132,6 +1132,28 @@ they read; fewer bytes (a smaller down-projection type for the Q8_0
 layers) or more experts in VRAM. Then the dispatch count (fusing the small
 kernels of each layer).
 
+**Speculative decoding with Google's MTP drafter** (`gemma-4-26B-A4B-it-assistant`,
+Q4_K_M, 325 MB, `--spec-type draft-mtp --spec-draft-n-max 1`) does not pay
+for general use. A 2-token verify costs about 1.8 times one token, because
+the CPU experts read the experts of both tokens, so it breaks even at about
+80% of drafts accepted. Eleven assistant chats (explanation, how-to,
+summary, email edit, JSON extraction, tool call, two coding tasks,
+comparison, trip plan, casual chat; 64k context, `-b`/`-ub` 1024, the
+Modelfile's sampling at temperature 1, two rounds): 23.7 -> 24.2 tok/s
+with thinking on (80% accepted), 23.9 -> 24.4 with it off (78%). Per chat
+the gain follows how predictable the text is: JSON +16% and a tool call +13%
+(100% accepted), code +8-10% (87-91%), a trip plan -7% (60%) and casual chat
+-3% (69%). Greedy decoding, GPU draft sampling (`--spec-draft-backend-sampling`,
+which Ollama passes) and a Q8_0 drafter change none of this, and
+`--spec-draft-n-max 2` loses. Placing the drafter's token embeddings on the
+GPU (`-otd token_embd\.weight=ROCm0`) makes no difference here. KLD against
+the CPU at the verify batch sizes matches `-ub 1` (8 x 512: 0.429 at `-ub 2`,
+0.444 at `-ub 3`, 0.458 at `-ub 1`). `--fit` does not count the drafter:
+llama.cpp cannot create a Gemma4Assistant context without the target's
+(`requires ctx_other`), and `common_params_fit_impl` then fits the main model
+alone, which filled the card to 8051 of 8192 MiB. The drafter runs above
+reserved its memory with `-fitt 1900`.
+
 **Prompts.** rocprof of a 258-, a 1,977- and an 8,005-token prompt through
 llama-server (512-token batches, fit-sized offload, 32k context; 258 and
 290 tok/s for the two long prompts under the profiler, against 303 and 297
