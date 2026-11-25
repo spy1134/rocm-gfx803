@@ -1641,6 +1641,22 @@ bullets are the original findings (patches 100-105); the rest build on them.
   22.6 tok/s, the same greedy text and KL divergence against the CPU to
   every printed digit (0.350355 at 2 x 2048, 0.457802 at 8 x 512 one-token
   batches). Qwen3.6 35B-A3B has no such tensors; its text is unchanged.
+- **A hot-expert list made Gemma 4 slower, because its hot path never ran.**
+  Patch 140 takes the hot path only for layers without expert biases or
+  scales: each side gets the selected ids rewritten (slot numbers on the
+  device, -1 for the other side's experts), and a scale looked up by those
+  ids would be the wrong one. Every Gemma 4 layer has a per-expert output
+  scale, so with a list the fit moved all 30 layers' experts to RAM and
+  filled the VRAM with copies nothing read: 21.3 tok/s against 22.6 without
+  a list. Patch 150 computes both sides without the scale and applies it
+  once, by the selected ids, after the two outputs are added (every row is
+  zero on one side). Gemma 4 26B-A4B at a 64k context, assistant chats:
+  22.2 -> 24.7 tok/s with 1.7 GB of hot experts beside KDE, 24.9 -> 29.5
+  with 3.0 GB on a desktop that holds 30 MiB; fiction 24.2 -> 31.3. KL
+  divergence against the CPU on chat-format text 0.0137 without a list,
+  0.0105 with one. The hot budget follows the VRAM free at load, and a few
+  MiB change the hot set and the greedy text; with `--moe-hot-mib` fixed,
+  two starts write the same text. Qwen3.6 35B-A3B's text is unchanged.
 - **Every dispatch costs ~4.3 us on gfx803, and a MoE token issued ~1,425.**
   The command processor needs ~2.65 us per kernel launch, plus 1.65 us for
   the vector-L1 invalidate slot (section 4), however small the kernel; a

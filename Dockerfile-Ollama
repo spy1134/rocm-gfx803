@@ -85,6 +85,9 @@ RUN cmake -S llama/server --preset cpu \
              build/llama-server-cpu/_deps/llama_cpp-src/common/common.h \
          && [ "$(grep -cF 'exps(?!\\.scale)' build/llama-server-cpu/_deps/llama_cpp-src/common/fit.cpp)" = 2 ] \
          || { echo "149-moe-expert-scales-in-vram.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF 'moe_hot->down, nullptr, ids_hot' \
+             build/llama-server-cpu/_deps/llama_cpp-src/src/llama-graph.cpp \
+         || { echo "150-moe-hot-expert-scales.patch was not applied" >&2; exit 1; }; } \
     && cmake --build build/llama-server-cpu --parallel "$(nproc)" \
     && cmake --install build/llama-server-cpu --component llama-server --strip \
     && { grep -q GGML_SCHED_EXPERT_PREFETCH dist/lib/ollama/libggml-base.so.0.* \

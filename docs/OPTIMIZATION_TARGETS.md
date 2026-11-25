@@ -190,7 +190,7 @@ Open targets in recommended order, then the done ones.
 | LLM-3 | mmvq vs mmq for 9-16 tokens | speculative/parallel decoding | Open |
 | LLM-1b | SDWA dot product losses (2-token decode) | 1-11% on 2-token decode | Open, minor |
 | LLM-13 | MoE generation: llama.cpp's own expert cache with a CPU share (b12191+) instead of the hot list | upstream's cache + CPU share gains 11-19% on stock llama.cpp, the hot list 27% on this stack | Measured, not adopted: the hot list stays |
-| LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Generation (48 ms token at 64k, profiled): CPU experts 20 ms, kernels 17, dispatch gaps 6, hand-offs 3.4; patch 149 (expert scales in VRAM): hand-offs 1.9, generation +2.8%. Prompts: patch 148 (Q5_0/Q8_0 down experts on 118's grouped GEMM) +20-28%, then `num_batch 1024` +11% (generation -3%); left: the expert copies, head-512 attention at long context |
+| LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Generation (48 ms token at 64k, profiled): CPU experts 20 ms, kernels 17, dispatch gaps 6, hand-offs 3.4; patch 149 (expert scales in VRAM): hand-offs 1.9, generation +2.8%; patch 150 (hot experts for layers with expert scales): +11-18% on chats, +26-29% on fiction. Prompts: patch 148 (Q5_0/Q8_0 down experts on 118's grouped GEMM) +20-28%, then `num_batch 1024` +11% (generation -3%); left: the expert copies, head-512 attention at long context |
 | LLM-15 | Qwen3.8 27B (dense) on an 8 GB card | about 8 GB of the 15.4 GiB Q4_K_M stays in system RAM and is read once per token: generation 2.87 tok/s, bound by the CPU's RAM reads; MTP with one drafted token 3.29 tok/s (+15%); prompt ~60 tok/s, bound by the fp32 SGEMM; GPU vs CPU KL divergence 0.0017 | Measured; MTP n=1 is the best setting, no code change |
 | LLM-12 | MoE generation: the hottest experts in VRAM instead of whole layers | Qwen3.6 35B-A3B through llama-server's fit, chat prompts: 31.5 -> 39.2 tok/s (async hand-off copies 139: 33.2; HIP graphs off: 33.8; hot experts 140/141); the hot set serves 50% of a chat's expert selections against 20% for whole layers | Done: the per-layer CPU hand-off and the CPU's remaining experts are what is left |
 | TRAIN-1 | fp16 LoRA training against fp32 | 2.87 -> 2.47 s/step, 5.8 -> 3.6 GB; without checkpointing 2.07 -> 1.73 s/step, 7.1 -> 4.9 GB | Done (fp16 is `gfx803-train`'s default) |
@@ -1080,9 +1080,7 @@ in each head-512 layer about 0.5 ms for the fp16 conversion of K/V, the
 tile kernel (spilling) and a 180 us gap before it.
 
 **Done.** Patch 144 (generation) and 145 (prompts); measurements in their
-headers. A hot list (tools/moe_hot_calibrate.py, 1,034 experts in 3.9 GB,
-62% of selections) gave nothing: it ran generation at 16.7 tok/s against
-18.6 for whole layers, because every layer then pays a CPU hand-off.
+headers.
 
 Patch 146 then moved Gemma 4's dense MLP (about 130 us of GPU work per
 layer), which ran after the CPU's experts, into the window where the GPU
@@ -1127,10 +1125,30 @@ the device: the hand-off 145 -> 79 us per layer, uploads of 512 bytes 25
 -> 2 per token, generation 22.0 -> 22.6 tok/s (eight fiction prompts, 64k
 context, `-b`/`-ub` 1024, two rounds), the same text and KL divergence.
 
+**Hot experts.** Patch 140's hot path left out layers with a per-expert
+output scale, which is every Gemma 4 layer: a list (tools/moe_hot_calibrate.py,
+40 chat generations; its first 1,034 experts are 3.9 GB and 62% of
+selections) loaded into VRAM, the fit sent all 30 layers' experts to RAM,
+and nothing read the copies, 5-10% slower than no list. Patch 150 applies
+the scale after the device's and the CPU's outputs are added, by the
+selected ids. llama-server as above, eleven assistant chats and eight
+fiction prompts, greedy, in tok/s:
+
+| Desktop, fit margin | Hot experts | Chats | Fiction |
+| --- | --- | --- | --- |
+| KDE (1.0 GB held), `-fitt 2300` | 1,745 MiB | 22.23 -> 24.74 | 21.52 -> 27.77 |
+| KDE, `-fitt 1900` | 2,145 MiB | 22.77 -> 26.23 | 22.32 -> 28.22 |
+| labwc (30 MiB held), default margin | 3,027 MiB | 24.92 -> 29.49 | 24.19 -> 31.29 |
+
+KL divergence against the CPU on chat-format text, one-token decodes:
+0.0137 without a list, 0.0105 with 3,953 MiB of hot experts. The hot
+budget is the VRAM free at load, so the greedy text can differ between
+starts; with `--moe-hot-mib` fixed it repeats.
+
 **Left.** The CPU experts: close to what DDR4-2800 delivers for the bytes
 they read; fewer bytes (a smaller down-projection type for the Q8_0
-layers) or more experts in VRAM. Then the dispatch count (fusing the small
-kernels of each layer).
+layers), a list counted for the VRAM the 64k context leaves. Then the
+dispatch count (fusing the small kernels of each layer).
 
 **Speculative decoding with Google's MTP drafter** (`gemma-4-26B-A4B-it-assistant`,
 Q4_K_M, 325 MB, `--spec-type draft-mtp --spec-draft-n-max 1`) does not pay

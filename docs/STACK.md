@@ -478,7 +478,10 @@ Qwen3.6 35B-A3B through Ollama at its 32k context, ten chat prompts not used
 to choose the list: 28.9 -> 35.7 tok/s (3.4 GB of hot experts; 30.7 with this
 image but no list). A model gains only when its dense weights and context
 leave VRAM over: Qwen3-Coder-Next at a 32k context 22.8 -> 24.5 tok/s, at its
-256k context nothing is left, and the fit places layers as before. Answers
+256k context nothing is left, and the fit places layers as before. Gemma 4
+26B-A4B at a 64k context (patch 150; its layers scale each expert's output):
+24.9 -> 29.5 tok/s on assistant chats with 3.0 GB of hot experts on a
+desktop that holds little VRAM, 22.2 -> 24.7 with 1.7 GB beside KDE. Answers
 differ slightly from experts computed on the CPU, as they already do for
 resident layers (the GPU and CPU quantize an expert's input differently).
 
@@ -601,6 +604,16 @@ measurements and a reproduction. In short:
   Gemma 4 26B-A4B generation 22.0 -> 22.6 tok/s at a 64k context, the same
   text and KL divergence. It changes `common/` (libllama-common), which
   only the CPU build installs, so it sits with the scheduler patches.
+- **150-moe-hot-expert-scales.patch**: 140's hot path left out layers whose
+  experts have a per-expert output scale, because each side's rewritten ids
+  would look up the wrong scale. That is every Gemma 4 layer: a list loaded
+  into VRAM, all experts went to RAM, and generation ran 5-10% slower than
+  without a list. Both sides now compute without the scale, and it is
+  applied once after their outputs are added, by the selected ids. Gemma 4
+  26B-A4B at a 64k context with a list: chats 22.2 -> 24.7 tok/s with 1.7 GB
+  of hot experts, 24.9 -> 29.5 with 3.0 GB; the KL divergence against the
+  CPU 0.0137 without a list, 0.0105 with one. Qwen3.6 35B-A3B's text is
+  unchanged.
 - **126-moe-prefetch-slots.patch**: 108's prefetch kept two device slots, so
   the copy of an expert split could only start once the split two back had
   finished; with the copies already at the PCIe link's limit (13.3 GB/s) and
