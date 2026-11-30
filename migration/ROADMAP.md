@@ -91,7 +91,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | --- | --- | --- | --- |
 | S | Source survey of every patch against the new refs | done 2026-11-29 | `migration/survey/*.md` |
 | 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
-| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | gate review 2026-11-30: passed twice with HIP (three ROCR patches; no HIP images on gfx803) | `migration/results/a1.md` |
+| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | done 2026-11-30 (three ROCR patches; no HIP image objects on gfx803, decision D9) | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | not started | |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | not started | |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
@@ -265,9 +265,21 @@ by which rebuilt libraries replace stock ones in the image.
    `ROC_CPU_WAIT_FOR_SIGNAL` changed their defaults. Record what each does
    here.
 
+7. Pageable host memory. A process whose only GPU is gfx803 is told that
+   the GPU can retry page faults (KFD reports the mode from gfx9 and newer
+   GPUs only), and CLR then reports `pageableMemoryAccess = 1` and accepts
+   unregistered host pointers on some paths (`migration/results/a1.md`
+   section 9.2). Test a kernel that is given a `malloc` pointer and a
+   `hipMemPrefetchAsync` on one, compare with the 6.4.4 image, and fix it in
+   ROCR per agent if the 10.2 runtime turns an error return into a fault.
+8. Queue behaviour A1 did not reach: several host threads launching on one
+   stream, and a queue evicted and restored by KFD while kernels are being
+   launched (the legacy doorbell reloads its write pointer there).
+
 **Gate.** Stale-cache probes pass with the fix and fail without it (which
 proves the fix is in the binary under test); device printf from 1 and 64
-lanes returns; the image check finds no stock twin of a rebuilt library.
+lanes returns; the image check finds no stock twin of a rebuilt library;
+the A1 gate still passes on the new image; steps 7 and 8 have a result.
 The rocBLAS case 225 reproducer runs in A4, when a gfx803 rocBLAS exists.
 
 ### A3. Compiler
