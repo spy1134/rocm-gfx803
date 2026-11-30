@@ -14,7 +14,7 @@ headers, and the directory is deleted.
 | Component | Now (main) | Target | Source ref |
 | --- | --- | --- | --- |
 | ROCm | 6.4.4, `rocm/dev-ubuntu-24.04:6.4.4-complete` | 10.2.0, `rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab` | tag `therock-10.2`: rocm-systems `43fa692e`, rocm-libraries `8faffed0`, llvm-project `bdc35841` (LLVM 24) |
-| PyTorch / vision / audio | 2.8 (`d618db8`) / 0.23 / 2.8 | 2.15.0 / 0.29.2 / 2.11.1 | see open decision D2 |
+| PyTorch / vision / audio | 2.8 (`d618db8`) / 0.23 / 2.8 | 2.15.0 / 0.29.2 / 2.11.1 | `ROCm/pytorch` `release/2.15`, `ROCm/vision` `release/0.29.2`, `ROCm/audio` `release/2.11.1`; pin each by commit |
 | Ollama / llama.cpp | 0.35.1 (`b0c1ca4`) / b11232 | 0.40.19 (`8ae8acb`) / b12734 | `LLAMA_CPP_VERSION` in the Ollama tree |
 | MIGraphX / ONNX Runtime | rocm-6.4.4 / 1.22.2 | optional, last (phase A9) | MIGraphX tag `rocm-10.2`; ORT from `ROCm/onnxruntime` |
 | ComfyUI, node packs, sd-scripts | pinned commits | keep the pins for the first build | Dockerfile-ComfyUI |
@@ -125,19 +125,24 @@ Made by the owner (2026-11-29):
 - Correctness first, speed after, in steps.
 - The host kernel stays as it is (routine updates only).
 - MIGraphX and ONNX Runtime come last and are optional.
+- Python stays at 3.12 for the move (installed through `uv`, since Ubuntu
+  26.04 has no 3.12 package); 3.14 is a later step.
+- PyTorch comes from AMD's fork, `ROCm/pytorch` `release/2.15`, with
+  `ROCm/vision` `release/0.29.2` and `ROCm/audio` `release/2.11.1`. The
+  survey read upstream `v2.15.0`, so A6 starts by diffing the fork against
+  it for the files our patches touch.
+- The old Docker build cache was deleted on 2026-11-29 to make room; the
+  first rebuild of the 6.4.4 images starts cold.
 
 Open, with a recommendation each (ASSUMED until the owner answers):
 
 | # | Question | Recommendation |
 | --- | --- | --- |
-| D1 | Python 3.12 (through `uv`, as the image has no 3.12 package) or Ubuntu's 3.14 | 3.12 for the move, so Python does not change together with everything else; 3.14 afterwards |
-| D2 | PyTorch from `ROCm/pytorch` `release/2.15` (the lineage of today's pin) or upstream `v2.15.0` | The ROCm fork, as today. The survey read upstream `v2.15.0`; A6 starts by diffing the two for the files our patches touch |
 | D3 | Rebuild rocRAND and rocFFT for gfx803 now, or after the card shows a dropped launch | After: A6 sweeps for it |
 | D4 | OpenCL (`clinfo`) support | Skip; HIP only |
 | D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Test it in A2; close it only if a workload we ship uses graph replay |
 | D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | A4 tests without it first; retire it if the reproducer passes |
 | D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
-| D8 | Room for a second stack on the Docker volume | Owner's decision; A1 cannot start below 150 GB free |
 
 ## 6. Phase 0: baseline of the 6.4.4 stack
 
@@ -337,7 +342,7 @@ gfx803; the user database of 6.4.4 is ignored.
 
 ### A6. PyTorch
 
-**Read first.** `migration/survey/pytorch.md`; decisions D1, D2, D3, D7.
+**Read first.** `migration/survey/pytorch.md`; decisions D3 and D7.
 
 **What the survey found.** 2.15 needs the LLVM 24 compiler. One patch
 carries, five need re-porting, one may be fixed upstream, one is
@@ -346,7 +351,8 @@ coalesce, all from mixing 32-lane and 64-lane assumptions. Build entry
 point and several defaults changed.
 
 **Steps.**
-1. Diff the ROCm fork against upstream for the patched files (D2).
+1. Diff the ROCm fork against upstream `v2.15.0` for the patched files,
+   and repeat the apply checks against the fork.
 2. Build, with the survey's flag list. Triton is not needed.
 3. Build the two wave-size variants (D7) and run the operator sweep on
    both.
@@ -431,7 +437,7 @@ models at two parallel requests; the copy of used experts in
 | LoRA training slows down from the removed weight-gradient solvers | A5 step 4 |
 | The cache-invalidate fix does not cover replayed HIP graphs | A2 step 5, D5 |
 | New wave-size bugs in PyTorch 2.15 | A6 |
-| Disk: a second stack and its build cache | D8, before A1 |
+| Disk: a second stack and its build cache | Check before A1: 150 GB free on the Docker volume |
 | The llama.cpp speed work is large (40 patches to re-port) | Track B is ordered so the stack is correct after B2 and fast in steps |
 
 ## 10. Survey summary
