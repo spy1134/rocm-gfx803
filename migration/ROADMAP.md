@@ -93,7 +93,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
 | A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | done 2026-11-30 (three ROCR patches; no HIP image objects on gfx803, decision D9) | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | done 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
-| A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | running since 2026-11-30 | `migration/results/a3.md` |
+| A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | gate review 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM/comgr built in TheRock's manylinux image; M0-across-calls defect found, not fixed | `migration/results/a3.md` |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
 | A5 | MIOpen | not started | |
 | A6 | PyTorch 2.15, torchvision, torchaudio | not started | |
