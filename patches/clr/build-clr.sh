@@ -1,89 +1,106 @@
 #!/bin/sh
-# Build libamdhip64 from ROCm/clr with the gfx8 cache-maintenance patch and stage the library file for the
-# final image.
+# Build libamdhip64, libhiprtc and libhiprtc-builtins (CLR) from rocm-systems with the gfx8
+# cache-maintenance patch and stage the three library files for the final image.
 #
-# The libamdhip64 in the base image never asks the command processor to invalidate the per-CU vector L1 on
-# gfx803. The firmware does not act on the AQL acquire fence scope either, so a kernel can read the old
-# contents of a page that a copy kernel has just refilled (hipFree followed by hipMalloc of a small buffer
-# hands the same page back). The patch publishes a PM4 ACQUIRE_MEM in the ring ahead of every dispatch.
+# The libamdhip64 in the base image never asks the command processor to invalidate the per-CU
+# vector L1 on gfx803, and the firmware does not act on the AQL acquire fence scope either, so a
+# kernel can read the old contents of a page that a copy kernel has just refilled.
+# clr-gfx8-tc-invalidate-10.2.patch gives the reason and the change.
 #
-# Only libamdhip64 leaves this stage. The patch touches nothing in ROCR-Runtime, libhiprtc or any other
-# library.
+# The three libraries come out of one build: libhiprtc carries its own copy of ROCclr, and a
+# stock file left next to a rebuilt one with the same SONAME lets ldconfig pick either. CLR is
+# configured the way TheRock configures it for the base image (HIP only, kpack loading on, the
+# signal-based hostcall implementation), built with the image's clang against the image's ROCR,
+# comgr and kpack packages. The build stops unless every staged file has the stock file name and
+# SONAME, needs no library the stock file does not, and (libamdhip64) carries the patch markers.
 #
 # Usage: build-clr.sh prepare | build
 set -eu
 
-CLR=/clr-src
-HIP=/hip-src
+SRC=/rocm-systems
 BUILD=/clr-build
 OUT=/clr-out
+CORE=/opt/rocm/core-10.2
 PATCHES="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-ROCM_VERSION="${ROCM_VERSION:?ROCM_VERSION is required}"
 
-# Commits that the release tag rocm-6.4.4 peels to. A tag that was moved would otherwise build silently
-# against different sources than the patch was written for.
-CLR_COMMIT=123eb5128769ba30fda8f84414421bc858e8c695
+# The commit that tag therock-10.2 points to, and the one the base image's
+# share/therock/therock_manifest.json names for rocm-systems.
+ROCM_SYSTEMS_COMMIT=43fa692e568e65a1fb84f2d1c74415b042839f10
+
+LIBS="libamdhip64 libhiprtc libhiprtc-builtins"
+
+needed() { readelf -d "$1" | awk '/\(NEEDED\)/ {gsub(/[][]/, "", $5); print $5}' | sort; }
+soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }
 
 case "${1:-}" in
 prepare)
-    [ "$ROCM_VERSION" = "6.4.4" ] || { echo "FATAL: patch is written for ROCm 6.4.4, not $ROCM_VERSION" >&2; exit 1; }
-    head=$(git -C "$CLR" rev-parse HEAD)
-    [ "$head" = "$CLR_COMMIT" ] || { echo "FATAL: clr is at $head, expected $CLR_COMMIT" >&2; exit 1; }
-    sh "$PATCHES/clr-gfx8-tc-invalidate-6.4.4.sh" "$CLR"
-    # HIP_COMMON_DIR/VERSION decides the library version string.
-    [ -f "$HIP/VERSION" ] || { echo "FATAL: no VERSION file in $HIP" >&2; exit 1; }
-    # The OpenCL runtime is not part of the image.
-    cmake -S "$CLR" -B "$BUILD" -G Ninja \
+    head=$(git -C "$SRC" rev-parse HEAD)
+    [ "$head" = "$ROCM_SYSTEMS_COMMIT" ] || {
+        echo "FATAL: rocm-systems is at $head, expected $ROCM_SYSTEMS_COMMIT" >&2; exit 1; }
+    sh "$PATCHES/clr-gfx8-tc-invalidate-10.2.sh" "$SRC"
+
+    # CLR takes its patch version from the commit date of the last change under projects/clr,
+    # which a shallow checkout cannot see, and its git hash from HEAD. The base image's libraries
+    # and headers carry 7.17.26434-0000000. The same numbers here give the rebuilt files the
+    # stock file names and make hipRuntimeGetVersion agree with the image's hip_version.h.
+    ver="$CORE/share/hip/version"
+    patchver=$(sed -n 's/^HIP_VERSION_PATCH=//p' "$ver")
+    githash=$(sed -n 's/^HIP_VERSION_GITHASH=//p' "$ver")
+    [ -n "$patchver" ] && [ "$githash" = "0000000" ] || {
+        echo "FATAL: unexpected HIP version in $ver: patch '$patchver', hash '$githash'" >&2; exit 1; }
+    hipver="$SRC/projects/hip/VERSION"
+    [ "$(sed -n '6p' "$hipver")" = "0" ] || { echo "FATAL: unexpected patch line in $hipver" >&2; exit 1; }
+    sed -i "6s/^0\$/$patchver/" "$hipver"
+
+    cmake -S "$SRC/projects/clr" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCLR_BUILD_HIP=ON -DCLR_BUILD_OCL=OFF -DHIP_PLATFORM=amd \
-        -DHIP_COMMON_DIR="$HIP" -DHIPCC_BIN_DIR=/opt/rocm/bin \
-        -DROCM_PATH=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
-        -DCMAKE_INSTALL_PREFIX=/clr-install \
-        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        -DCMAKE_C_COMPILER=$CORE/lib/llvm/bin/clang \
+        -DCMAKE_CXX_COMPILER=$CORE/lib/llvm/bin/clang++ \
+        -DCMAKE_PREFIX_PATH="$CORE" \
+        -DCMAKE_INSTALL_PREFIX=$CORE \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN/rocm_sysdeps/lib:$ORIGIN/llvm/lib:$ORIGIN/llvm/lib/x86_64-unknown-linux-gnu:$ORIGIN' \
+        -DHIP_PLATFORM=amd \
+        -DHIP_COMMON_DIR="$SRC/projects/hip" \
+        -DCLR_BUILD_HIP=ON -DCLR_BUILD_OCL=OFF \
+        -DROCM_KPACK_ENABLED=ON \
+        -DUSE_NEW_HOSTCALL_IMPL=OFF \
+        -DTHEROCK_FLAG_STAMP_LIBRARY_GIT_VERSIONS=OFF \
+        -DHIPCC_BIN_DIR= \
+        -DBUILD_TESTS=OFF
     ;;
 build)
-    jobs="${BUILD_PARALLEL_LEVEL:-auto}"
-    if [ "$jobs" = "auto" ]; then
-        jobs=$(nproc)
-    fi
-    # The machine that builds this also runs other work.
-    [ "$jobs" -gt 6 ] && jobs=6
-    echo "CLR build: $jobs parallel jobs"
-    nice -n 19 cmake --build "$BUILD" --target amdhip64 -j"$jobs"
+    jobs="${BUILD_PARALLEL_LEVEL:-$(nproc)}"
+    nice -n 19 cmake --build "$BUILD" --target amdhip64 hiprtc hiprtc-builtins -j"$jobs"
 
-    built="$(find "$BUILD" -name 'libamdhip64.so.*' -type f | head -1)"
-    [ -f "$built" ] || { echo "FATAL: no libamdhip64.so.* under $BUILD" >&2; exit 1; }
-
-    # The base image's libamdhip64.so.6 symlink points at libamdhip64.so.6.4.<ROCm version number>; the file
-    # must land under that name or the copy sits unused beside the stock one.
-    suffix=$(echo "$ROCM_VERSION" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
-    name="libamdhip64.so.6.4.$suffix"
-    stock="/opt/rocm/lib/$name"
-    [ -f "$stock" ] || { echo "FATAL: the base image has no $stock to replace" >&2; exit 1; }
     mkdir -p "$OUT"
-    cp "$built" "$OUT/$name"
-    strip --strip-debug "$OUT/$name"
+    for lib in $LIBS; do
+        stock="$(readlink -f "$CORE/lib/$lib.so.7")"
+        built="$(find "$BUILD" -name "$lib.so.7.*" -type f | head -1)"
+        [ -f "$built" ] || { echo "FATAL: no $lib.so.7.* under $BUILD" >&2; exit 1; }
+        [ "$(basename "$built")" = "$(basename "$stock")" ] || {
+            echo "FATAL: built $(basename "$built"), the image has $(basename "$stock")" >&2; exit 1; }
+        [ "$(soname "$built")" = "$(soname "$stock")" ] || {
+            echo "FATAL: SONAME $(soname "$built") differs from the stock $(soname "$stock")" >&2; exit 1; }
+        needed "$built" > /tmp/needed-built
+        needed "$stock" > /tmp/needed-stock
+        extra=$(comm -13 /tmp/needed-stock /tmp/needed-built)
+        [ -z "$extra" ] || { echo "FATAL: $lib needs $extra, the stock one does not" >&2; exit 1; }
+        echo "$lib: NEEDED only in the stock library: $(comm -23 /tmp/needed-stock /tmp/needed-built | tr '\n' ' ')"
+        cp "$built" "$OUT/"
+        strip --strip-debug "$OUT/$(basename "$built")"
+    done
 
-    soname=$(readelf -d "$OUT/$name" | sed -n 's/.*SONAME.*\[\(.*\)\]/\1/p')
-    [ "$soname" = "libamdhip64.so.6" ] || { echo "FATAL: SONAME is '$soname', dependants need libamdhip64.so.6" >&2; exit 1; }
-
-    # Same dependencies as the stock library, otherwise the final image may lack one of them.
-    needed() { readelf -d "$1" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | sort; }
-    if [ "$(needed "$OUT/$name")" != "$(needed "$stock")" ]; then
-        echo "FATAL: NEEDED libraries differ from the stock library:" >&2
-        needed "$stock" > /tmp/needed.stock
-        needed "$OUT/$name" > /tmp/needed.new
-        diff /tmp/needed.stock /tmp/needed.new >&2 || true
-        exit 1
-    fi
-
-    # Marker strings the patch adds; absence means the object was built from unpatched sources.
-    grep -aq 'CLR_GFX8_TC_INVALIDATE' "$OUT/$name" || { echo "FATAL: CLR_GFX8_TC_INVALIDATE is not in $name" >&2; exit 1; }
-    grep -aq 'CLR_GFX8_TC_RECORD_FENCE' "$OUT/$name" || { echo "FATAL: CLR_GFX8_TC_RECORD_FENCE is not in $name" >&2; exit 1; }
-
-    echo "OK: $name ($(stat -c%s "$OUT/$name") bytes, stock $(stat -c%s "$stock"))"
+    hip="$OUT/$(basename "$(readlink -f "$CORE/lib/libamdhip64.so.7")")"
+    for marker in CLR_GFX8_TC_INVALIDATE CLR_GFX8_TC_RECORD_FENCE; do
+        grep -a -q -F "$marker" "$hip" || { echo "FATAL: $marker is not in $hip" >&2; exit 1; }
+    done
+    # kpack loading must be compiled in, as in the stock library, or device code that the stock
+    # math libraries keep in .kpack archives could not be found.
+    needed "$hip" | grep -q -x 'librocm_kpack.so.0' || {
+        echo "FATAL: $hip does not link librocm_kpack: ROCM_KPACK_ENABLED did not take" >&2; exit 1; }
+    ls -l "$OUT"
     ;;
 *)
-    echo "usage: $0 prepare|build" >&2; exit 2
-    ;;
+    echo "usage: $0 prepare | build" >&2; exit 1 ;;
 esac
