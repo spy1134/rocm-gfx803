@@ -271,11 +271,12 @@ def eigh_loop(n, B, calls):
         sync("syevd")
         V, w = dA.get(), W.get()
         rr = [float(np.abs(A[j] @ V[j] - V[j] * w[:, j]).max()) for j in range(B)]
+        # "not <=" so that a NaN residual counts as bad
         for j, x in enumerate(rr):
-            if x > 2e-4:
+            if not x <= 2e-4:
                 badidx[j] = badidx.get(j, 0) + 1
-        nbad += any(x > 2e-4 for x in rr)
-        worst = max(worst, max(rr))
+        nbad += any(not x <= 2e-4 for x in rr)
+        worst = max([worst] + [x if x == x else float("inf") for x in rr])
     print(f"n={n} B={B} calls={calls} bad={nbad} worst={worst:.3g} badidx={badidx}")
     return 1 if nbad else 0
 
