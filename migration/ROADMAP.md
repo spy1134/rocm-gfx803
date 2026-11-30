@@ -92,7 +92,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | S | Source survey of every patch against the new refs | done 2026-11-29 | `migration/survey/*.md` |
 | 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
 | A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | done 2026-11-30 (three ROCR patches; no HIP image objects on gfx803, decision D9) | `migration/results/a1.md` |
-| A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | running since 2026-11-30 | `migration/results/a2.md` |
+| A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | gate review 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | not started | |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
 | A5 | MIOpen | not started | |
@@ -145,7 +145,7 @@ Open, with a recommendation each (ASSUMED until the owner answers):
 | --- | --- | --- |
 | D3 | Rebuild rocRAND and rocFFT for gfx803 now, or after the card shows a dropped launch | After: A6 sweeps for it |
 | D4 | OpenCL (`clinfo`) support | Skip; HIP only |
-| D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Test it in A2; close it only if a workload we ship uses graph replay |
+| D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Decided 2026-11-30, closed in A2: replays read stale data in 999 of 1,000 steps on gfx803, so `ihipGraphInstantiate` builds the classic (per-command) executor on gfx7/gfx8, whose kernel dispatches carry the cache slot |
 | D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | A4 tests without it first; retire it if the reproducer passes |
 | D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
 | D9 | HIP image and texture objects on gfx803. ROCR 10.2 dropped the address library for GFX8 and older (`image/addrlib/src/r800`), so the image manager cannot start for this card. A1 makes the runtime stop advertising the image extension for an agent it cannot serve; HIP then reports no image support. Porting the old address library back (about 350 KB of source) would restore it | Do not port. No shipped workload uses textures: the 10.2 sources of PyTorch, torchvision, torchaudio, llama.cpp, Ollama, MIOpen, MIGraphX and the math libraries were searched for texture and image-array calls. Revisit only if a workload needs them |
