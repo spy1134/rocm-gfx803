@@ -1,10 +1,12 @@
 #!/bin/bash
 # train_ab.sh LABEL [extra train_network.py args]: a 20-step gfx803-train LoRA run on the Sherlock data set in the
-# ComfyUI image, with a throwaway MIOpen find database, run records and checkpoints in TRAIN_OUT. Samples whole-card
+# ComfyUI image, with its own MIOpen find database per LABEL, run records and checkpoints in TRAIN_OUT. Samples whole-card
 # VRAM on the host and prints the peak; tools/train_steps.py reads the step times and losses from the run's log.
 #   IMAGE=...      image to run (default rocm-gfx803-comfyui:latest)
 #   DATA_ROOT=...  the tree that holds workspace/training_data and ComfyUI/models (default: the main working tree)
 #   TRAIN_OUT=...  where runs/, output/ and the console log go (default DATA_ROOT/workspace/scratch/train1/train)
+#   FRESH_DB=1     start from an empty MIOpen find database; otherwise the one left by an earlier run of LABEL is
+#                  reused. A cold database costs a kernel search on every new bucket shape (50-100 s each here).
 #   MIOPEN_LIB, SHIM, WRAPPER mount a replacement libMIOpen, SGEMM shim or gfx803-train.sh; DENV adds one variable.
 # A training step peaks near 5 GB on the card; with a desktop on the same card, check what it holds first.
 R=${DATA_ROOT:-$REPO}
@@ -16,7 +18,8 @@ mkdir -p "$S/runs" "$S/output" "$S/miodb" "$S/miocache"
 [ -n "${MIOPEN_LIB:-}" ] && GFX803_ARGS+=(-v "$MIOPEN_LIB:/opt/rocm-6.4.4/lib/libMIOpen.so.1.0.60404:ro")
 [ -n "${SHIM:-}" ] && GFX803_ARGS+=(-v "$SHIM:/opt/rocm/lib/libgfx803_sgemm_shim_batched.so:ro")
 [ -n "${WRAPPER:-}" ] && GFX803_ARGS+=(-v "$WRAPPER:/opt/gfx803-training/gfx803-train.sh:ro")
-rm -rf "$S/runs/probe-$label" "$S/output/probe-$label" "$S/miodb/$label" "$S/miocache/$label"
+rm -rf "$S/runs/probe-$label" "$S/output/probe-$label"
+[ "${FRESH_DB:-0}" = 1 ] && rm -rf "$S/miodb/$label" "$S/miocache/$label"
 mkdir -p "$S/miodb/$label" "$S/miocache/$label"
 vram=/sys/class/drm/card1/device/mem_info_vram_used; peak=0
 ( while :; do v=$(cat $vram); [ "$v" -gt "$peak" ] && peak=$v && echo $peak > "$S/peak-$label"; sleep 0.5; done ) & mon=$!
