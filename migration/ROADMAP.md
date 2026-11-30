@@ -85,7 +85,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | Phase | What | State | Result file |
 | --- | --- | --- | --- |
 | S | Source survey of every patch against the new refs | done 2026-11-29 | `migration/survey/*.md` |
-| 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | not started | |
+| 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | running since 2026-11-29 | `migration/results/phase0.md` |
 | A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | not started | |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | not started | |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | not started | |
