@@ -93,7 +93,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
 | A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | done 2026-11-30 (three ROCR patches; no HIP image objects on gfx803, decision D9) | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | done 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
-| A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | gate review 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM/comgr built in TheRock's manylinux image; M0-across-calls defect found, not fixed | `migration/results/a3.md` |
+| A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | done 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM and comgr are built in TheRock's manylinux image; `TensorTopK` compiles for gfx803 with the 10.2 compiler; a defect in M0 handling across calls is open (D10) | `migration/results/a3.md` |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
 | A5 | MIOpen | not started | |
 | A6 | PyTorch 2.15, torchvision, torchaudio | not started | |
@@ -149,6 +149,7 @@ Open, with a recommendation each (ASSUMED until the owner answers):
 | D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | A4 tests without it first; retire it if the reproducer passes |
 | D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
 | D9 | HIP image and texture objects on gfx803. ROCR 10.2 dropped the address library for GFX8 and older (`image/addrlib/src/r800`), so the image manager cannot start for this card. A1 makes the runtime stop advertising the image extension for an agent it cannot serve; HIP then reports no image support. Porting the old address library back (about 350 KB of source) would restore it | Do not port. No shipped workload uses textures: the 10.2 sources of PyTorch, torchvision, torchaudio, llama.cpp, Ollama, MIOpen, MIGraphX and the math libraries were searched for texture and image-array calls. Revisit only if a workload needs them |
+| D10 | M0 across calls on gfx6-gfx8. The calling convention and the pass that merges M0 initialisations treat M0 as preserved by a call, but a non-inlined function that writes M0 (`s_sendmsg` does) returns without restoring it, so an LDS access in the caller after such a call can be dropped without a fault. The stock LLVM 24 and the 6.4.4 compiler behave alike; not reproduced on the card (`migration/results/a3.md` section 4.3) | Fix in the compiler as a fifth patch, with a card reproducer, in A10 at the latest. It does not block A4 to A8: the only M0 writer other than the `-1` initialisation is the host-call signal of device `printf` and `assert`, which no shipped kernel calls, and which `hipcc` builds inline |
 
 ## 6. Phase 0: baseline of the 6.4.4 stack
 
@@ -331,9 +332,13 @@ rocSOLVER assumes 32-lane waves in one helper.
    against the CPU, then with it. Decision D6 on the same run.
 3. rocSOLVER and rocSPARSE with the patched compiler; the wave-size fix.
 
-**Gate.** `shim_equal` 46 of 46; `probe_rocblas.py` 511 of 511 with the A2
-fix on, and stopping at case 225 with it off; `linalg_check.py` 204 of 204;
-the batched `eigh` loop; the rocSPARSE sort check.
+**Gate.** `probe_rocblas.py` 511 of 511 with the A2 fix on, and stopping at
+case 225 with it off; the rocSPARSE sort check; the shim against a CPU
+reference on the 46 `shim_equal` shapes, and rocSOLVER (the `linalg_check`
+factorizations and the batched `eigh` loop) against LAPACK, both called at
+library level, because PyTorch does not exist on 10.2 before A6. The
+PyTorch-level originals (`shim_equal` 46 of 46, `linalg_check.py` 204 of
+204, `eigh_batched_check.py`) are gate items of A6.
 
 ### A5. MIOpen
 
@@ -379,7 +384,10 @@ point and several defaults changed.
 
 **Gate.** Operator sweeps in fp32 and fp16: every operator that passed in
 the baseline passes; the top-k and rocPRIM checks; `gfx803_unet_check`
-stages 1 and 2; `linalg_check.py`.
+stages 1 and 2; `linalg_check.py` 204 of 204; `shim_equal` 46 of 46;
+`eigh_batched_check.py`; the PyTorch-level reproducers of the compiler
+patches (mixed fp16/fp32 elementwise operators, `torch.mode` and
+`torch.sort` in fp16).
 
 ### A7. Base image, ComfyUI, training
 
