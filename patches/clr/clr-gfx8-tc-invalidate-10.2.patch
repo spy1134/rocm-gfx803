@@ -11,11 +11,31 @@ CS_PARTIAL_FLUSH) and then invalidates the vector L1 and the scalar cache
   2. Inside releaseGpuMemoryFence(), between its barrier and a second barrier.
   3. Ahead of an event-record barrier.
 
-All three sites are gated on `dev().isa().versionMajor() <= 8` and on the new
+A HIP graph instantiated for such a device replays through CLR's per-command
+path, so its kernel nodes get the slot of site 1 like any other dispatch.
+
+All three sites and the graph routing are gated on `dev().isa().versionMajor() <= 8` and on the new
 `CLR_GFX8_TC_INVALIDATE` flag (default on), so one binary measures both ways.
 Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803, MEC firmware 730), 2026-11-30, in
+rocm-gfx803:rocm10.2-a2 (sha256:1f5a0c11221d907b22fee1e364f3de8dda2cbc356f92f011c5887851160047e2),
+one binary with the flag toggled (tools/a2-runtime, tools/tc-staleness):
+  * loadpaths.hip, 1,000 trials per cell: 0 stale in every cell; with
+    CLR_GFX8_TC_INVALIDATE=0 buffer loads with descriptor bit 27 clear 999,
+    scalar buffer loads with bit 27 clear 989 (the same shape as on 6.4.4).
+  * splitk.hip (split-K style atomic accumulation, reader on every CU,
+    300 iterations): 0 of 5,529,600 elements wrong; with the flag off all wrong.
+  * tcgraph.hip, 1,000 steps: direct launches and graph replays 0 stale; with
+    the flag off 999 and 1,000. Without the graph routing (the same patch minus
+    the hip_graph.cpp hunk, image 0777475d09af) replays read stale data in 999 of
+    1,000 steps with the flag on, and 0 with DEBUG_HIP_GRAPH_CLASSIC_PATH=1.
+  * tccross.hip, 500 trials per size: a kernel reader on another stream after
+    an event, 4 KiB, 0 stale (494 with the flag off); host copies of 4 KiB to
+    1 MiB, same stream and across streams, 0 with the flag on and off.
+Not covered by a reproducer here: rocBLAS (probe_rocblas.py case 225), batched
+eigh and linalg_check.py need the gfx803 math libraries and PyTorch of later
+phases; the slot's speed cost was not measured on 10.2.
 
 WHY
 ---
@@ -131,9 +151,21 @@ reservation and writes the slot. Three call sites:
     `last_barrier_hw_event_`). A coalesced record returns before this point and
     gets no slot, as it dispatches no barrier either.
 
-NOT COVERED: kernel nodes of a replayed HIP graph. CLR 10.2 copies a graph's
-captured packets into the ring in bulk (`dispatchAqlPacketBatchFlat`), not one
-packet at a time through `dispatchGenericAqlPacket()`, so they get no slot.
+`projects/clr/hipamd/src/hip_graph.cpp`: `ihipGraphInstantiate()` builds a
+`GraphExecClassic` instead of a `GraphExecSegmented` when the graph's device
+is gfx7/gfx8 and `CLR_GFX8_TC_INVALIDATE` is on. The segmented executor
+captures the nodes' AQL packets once and replays them by copying them into the
+ring in bulk (`VirtualGPU::dispatchAqlPacketBatchFlat`), which never goes
+through `dispatchGenericAqlPacket()`, so replayed kernel nodes carry no slot: a
+graph of a one-CU writer and a reader over every CU reads the previous replay's
+values on nearly every replay. A slot cannot simply be added to the bulk path:
+the captured buffer is one packet per node, packet 0's header has its fence
+scopes rewritten at submission, each header is classified for signals,
+profiling and the metadata ring, and disabled nodes are filtered out of it.
+The classic executor enqueues every node as a command (the path Windows and
+`DEBUG_HIP_GRAPH_CLASSIC_PATH=1` use), so every kernel node is dispatched
+through `dispatchGenericAqlPacket()` and gets the slot. The cost is the bulk
+path's lower launch overhead, on gfx7/gfx8 only.
 
 COST: one 64-byte ring slot plus a full-range vector L1 and scalar cache
 invalidate per dispatch, on gfx7 and gfx8 only. Measured on 6.4.4: decode on a
@@ -146,6 +178,28 @@ Applies to: rocm-systems tag therock-10.2 (commit
 43fa692e568e65a1fb84f2d1c74415b042839f10), with `patch -p1` from the
 rocm-systems checkout root. Apply with clr-gfx8-tc-invalidate-10.2.sh.
 
+--- a/projects/clr/hipamd/src/hip_graph.cpp
++++ b/projects/clr/hipamd/src/hip_graph.cpp
+@@ -1671,10 +1671,18 @@
+     }
+   }
+ 
++  // gfx7/gfx8 with CLR_GFX8_TC_INVALIDATE on: the segmented path replays the captured packets
++  // into the ring in bulk (VirtualGPU::dispatchAqlPacketBatchFlat), so its kernels miss the
++  // cache-maintenance slot that every other dispatch on these ASICs gets, and a kernel node reads
++  // lines an earlier node left stale in the vector L1. The classic path enqueues each node as a
++  // command, and every kernel dispatch then carries the slot.
++  const amd::Isa& isa = graph->Device()->devices()[0]->isa();
++  const bool gfx8_tc_fence = CLR_GFX8_TC_INVALIDATE && isa.versionMajor() <= 8;
++
+   // PAL/Windows: classic topological path — no segment scheduling, no AQL capture.
+   // DEBUG_HIP_GRAPH_CLASSIC_PATH=1 forces this path on Linux for testing without
+   // enabling the full PAL backend.
+-  if (GPU_ENABLE_PAL != 0 || DEBUG_HIP_GRAPH_CLASSIC_PATH) {
++  if (GPU_ENABLE_PAL != 0 || DEBUG_HIP_GRAPH_CLASSIC_PATH || gfx8_tc_fence) {
+     // hipGraphInstantiateFlagUseNodePriority is a scheduling hint; CUDA never
+     // fails instantiation for it, so accept and ignore it here too.
+     auto* classicExec = new hip::GraphExecClassic(flags);
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 @@ -1538,6 +1538,82 @@

@@ -5,7 +5,8 @@
 # On gfx7 and gfx8 the CP does not act on the AQL acquire and release fence scopes, so ROCclr
 # puts one PM4 ring slot (wait for the earlier dispatches, then vector L1 and scalar cache
 # invalidate) ahead of every kernel dispatch, inside releaseGpuMemoryFence() before copy-engine
-# work, and ahead of an event-record barrier.
+# work, and ahead of an event-record barrier; HIP graphs replay through the per-command path, so
+# their kernel nodes get the slot too.
 #
 # Uses patch -p1: the tree is a sparse checkout of monorepo subdirectories, where git apply can
 # report success without changing anything.
@@ -17,9 +18,10 @@ PATCH="$SELF_DIR/clr-gfx8-tc-invalidate-10.2.patch"
 CPP="$SRC/projects/clr/rocclr/device/rocm/rocvirtual.cpp"
 HPP="$SRC/projects/clr/rocclr/device/rocm/rocvirtual.hpp"
 FLAGS="$SRC/projects/clr/rocclr/utils/flags.hpp"
+GRAPH="$SRC/projects/clr/hipamd/src/hip_graph.cpp"
 
 [ -f "$PATCH" ] || { echo "FATAL: no patch file at $PATCH" >&2; exit 1; }
-for f in "$CPP" "$HPP" "$FLAGS"; do
+for f in "$CPP" "$HPP" "$FLAGS" "$GRAPH"; do
     [ -f "$f" ] || { echo "FATAL: $f missing" >&2; exit 1; }
 done
 
@@ -39,4 +41,6 @@ grep -q 'void writeTcFenceSlot(uint64_t index);' "$HPP" || {
     echo "FATAL: declarations missing from $HPP" >&2; exit 1; }
 grep -q 'CLR_GFX8_TC_INVALIDATE' "$FLAGS" && grep -q 'CLR_GFX8_TC_RECORD_FENCE' "$FLAGS" || {
     echo "FATAL: CLR_GFX8_TC_* flags missing from $FLAGS" >&2; exit 1; }
-echo "gfx8 cache-maintenance patch applied and verified (dispatch, pre-copy fence, event record)"
+grep -q 'if (GPU_ENABLE_PAL != 0 || DEBUG_HIP_GRAPH_CLASSIC_PATH || gfx8_tc_fence) {' "$GRAPH" || {
+    echo "FATAL: graph instantiation does not route gfx7/gfx8 to the classic path in $GRAPH" >&2; exit 1; }
+echo "gfx8 cache-maintenance patch applied and verified (dispatch, pre-copy fence, event record, graph replay)"
