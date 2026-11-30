@@ -1,0 +1,271 @@
+ROCR-Runtime (rocm-systems tag therock-10.2, commit 43fa692e): accept the
+legacy doorbell types 0 and 1 and ring them with the protocol they need, so
+that GFX7 and GFX8 GPUs (gfx803: Polaris, RX 460 to RX 590) become HSA agents.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
+
+WHY
+---
+KFD reports a doorbell type for every GPU node (kfd_topology.c): 0 for
+Kaveri, Hawaii and Tonga, 1 for Carrizo, Fiji, Polaris and Vegam, 2 for Vega
+and newer. The GpuAgent constructor of this ROCR accepts only type 2 and
+throws for the others, and DiscoverGpu skips the device. On an RX 590 the
+stock 10.2 runtime prints
+
+    ROCm/HSA: Skipping unsupported GPU: Polaris10 (node 1).
+    The GPU node uses unsupported doorbell type 1 (only type 2 is currently supported).
+
+rocminfo lists only the CPU, and every HIP program sees zero devices.
+
+Accepting the type is not enough, because the queue code only knows the
+type 2 doorbell:
+
+  * A type 2 CP reads AQL write indices: AqlQueue points the CP's memory
+    write pointer at amd_queue_t::write_dispatch_id and rings the doorbell
+    with the 64-bit packet index. A type 0 or 1 CP takes a 32-bit doorbell
+    value as its new write pointer, and when the queue is mapped again (after
+    preemption or eviction) it reloads the write pointer from memory. The
+    field the legacy protocol keeps for that is
+    max_legacy_doorbell_dispatch_id_plus_1, which still exists in amd_queue_t
+    and which the device library's own doorbell code (ockl hsaqs.cl, the
+    __oclc_ISA_version < 9000 branch of the signal store) updates under
+    legacy_doorbell_lock. The host side has to keep the same field under the
+    same lock, or device-side and host-side submissions disagree about the
+    write pointer.
+  * Legacy doorbells are 4 bytes wide and packed 4 bytes apart in the
+    doorbell page (libhsakmt queues.c: DOORBELL_SIZE is 4 below gfx9). The
+    10.2 StoreRelaxed writes 8 bytes through hardware_doorbell_ptr, which
+    also writes the doorbell of the neighbouring queue.
+  * HSA_AMD_QUEUE_INFO_DOORBELL_ID hands out the doorbell address so that a
+    client can ring it directly (CLR does with DEBUG_CLR_DIRECT_DOORBELL,
+    as a 64-bit store). For a legacy doorbell that bypasses the protocol
+    above. The query fails for these queues, and CLR then rings through
+    hsa_signal_store_screlease (rocdevice.cpp populateExtras keeps no direct
+    pointer when the query fails).
+
+The ROCm 6.4.4 runtime has the same protocol (amd_aql_queue.cpp
+AqlQueue::StoreRelaxed, doorbell_type_), and it ran gfx803 correctly.
+
+WHAT
+----
+  * amd_gpu_agent.cpp, GpuAgent::GpuAgent: the DoorbellType switch accepts
+    0, 1 and 2. Any other value is still skipped, with the message
+    "(only types 0, 1 and 2 are supported)", which is also the marker the
+    build checks for in the compiled library.
+  * amd_hsa_signal.h: a 32-bit legacy_hardware_doorbell_ptr in the union
+    with hardware_doorbell_ptr, the layout device-libs' amd_hsa_signal.h
+    already declares.
+  * amd_aql_queue.h/.cpp, AqlQueue: doorbell_type_ is cached from the agent.
+    For types 0 and 1 the CP write pointer is
+    max_legacy_doorbell_dispatch_id_plus_1, the doorbell signal kind is
+    AMD_SIGNAL_KIND_LEGACY_DOORBELL, the doorbell pointer is the thunk's
+    32-bit Queue_DoorBell, and StoreRelaxed calls the new
+    StoreLegacyDoorbell: take legacy_doorbell_lock, ignore an index that does
+    not move the write pointer forward, store index + 1 as the write pointer,
+    then write the doorbell (type 1: the index + 1; type 0: the ring offset
+    in dwords). GetInfo(HSA_AMD_QUEUE_INFO_DOORBELL_ID) returns
+    HSA_STATUS_ERROR_INVALID_QUEUE for these queues. The type 2 path is
+    unchanged.
+
+Type 0 (GFX7) follows the 6.4.4 code and has not been run here: this repo's
+card reports type 1.
+
+Without rocr-gfx8-double-mapped-aql-ring-10.2.patch the agent enumerates
+but every queue larger than 64 packets fails to create; that patch applies on
+top of this one.
+
+To check: in the image, `rocminfo` must list gfx803 as a KERNEL_DISPATCH
+agent, and tools/a1-spike must pass.
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
+index dee070b..cf93bd1 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
+@@ -272,6 +272,9 @@ class AqlQueue : public core::Queue, private core::LocalSignal, public core::Doo
+   uint32_t ComputeRingBufferMinPkts();
+   uint32_t ComputeRingBufferMaxPkts();
+ 
++  /// @brief Doorbell write for doorbell types 0 and 1 (GFX7, GFX8).
++  void StoreLegacyDoorbell(hsa_signal_value_t value);
++
+   // (De)allocates and (de)registers ring_buf_.
+   void AllocRegisteredRingBuffer(uint32_t queue_size_pkts);
+ 
+@@ -328,6 +331,10 @@ class AqlQueue : public core::Queue, private core::LocalSignal, public core::Doo
+   // Size of ring_buf_ allocation.
+   uint32_t ring_buf_metadata_alloc_bytes_;
+ 
++  // HsaNodeProperties.Capability.ui32.DoorbellType of the agent. Types 0 and 1 use the
++  // legacy protocol in StoreRelaxed.
++  uint32_t doorbell_type_;
++
+   // Id of the Queue used in communication with thunk
+   HSA_QUEUEID queue_id_;
+ 
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
+index c6d8906..b6d0f69 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
+@@ -88,6 +88,7 @@ AqlQueue::AqlQueue(core::SharedQueue* shared_queue, GpuAgent* agent, size_t req_
+       ring_buf_alloc_bytes_(0),
+       ring_buf_metadata_(nullptr),
+       ring_buf_metadata_alloc_bytes_(0),
++      doorbell_type_(agent->properties().Capability.ui32.DoorbellType),
+       queue_id_(HSA_QUEUEID(-1)),
+       active_(false),
+       agent_(agent),
+@@ -137,8 +138,15 @@ AqlQueue::AqlQueue(core::SharedQueue* shared_queue, GpuAgent* agent, size_t req_
+   HsaQueueResource queue_rsrc = {0};
+   queue_rsrc.Queue_read_ptr_aql = (uint64_t*)&amd_queue_.read_dispatch_id;
+ 
+-  // Hardware write pointer supports AQL semantics.
+-  queue_rsrc.Queue_write_ptr_aql = (uint64_t*)&amd_queue_.write_dispatch_id;
++  if (doorbell_type_ == 2) {
++    // Hardware write pointer supports AQL semantics.
++    queue_rsrc.Queue_write_ptr_aql = (uint64_t*)&amd_queue_.write_dispatch_id;
++  } else {
++    // A legacy CP reads its write pointer from memory when the queue is mapped, so it must
++    // see the highest index a doorbell was rung for, not the reserved write index, which
++    // can run ahead of packets that are still being written.
++    queue_rsrc.Queue_write_ptr_aql = (uint64_t*)&amd_queue_.max_legacy_doorbell_dispatch_id_plus_1;
++  }
+ 
+   // Populate amd_queue_ structure.
+   amd_queue_.hsa_queue.type = HSA_QUEUE_TYPE_MULTI;
+@@ -151,7 +159,7 @@ AqlQueue::AqlQueue(core::SharedQueue* shared_queue, GpuAgent* agent, size_t req_
+       uintptr_t(&amd_queue_.read_dispatch_id) - uintptr_t(&amd_queue_));
+   // Initialize the doorbell signal structure.
+   memset(&signal_, 0, sizeof(signal_));
+-  signal_.kind = AMD_SIGNAL_KIND_DOORBELL;
++  signal_.kind = (doorbell_type_ == 2) ? AMD_SIGNAL_KIND_DOORBELL : AMD_SIGNAL_KIND_LEGACY_DOORBELL;
+   signal_.hardware_doorbell_ptr = nullptr;
+   signal_.queue_ptr = &amd_queue_;
+ 
+@@ -288,7 +296,12 @@ AqlQueue::AqlQueue(core::SharedQueue* shared_queue, GpuAgent* agent, size_t req_
+     throw AMD::hsa_exception(HSA_STATUS_ERROR_OUT_OF_RESOURCES,
+                              "Queue create failed\n");
+   // Complete populating the doorbell signal structure.
+-  signal_.hardware_doorbell_ptr = queue_rsrc.Queue_DoorBell_aql;
++  // Legacy doorbells are 4 bytes apart in the doorbell page; a 64-bit store would also
++  // write the next queue's doorbell.
++  if (doorbell_type_ == 2)
++    signal_.hardware_doorbell_ptr = queue_rsrc.Queue_DoorBell_aql;
++  else
++    signal_.legacy_hardware_doorbell_ptr = queue_rsrc.Queue_DoorBell;
+ 
+   // Bind Id of Queue such that is unique i.e. it is not re-used by another
+   // queue (AQL, HOST) in the same process during its lifetime.
+@@ -482,6 +495,11 @@ uint64_t AqlQueue::AddWriteIndexRelease(uint64_t value) {
+ }
+ 
+ void AqlQueue::StoreRelaxed(hsa_signal_value_t value) {
++  if (doorbell_type_ != 2) {
++    StoreLegacyDoorbell(value);
++    return;
++  }
++
+   if (core::Runtime::runtime_singleton_->thunkLoader()->IsDTIF() ||
+         core::Runtime::runtime_singleton_->thunkLoader()->IsDXG()) {
+     HSAKMT_CALL(hsaKmtQueueRingDoorbell(queue_id_, value));
+@@ -494,6 +512,37 @@ void AqlQueue::StoreRelaxed(hsa_signal_value_t value) {
+   return;
+ }
+ 
++// A legacy CP (doorbell types 0 and 1) takes each doorbell value as its new write pointer and
++// reloads the write pointer from memory when the queue is mapped again. Producers can ring
++// for their indices out of order, so the doorbell is serialized and never moves backwards.
++void AqlQueue::StoreLegacyDoorbell(hsa_signal_value_t value) {
++  while (atomic::Cas(&amd_queue_.legacy_doorbell_lock, 1U, 0U, std::memory_order_acquire) != 0)
++    os::YieldThread();
++
++  // The doorbell value is the index of the last packet written; the CP expects one past it.
++  const uint64_t legacy_dispatch_id = uint64_t(value) + 1;
++
++  if (legacy_dispatch_id > amd_queue_.max_legacy_doorbell_dispatch_id_plus_1) {
++    // Packets must be visible before the write pointer, the write pointer before the doorbell.
++    atomic::Store(&amd_queue_.max_legacy_doorbell_dispatch_id_plus_1, legacy_dispatch_id,
++                  std::memory_order_release);
++
++    uint32_t doorbell_value;
++    if (doorbell_type_ == 0) {
++      // GFX7 takes the ring offset in dwords, wrapped to the ring as the CP sees it.
++      const uint64_t queue_size_mask = uint64_t(amd_queue_.hsa_queue.size) - 1;
++      doorbell_value = uint32_t((legacy_dispatch_id & queue_size_mask) *
++                                (sizeof(core::AqlPacket) / sizeof(uint32_t)));
++    } else {
++      doorbell_value = uint32_t(legacy_dispatch_id);
++    }
++    atomic::Store(signal_.legacy_hardware_doorbell_ptr, doorbell_value,
++                  std::memory_order_release);
++  }
++
++  atomic::Store(&amd_queue_.legacy_doorbell_lock, 0U, std::memory_order_release);
++}
++
+ void AqlQueue::StoreRelease(hsa_signal_value_t value) {
+   std::atomic_thread_fence(std::memory_order_release);
+   StoreRelaxed(value);
+@@ -519,6 +568,8 @@ hsa_status_t AqlQueue::GetInfo(hsa_queue_info_attribute_t attribute, void* value
+       *(reinterpret_cast<hsa_agent_t*>(value)) = agent_->public_handle();
+       break;
+     case HSA_AMD_QUEUE_INFO_DOORBELL_ID:
++      // A caller that rings this doorbell itself would bypass the legacy protocol.
++      if (doorbell_type_ != 2) return HSA_STATUS_ERROR_INVALID_QUEUE;
+       *(reinterpret_cast<uint64_t*>(value)) =
+           reinterpret_cast<uint64_t>(signal_.hardware_doorbell_ptr);
+       break;
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+index 8d1b10e..5117e4c 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+@@ -136,31 +136,24 @@ GpuAgent::GpuAgent(HSAuint32 node, const HsaNodeProperties& node_props, bool xna
+   const bool is_apu_node = (properties_.NumCPUCores > 0);
+   profile_ = (is_apu_node) ? HSA_PROFILE_FULL : HSA_PROFILE_BASE;
+ 
+-  // Only DoorbellType 2 (HSA_CAP_DOORBELL_TYPE_2_0) is supported by the HSA runtime.
+   // Doorbell types are assigned by the kernel in kfd_topology.c based on ASIC generation:
+   //   0 = PRE_1_0: Kaveri, Hawaii, Tonga
+   //   1 = 1_0:     Carrizo, Fiji, Polaris10, Polaris11, Polaris12, Vegam
+   //   2 = 2_0:     Vega and newer (GCN 5.0+, GC IP >= 9.0.1)
+   //   3 =          Reserved for future use
+-  //
+-  // NOTE: DoorbellType is currently a 2-bit field (bits 12-13 of capability).
+-  // As AMD adds new GPU generations, this field may be widened or new values
+-  // added. When that happens, update this switch to accept the new type(s).
+-  // The default case ensures unrecognized future types are skipped gracefully
+-  // rather than aborting HSA initialization for all devices in the system.
++  // Types 0 and 1 take a 32-bit doorbell and a software write pointer; AqlQueue::StoreRelaxed
++  // implements that protocol. An unknown type has no protocol here, so that GPU is skipped
++  // rather than aborting HSA initialization for all devices.
+   switch (node_props.Capability.ui32.DoorbellType) {
+-    case 2: // HSA_CAP_DOORBELL_TYPE_2_0 — supported
++    case 0:
++    case 1:
++    case 2:
+       break;
+-    case 0: // HSA_CAP_DOORBELL_TYPE_PRE_1_0 — deprecated (Kaveri, Hawaii, Tonga)
+-    case 1: // HSA_CAP_DOORBELL_TYPE_1_0 — deprecated (Fiji, Polaris, Vegam)
+     default: {
+-      // Fall through to default for any unrecognized future doorbell types.
+-      // This prevents a single unsupported/new GPU from killing initialization
+-      // for all devices. DiscoverGpu will catch this and skip the device.
+       std::ostringstream msg;
+       msg << "Agent creation failed.\nThe GPU node uses unsupported doorbell type "
+           << node_props.Capability.ui32.DoorbellType
+-          << " (only type 2 is currently supported).\n";
++          << " (only types 0, 1 and 2 are supported).\n";
+       const std::string msg_str = msg.str();
+       throw AMD::hsa_exception(HSA_STATUS_ERROR_INVALID_ISA, msg_str.c_str());
+     }
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h b/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h
+index 12e1c08..d9b8317 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/inc/amd_hsa_signal.h
+@@ -63,6 +63,7 @@ typedef struct AMD_SIGNAL_ALIGN amd_signal_s {
+   union {
+     volatile int64_t value;
+     volatile uint64_t* hardware_doorbell_ptr;
++    volatile uint32_t* legacy_hardware_doorbell_ptr;
+   };
+   uint64_t event_mailbox_ptr;
+   uint32_t event_id;

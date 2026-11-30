@@ -1,0 +1,206 @@
+ROCR-Runtime (rocm-systems tag therock-10.2, commit 43fa692e): map the AQL
+ring of a GFX7/GFX8 queue twice, back to back, as KFD expects, so that queues
+larger than 64 packets can be created on gfx803.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
+
+WHY
+---
+A GFX7/8 CP masks its read and write pointers to the ring size the queue was
+created with, so a ring that holds exactly its capacity in packets looks the
+same as an empty one. The kernel solves this by giving the CP a ring of twice
+the real size whose upper half is mapped to the same pages as the lower half;
+the masked pointers then have one bit more than the ring holds. Linux 6.18
+still implements its half and still requires it:
+
+  * amdgpu_amdkfd_gpuvm.c, amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu: for a
+    KFD_IOC_ALLOC_MEM_FLAGS_AQL_QUEUE_MEM allocation "Map the same memory
+    twice. That means we only actually allocate half the memory": the BO is
+    half the requested size and kfd_mem_attach maps it at va and at
+    va + bo_size.
+  * kfd_queue.c, kfd_queue_acquire_buffers: "AQL queues on GFX7 and GFX8
+    appear twice their actual size", so the ring mapping found at the queue
+    address must be exactly ring_size / 2 long (kfd_queue_buffer_get), or
+    queue creation fails with EINVAL.
+
+libhsakmt in this tree still has its half too (fmm.c: AQLQueueMemory doubles
+the reserved address range and sets the AQL_QUEUE_MEM flag). The runtime does
+not use it any more: MemoryRegion::AllocateDoubleMap is marked deprecated,
+KfdDriver::AllocateMemory never turns it into HsaMemFlags.AQLQueueMemory, and
+AqlQueue::AllocRegisteredRingBuffer allocates a single mapping of the ring's
+real size and passes that size to KFD. KFD then looks for a mapping of half
+that size. The only size that still passes is a one-page ring, because half a
+page rounds down to zero pages and kfd_queue_buffer_get skips the length test
+for zero: 4096 bytes, 64 packets. Every larger hsa_queue_create fails.
+
+CLR asks for ROC_AQL_QUEUE_SIZE packets (16384 by default) and halves the
+request after each failure (rocdevice.cpp, Device::acquireQueue), so without
+this patch every HIP stream on gfx803 runs on a 64-packet ring. That limits
+how far the host can run ahead of the GPU, and every packet the runtime adds
+around a dispatch takes a slot out of 63.
+
+The ROCm 6.4.4 runtime did all of this (amd_aql_queue.cpp:
+queue_full_workaround_, AllocateDoubleMap, ring_buf_alloc_bytes_ *= 2).
+
+WHAT
+----
+  * memory_region.h: AllocateDoubleMap is in use again; the "Deprecated"
+    note is replaced by what it is for.
+  * amd_kfd_driver.cpp, KfdDriver::AllocateMemory: AllocateDoubleMap sets
+    HsaMemFlags.AQLQueueMemory.
+  * amd_aql_queue.h/.cpp, AqlQueue: ring_double_mapped_ is set for ISA major
+    versions 7 and 8 (the range kfd_queue.c applies the rule to). For those
+    queues:
+      - the system-memory ring is allocated with AllocateDoubleMap next to
+        AllocateNonPaged (KFD needs a BO for the ring, so it must not be
+        pageable memory);
+      - after the allocation ring_buf_alloc_bytes_ is doubled, so
+        CreateQueue and UpdateQueue give KFD the doubled size;
+      - the smallest ring is one page, since KFD rounds the halved BO up to
+        a page, and the largest is half the CP limit, since the CP sees
+        twice the ring;
+      - the type 0 doorbell offset is wrapped to the doubled ring;
+      - a device-memory ring (HSA_AMD_QUEUE_CREATE_DEVICE_MEM_RING_BUF) is
+        refused with "GFX7/8 AQL ring buffers must be double-mapped system
+        memory", which is also the marker the build checks for in the
+        compiled library. CLR requests a device-memory ring only on gfx94x
+        and gfx125x, and only with a large BAR.
+    The CPU writes packets into the lower half only, at index % size, as for
+    every other GPU.
+
+Applies after rocr-gfx8-legacy-doorbell-10.2.patch.
+
+To check: CLR's queue log (AMD_LOG_LEVEL=3, AMD_LOG_MASK including the queue
+bit) must report "size 16384" for each HIP stream; tools/a1-spike creates
+queues of 128 to 131072 packets through HSA directly and must create all of
+them, and the kernel log must stay clean.
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp
+index 5c80e8c..e941d19 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp
+@@ -284,6 +284,8 @@ hsa_status_t KfdDriver::AllocateMemory(const core::MemoryRegion& mem_region,
+ 
+   kmt_alloc_flags.ui32.ExecuteAccess =
+       (alloc_flags & core::MemoryRegion::AllocateExecutable ? 1 : 0);
++  kmt_alloc_flags.ui32.AQLQueueMemory =
++      (alloc_flags & core::MemoryRegion::AllocateDoubleMap ? 1 : 0);
+ 
+   if (m_region.IsSystem() &&
+       (alloc_flags & core::MemoryRegion::AllocateNonPaged)) {
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
+index cf93bd1..851a83b 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
+@@ -335,6 +335,10 @@ class AqlQueue : public core::Queue, private core::LocalSignal, public core::Doo
+   // legacy protocol in StoreRelaxed.
+   uint32_t doorbell_type_;
+ 
++  // GFX7/8: the ring is mapped twice back to back over the same pages and the CP is given the
++  // doubled size, see AllocRegisteredRingBuffer.
++  bool ring_double_mapped_;
++
+   // Id of the Queue used in communication with thunk
+   HSA_QUEUEID queue_id_;
+ 
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/memory_region.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/memory_region.h
+index 7b595f4..3ebd218 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/memory_region.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/memory_region.h
+@@ -93,7 +93,7 @@ class MemoryRegion : public Checked<0x9C961F19EE175BB3> {
+     AllocateNoFlags = 0,
+     AllocateRestrict = (1 << 0),    // Don't map system memory to GPU agents
+     AllocateExecutable = (1 << 1),  // Set executable permission
+-    AllocateDoubleMap = (1 << 2),   // Deprecated:Map twice VA allocation to backing store
++    AllocateDoubleMap = (1 << 2),   // Map twice VA allocation to backing store (GFX7/8 AQL ring)
+     AllocateDirect = (1 << 3),      // Bypass fragment cache.
+     AllocateIPC = (1 << 4),         // System memory that can be IPC-shared
+     AllocateNonPaged = (1 << 4),    // Non-paged system memory (AllocateIPC alias)
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
+index b6d0f69..ec5a23b 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_aql_queue.cpp
+@@ -89,6 +89,8 @@ AqlQueue::AqlQueue(core::SharedQueue* shared_queue, GpuAgent* agent, size_t req_
+       ring_buf_metadata_(nullptr),
+       ring_buf_metadata_alloc_bytes_(0),
+       doorbell_type_(agent->properties().Capability.ui32.DoorbellType),
++      ring_double_mapped_(agent->supported_isas()[0]->GetMajorVersion() == 7 ||
++                          agent->supported_isas()[0]->GetMajorVersion() == 8),
+       queue_id_(HSA_QUEUEID(-1)),
+       active_(false),
+       agent_(agent),
+@@ -530,7 +532,8 @@ void AqlQueue::StoreLegacyDoorbell(hsa_signal_value_t value) {
+     uint32_t doorbell_value;
+     if (doorbell_type_ == 0) {
+       // GFX7 takes the ring offset in dwords, wrapped to the ring as the CP sees it.
+-      const uint64_t queue_size_mask = uint64_t(amd_queue_.hsa_queue.size) - 1;
++      const uint64_t queue_size_mask =
++          uint64_t(amd_queue_.hsa_queue.size) * (ring_double_mapped_ ? 2 : 1) - 1;
+       doorbell_value = uint32_t((legacy_dispatch_id & queue_size_mask) *
+                                 (sizeof(core::AqlPacket) / sizeof(uint32_t)));
+     } else {
+@@ -632,6 +635,9 @@ uint32_t AqlQueue::ComputeRingBufferMinPkts() {
+   //   Min Size is 7 (2^8 = 256 DWs) and max size is 29 (2^30 = 1 G-DW)
+   uint32_t min_bytes = 0x400;
+ 
++  // The kernel halves a double-mapped allocation and rounds the half up to a page.
++  if (ring_double_mapped_) min_bytes = Max(min_bytes, 0x1000U);
++
+   return uint32_t(min_bytes / sizeof(core::AqlPacket));
+ }
+ 
+@@ -641,6 +647,9 @@ uint32_t AqlQueue::ComputeRingBufferMaxPkts() {
+   //   Min Size is 7 (2^8 = 256 DWs) and max size is 29 (2^30 = 1 G-DW)
+   uint64_t max_bytes = 0x100000000;
+ 
++  // The CP is given twice the ring size, which must stay within the same limit.
++  if (ring_double_mapped_) max_bytes /= 2;
++
+   return uint32_t(max_bytes / sizeof(core::AqlPacket));
+ }
+ 
+@@ -659,6 +668,11 @@ void AqlQueue::AllocRegisteredRingBuffer(uint32_t queue_size_pkts) {
+   }
+ 
+   if (IsDeviceMemRingBuf()) {
++    if (ring_double_mapped_) {
++      throw AMD::hsa_exception(HSA_STATUS_ERROR_INVALID_QUEUE_CREATION,
++                               "GFX7/8 AQL ring buffers must be double-mapped system memory; "
++                               "a device memory ring buffer is not supported.");
++    }
+     if (!agent_->LargeBarEnabled()) {
+       throw AMD::hsa_exception(HSA_STATUS_ERROR_INVALID_QUEUE_CREATION,
+                                 "Trying to allocate an AQL ring buffer in device memory without "
+@@ -679,9 +693,21 @@ void AqlQueue::AllocRegisteredRingBuffer(uint32_t queue_size_pkts) {
+         core::MemoryRegion::AllocateExecutable | core::MemoryRegion::AllocateUncached);
+   } else {
+     // NonPaged: kfd_queue_buffer_get() needs a BO mapping, it has no SVM fallback.
++    //
++    // GFX7/8 CPs mask their read and write pointers to the ring size the queue was created
++    // with, so a ring holding exactly queue_size_pkts packets looks empty to them. KFD
++    // therefore expects these rings at twice their size, the upper half mapped to the same
++    // pages as the lower (kfd_queue_acquire_buffers: "AQL queues on GFX7 and GFX8 appear twice
++    // their actual size"); a ring created at its real size fails that check unless it is a
++    // single page, which limits the queue to 64 packets. With AllocateDoubleMap the thunk
++    // reserves twice the address range and KFD maps the one BO at both halves; the CPU writes
++    // only the lower half.
++    assert((!ring_double_mapped_ || ring_buf_metadata_alloc_bytes_ == 0) &&
++           "Metadata prefetch ring cannot share a double-mapped allocation");
+     ring_buf_ = agent_->system_allocator()(
+         ring_buf_alloc_bytes_ + ring_buf_metadata_alloc_bytes_, 0x1000,
+-        core::MemoryRegion::AllocateExecutable | core::MemoryRegion::AllocateNonPaged);
++        core::MemoryRegion::AllocateExecutable | core::MemoryRegion::AllocateNonPaged |
++            (ring_double_mapped_ ? core::MemoryRegion::AllocateDoubleMap : 0));
+   }
+ 
+   assert(ring_buf_ != NULL && "AQL queue memory allocation failure");
+@@ -701,6 +727,9 @@ void AqlQueue::AllocRegisteredRingBuffer(uint32_t queue_size_pkts) {
+       ((((core::AqlMetadataPrefetchPacket*)ring_buf_metadata_)[pkt_id]).packet.header3).type = HSA_PACKET_TYPE_INVALID;
+     }
+   }
++
++  // CreateQueue and UpdateQueue describe the doubled span to KFD.
++  if (ring_double_mapped_) ring_buf_alloc_bytes_ *= 2;
+ }
+ 
+ void AqlQueue::FreeQueueMemory() {
