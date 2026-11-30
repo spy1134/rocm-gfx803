@@ -2,9 +2,11 @@
 # Build libhsa-runtime64 (ROCR-Runtime, with libhsakmt linked in) from rocm-systems with the gfx8
 # patches and stage the library file for the final image.
 #
-# The base image's ROCR drops gfx803 at discovery and cannot create a gfx803 queue larger than 64
-# packets; rocr-gfx8-legacy-doorbell-10.2.patch and rocr-gfx8-double-mapped-aql-ring-10.2.patch
-# give the reasons. Only libhsa-runtime64 leaves this stage.
+# The base image's ROCR drops gfx803 at discovery, cannot create a gfx803 queue larger than 64
+# packets, and advertises images on gfx803 that its image code cannot serve, which keeps HIP from
+# opening the card; rocr-gfx8-legacy-doorbell-10.2.patch, rocr-gfx8-double-mapped-aql-ring-10.2.patch
+# and rocr-gfx8-no-image-support-10.2.patch give the reasons. Only libhsa-runtime64 leaves this
+# stage.
 #
 # The library is linked against the base image's bundled system libraries (rocm_sysdeps) and
 # built with the image's clang, as the stock one is, so that it needs nothing the stock file does
@@ -28,6 +30,7 @@ ROCM_SYSTEMS_COMMIT=43fa692e568e65a1fb84f2d1c74415b042839f10
 # Strings that only the patched sources put into the compiled library.
 MARKER_DOORBELL='(only types 0, 1 and 2 are supported)'
 MARKER_RING='GFX7/8 AQL ring buffers must be double-mapped system memory'
+MARKER_IMAGE='Image support unavailable for GPU agent'
 
 needed() { readelf -d "$1" | awk '/\(NEEDED\)/ {gsub(/[][]/, "", $5); print $5}' | sort; }
 soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }
@@ -39,6 +42,7 @@ prepare)
         echo "FATAL: rocm-systems is at $head, expected $ROCM_SYSTEMS_COMMIT" >&2; exit 1; }
     sh "$PATCHES/rocr-gfx8-legacy-doorbell-10.2.sh" "$SRC"
     sh "$PATCHES/rocr-gfx8-double-mapped-aql-ring-10.2.sh" "$SRC"
+    sh "$PATCHES/rocr-gfx8-no-image-support-10.2.sh" "$SRC"
     PKG_CONFIG_PATH="$SYSDEPS/lib/pkgconfig" cmake -S "$SRC/projects/rocr-runtime" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=ON \
@@ -71,6 +75,8 @@ build)
         echo "FATAL: doorbell patch marker missing from $built" >&2; exit 1; }
     grep -a -q -F "$MARKER_RING" "$built" || {
         echo "FATAL: ring patch marker missing from $built" >&2; exit 1; }
+    grep -a -q -F "$MARKER_IMAGE" "$built" || {
+        echo "FATAL: image support patch marker missing from $built" >&2; exit 1; }
 
     mkdir -p "$OUT"
     cp "$built" "$OUT/"

@@ -2,11 +2,13 @@
 # Polaris / gfx803 base image on ROCm 10.2.
 #
 # ROCm 10.2's ROCR-Runtime cannot run a gfx803 card as shipped: it drops every
-# GPU whose KFD doorbell type is 0 or 1, which is what Polaris reports, and it
-# no longer maps a GFX7/8 AQL ring the way KFD requires, so no queue larger
-# than 64 packets can be created. libhsa-runtime64 is rebuilt here with
-# patches/rocr/; the reasons are in the patch headers. CLR, the compiler and
-# every other library are the base image's own.
+# GPU whose KFD doorbell type is 0 or 1, which is what Polaris reports; it no
+# longer maps a GFX7/8 AQL ring the way KFD requires, so no queue larger than
+# 64 packets can be created; and it advertises images on gfx803 that its image
+# code cannot serve, so HIP rejects the card. libhsa-runtime64 is rebuilt here
+# with patches/rocr/; the reasons are in the patch headers. CLR, the compiler
+# and every other library are the base image's own. gfx803 has no HIP image or
+# texture objects with this runtime.
 #
 # Build, from the repository root:
 #   docker build -t rocm-gfx803:rocm10.2-a1 -f Dockerfile .
@@ -73,4 +75,6 @@ RUN set -eu; \
         || { echo "FATAL: $resolved lacks the legacy doorbell patch" >&2; exit 1; }; \
     grep -a -q -F 'GFX7/8 AQL ring buffers must be double-mapped system memory' "$resolved" \
         || { echo "FATAL: $resolved lacks the double-mapped ring patch" >&2; exit 1; }; \
+    grep -a -q -F 'Image support unavailable for GPU agent' "$resolved" \
+        || { echo "FATAL: $resolved lacks the image support patch" >&2; exit 1; }; \
     rm -rf /tmp/rocr /tmp/links-before /tmp/links-after
