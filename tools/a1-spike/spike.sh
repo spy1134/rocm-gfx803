@@ -7,6 +7,7 @@
 #                             LOG_DIR (default BIN)
 #   spike.sh hsavadd BIN [N]  N dispatches (default 1) of the same add through HSA alone
 #   spike.sh probe BIN        hsa_queue_probe
+#   spike.sh notex BIN        image and texture calls must fail cleanly on gfx803
 set -eu
 
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -16,6 +17,7 @@ build)
     bin=$2
     mkdir -p "$bin"
     hipcc --offload-arch=gfx803 -O2 -o "$bin/vadd" "$HERE/vadd.hip"
+    hipcc --offload-arch=gfx803 -O2 -o "$bin/notex" "$HERE/notex.hip"
     for prog in hsa_queue_probe hsa_vadd; do
         /opt/rocm/llvm/bin/clang++ -O2 -std=c++17 -I/opt/rocm/include -o "$bin/$prog" \
             "$HERE/$prog.cpp" -L/opt/rocm/lib -lhsa-runtime64 -Wl,-rpath,/opt/rocm/lib
@@ -26,7 +28,7 @@ build)
     # would have to compile. The bundle ids stay readable in the fat binary's header.
     grep -a -q -F 'hip-amdgcn-amd-amdhsa--gfx803' "$bin/vadd" || {
         echo "FAIL vadd has no gfx803 code object" >&2; exit 1; }
-    echo "built vadd, hsa_vadd, vadd_kernel.co and hsa_queue_probe in $bin"
+    echo "built vadd, notex, hsa_vadd, vadd_kernel.co and hsa_queue_probe in $bin"
     ;;
 rocminfo)
     out=$(rocminfo)
@@ -60,6 +62,9 @@ hsavadd)
 probe)
     exec "$2/hsa_queue_probe"
     ;;
+notex)
+    exec "$2/notex"
+    ;;
 *)
-    echo "usage: $0 build BIN | rocminfo | vadd BIN [N] | hsavadd BIN [N] | probe BIN" >&2; exit 1 ;;
+    echo "usage: $0 build BIN | rocminfo | vadd BIN [N] | hsavadd BIN [N] | probe BIN | notex BIN" >&2; exit 1 ;;
 esac
