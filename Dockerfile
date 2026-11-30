@@ -10,18 +10,29 @@
 # rebuilt with patches/clr/, because the gfx8 command processor does not keep
 # the shader caches coherent between dispatches. ockl.bc is rebuilt with
 # patches/device-libs/, because device printf and assert() hang on gfx8
-# without it. The reasons are in the patch headers. The compiler, comgr and
-# every other library are the base image's own. gfx803 has no HIP image or
-# texture objects with this runtime.
+# without it. The AMDGPU code generator (libLLVM.so, its static archive, and
+# libamd_comgr with its embedded device libraries) is rebuilt with
+# patches/llvm/, because LLVM generates wrong gfx8 code for non-inlined
+# functions that need implicit kernel arguments, for generic accesses that
+# land in LDS, for dynamic LDS reached through wider types, and for saturating
+# adds with a literal. The reasons are in the patch headers. Every other
+# library is the base image's own. gfx803 has no HIP image or texture objects
+# with this runtime.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a2 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-a3 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
 # The machine that builds the image also runs other GPU work whose speed is
-# measured; the CLR build takes this many parallel jobs.
+# measured; the CLR build takes this many parallel jobs, and the LLVM build
+# LLVM_PARALLEL_LEVEL (at most 14). At 4 the LLVM stage takes hours; pass a
+# larger value with --build-arg when the machine is free.
 ARG BUILD_PARALLEL_LEVEL=4
+ARG LLVM_PARALLEL_LEVEL=4
+# TheRock's build image at the TheRock commit of the base image
+# (.github/workflows/*.yml there pin this digest).
+ARG LLVM_BUILD_IMAGE=ghcr.io/rocm/therock_build_manylinux_x86_64@sha256:cf4f6d9909056906e4a1c0bc4c245658a0af4c6a6174082a86adfa2d518b7aeb
 
 FROM ${BASE_IMAGE} AS rocr-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -89,6 +100,59 @@ RUN sh /patches/device-libs/build-device-libs.sh build
 FROM scratch AS devlibs-export
 COPY --from=devlibs-builder /devlibs-out/ /
 
+FROM ${BASE_IMAGE} AS rocm-base
+
+# AMD builds libLLVM.so in TheRock's manylinux build image with gcc-toolset-13,
+# and the stock LLVM tools import C++ library functions from it that only that
+# toolchain puts there (patches/llvm/build-llvm-10.2.sh), so the replacement is
+# built in the same image: the digest TheRock's workflows pin at the commit the
+# base image's therock_manifest.json names. zlib and zstd are the base image's
+# own (rocm_sysdeps), as the stock library links them.
+FROM ${LLVM_BUILD_IMAGE} AS llvm-builder
+COPY --from=rocm-base /opt/rocm/core-10.2/lib/rocm_sysdeps /opt/rocm/core-10.2/lib/rocm_sysdeps
+# Same llvm-project commit as the device libraries. LLVM's configure step
+# needs libc's shared headers and lld needs libunwind's; the rest of the
+# monorepo stays out of the checkout.
+ARG LLVM_COMMIT=bdc35841c97ff51400273b91d7bc05c96e19c2d9
+RUN git init -q /llvm-project \
+    && cd /llvm-project \
+    && git remote add origin https://github.com/ROCm/llvm-project.git \
+    && git sparse-checkout set llvm clang lld cmake third-party libc libunwind amd/device-libs amd/comgr \
+    && git fetch -q --depth 1 --filter=blob:none origin "$LLVM_COMMIT" \
+    && git checkout -q FETCH_HEAD
+# The SPIR-V translator that the stock libamd_comgr links: the commit of
+# TheRock's compiler/spirv-llvm-translator submodule at the base image's
+# TheRock commit, and the SPIRV-Headers commit its spirv-headers-tag.conf names.
+ARG SPIRV_TRANSLATOR_COMMIT=24a9abfe0af17e3d2a0b37abfc3d21bf56a3ac2d
+ARG SPIRV_HEADERS_COMMIT=575b6512579ebde466ed3dfc04e413439d14d95d
+RUN git init -q /spirv-llvm-translator \
+    && cd /spirv-llvm-translator \
+    && git remote add origin https://github.com/ROCm/SPIRV-LLVM-Translator.git \
+    && git fetch -q --depth 1 origin "$SPIRV_TRANSLATOR_COMMIT" \
+    && git checkout -q FETCH_HEAD \
+    && git init -q /spirv-headers \
+    && cd /spirv-headers \
+    && git remote add origin https://github.com/KhronosGroup/SPIRV-Headers.git \
+    && git fetch -q --depth 1 origin "$SPIRV_HEADERS_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm /patches/llvm
+COPY patches/device-libs /devlibs-patches
+RUN sh /patches/llvm/build-llvm-10.2.sh prepare
+ARG LLVM_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${LLVM_PARALLEL_LEVEL} sh /patches/llvm/build-llvm-10.2.sh build
+RUN BUILD_PARALLEL_LEVEL=${LLVM_PARALLEL_LEVEL} sh /patches/llvm/build-llvm-10.2.sh comgr
+RUN sh /patches/llvm/build-llvm-10.2.sh install
+
+# The rebuilt files are compared with the stock ones in the base image before
+# anything takes them.
+FROM ${BASE_IMAGE} AS llvm-check
+COPY --from=llvm-builder /llvm-out/ /llvm-out/
+COPY patches/llvm /patches/llvm
+RUN sh /patches/llvm/build-llvm-10.2.sh check
+
+FROM scratch AS llvm-export
+COPY --from=llvm-check /llvm-out/ /
+
 FROM ${BASE_IMAGE}
 # /opt/rocm/lib is a chain of symlinks (alternatives) to core-10.2/lib, and a
 # wildcard copy through a symlinked directory can silently match nothing, so
@@ -144,8 +208,8 @@ RUN set -eu; \
     done; \
     rm -rf /tmp/rebuilt /tmp/links-before /tmp/links-after
 # clang links ockl.bc from the device-library directory; /opt/rocm/amdgcn is a
-# symlink chain to it. comgr keeps its own embedded copy and is not changed
-# here.
+# symlink chain to it. comgr links its own embedded copy, which the LLVM stage
+# builds from the same patched source.
 COPY --from=devlibs-export /ockl.bc /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/ockl.bc
 RUN set -eu; \
     bc=/opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/ockl.bc; \
@@ -155,3 +219,43 @@ RUN set -eu; \
     [ "$n" -eq 1 ] || { echo "FATAL: $n ockl.bc files in the image" >&2; exit 1; }; \
     /opt/rocm/core-10.2/lib/llvm/bin/llvm-dis -o - "$bc" | grep -q 'call void asm sideeffect "", "v"' \
         || { echo "FATAL: $bc lacks the signal-atomic patch" >&2; exit 1; }
+# The AMDGPU code generator is in three files of the base image: libLLVM.so,
+# which clang, lld, opt and every other LLVM tool load; the static archive for
+# anything that links LLVM itself; and libamd_comgr, which links LLVM
+# statically and embeds its own device libraries. All three are replaced, and
+# a build-time search fails the image if any other file still carries the
+# code generator. The probes compile with the image's own clang and comgr and
+# must show the patched code.
+COPY --from=llvm-export / /tmp/rebuilt-llvm/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-comgr-10.2.sh /tmp/llvm-checks/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; \
+    for f in llvm/lib/libLLVM.so.24.0git llvm/lib/libLLVMAMDGPUCodeGen.a libamd_comgr.so.3.5.0; do \
+        new=/tmp/rebuilt-llvm/${f##*/}; \
+        [ -f "$new" ] || { echo "FATAL: the LLVM stage did not export ${f##*/}" >&2; exit 1; }; \
+        [ -f "$lib/$f" ] && [ ! -L "$lib/$f" ] || { echo "FATAL: the base image has no regular file $lib/$f to replace" >&2; exit 1; }; \
+        cp "$new" "$lib/$f"; \
+    done; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    for pair in "llvm/lib/libLLVM.so libLLVM.so.24.0git" "llvm/lib/libLLVM-24git.so libLLVM.so.24.0git" \
+                "llvm/lib/libLLVMAMDGPUCodeGen.a libLLVMAMDGPUCodeGen.a" \
+                "libamd_comgr.so libamd_comgr.so.3.5.0" "libamd_comgr.so.3 libamd_comgr.so.3.5.0"; do \
+        set -- $pair; \
+        resolved=$(readlink -f "$lib/$1"); \
+        cmp "$resolved" "/tmp/rebuilt-llvm/$2" || { echo "FATAL: $lib/$1 resolves to $resolved, not the rebuilt $2" >&2; exit 1; }; \
+    done; \
+    for family in 'libLLVM.so*' 'libamd_comgr.so*' 'libLLVMAMDGPUCodeGen.a'; do \
+        n=$(find / -xdev -type f -name "$family" ! -path '/tmp/rebuilt-llvm/*' 2>/dev/null | wc -l); \
+        [ "$n" -eq 1 ] || { echo "FATAL: $n regular files named $family in the image" >&2; exit 1; }; \
+    done; \
+    ldconfig -p | grep -q -F "libamd_comgr.so.3 (libc6,x86-64) => $lib/libamd_comgr.so.3" \
+        || { echo "FATAL: no ldconfig entry libamd_comgr.so.3 in $lib" >&2; exit 1; }; \
+    carriers=$(grep -r -l -F --binary-files=binary 'si-fold-operands' /opt /usr 2>/dev/null | sort | tr '\n' ' '); \
+    [ "$carriers" = "$lib/libamd_comgr.so.3.5.0 $lib/llvm/lib/libLLVM.so.24.0git $lib/llvm/lib/libLLVMAMDGPUCodeGen.a " ] \
+        || { echo "FATAL: files carrying the AMDGPU code generator: $carriers" >&2; exit 1; }; \
+    sh /tmp/llvm-checks/check-codegen-10.2.sh "$lib/llvm/bin/clang" fixed; \
+    sh /tmp/llvm-checks/check-comgr-10.2.sh "$lib" fixed; \
+    rm -rf /tmp/rebuilt-llvm /tmp/llvm-checks /tmp/links-before /tmp/links-after

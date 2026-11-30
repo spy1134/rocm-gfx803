@@ -1,0 +1,55 @@
+#!/bin/sh
+# Apply the gfx8 code generation patches, and the ockl signal patch that
+# libamd_comgr's embedded device libraries need, to a ROCm/llvm-project
+# therock-10.2 checkout, and make sure that each apply worked. The patch files
+# give the reason and the change.
+#
+# Uses patch -p1: the checkout is sparse, and git apply reports success on a
+# sparse checkout without changing anything.
+#
+# Usage: llvm-gfx8-codegen-10.2.sh <llvm-project dir> <dir holding ockl-gfx8-signal-returning-atomics-10.2.patch>
+set -eu
+
+SRC="${1:?llvm-project directory}"
+DEVLIBS_PATCHES="${2:?device-libs patch directory}"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+T="$SRC/llvm/lib/Target/AMDGPU"
+ISEL="$T/SIISelLowering.cpp"
+DAG="$T/AMDGPUISelDAGToDAG.cpp"
+FIXSGPR="$T/SIFixSGPRCopies.cpp"
+MFI="$T/AMDGPUMachineFunctionInfo.cpp"
+MFIH="$T/AMDGPUMachineFunctionInfo.h"
+SIMFI="$T/SIMachineFunctionInfo.cpp"
+LOWERLDS="$T/AMDGPULowerModuleLDSPass.cpp"
+FOLD="$T/SIFoldOperands.cpp"
+HSAQS="$SRC/amd/device-libs/ockl/src/hsaqs.cl"
+
+for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$HSAQS"; do
+    [ -f "$f" ] || { echo "FATAL: $f is missing; the sparse checkout lacks a directory the patches touch" >&2; exit 1; }
+done
+
+apply() {
+    patch -p1 -d "$SRC" < "$1"
+}
+
+apply "$DEVLIBS_PATCHES/ockl-gfx8-signal-returning-atomics-10.2.patch"
+apply "$SELF_DIR/0001-amdgpu-callee-implicit-kernarg-10.2.patch"
+apply "$SELF_DIR/0002-amdgpu-gfx8-flat-lds-m0-10.2.patch"
+apply "$SELF_DIR/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch"
+apply "$SELF_DIR/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch"
+
+[ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
+    || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
+grep -q 'A callee has no kernarg segment pointer' "$ISEL" \
+    || { echo "FATAL: callee implicit-kernarg patch did not apply to $ISEL" >&2; exit 1; }
+grep -q 'A generic pointer can hit the LDS aperture' "$DAG" \
+    || { echo "FATAL: flat-LDS M0 patch (selection hunk) did not apply to $DAG" >&2; exit 1; }
+grep -q 'range-check LDS accesses against M0' "$FIXSGPR" \
+    || { echo "FATAL: flat-LDS M0 patch (SIFixSGPRCopies hunk) did not apply to $FIXSGPR" >&2; exit 1; }
+grep -q 'MinDynLDSAlign,' "$MFI" && grep -q 'Align MinDynLDSAlign;' "$MFIH" \
+    && grep -q 'MinDynLDSAlign = Align(16);' "$SIMFI" && grep -q 'func, MinAlign);' "$LOWERLDS" \
+    || { echo "FATAL: dynamic-LDS alignment patch did not apply" >&2; exit 1; }
+grep -q 'The e32 form has no clamp bit' "$FOLD" \
+    || { echo "FATAL: carry add/sub clamp patch did not apply to $FOLD" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment and carry add/sub clamp patches applied"

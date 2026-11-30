@@ -1,0 +1,164 @@
+#!/bin/sh
+# Compile one small LLVM IR probe per gfx8 code generation patch for gfx803
+# and check the instructions each patch is about. Needs no GPU.
+#
+#   fixed: every probe must show the patched code (exit 1 otherwise)
+#   stock: every probe must show the bug; this proves a probe still reaches
+#          the code it tests, so that a pass in "fixed" mode means something
+#
+# The probes and the patterns follow the patch headers in this directory.
+#
+# Usage: check-codegen-10.2.sh <clang> fixed|stock
+set -eu
+
+CLANG="${1:?clang}"
+MODE="${2:?fixed or stock}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+cat > "$WORK/kernarg.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+@lds = internal addrspace(3) global [64 x i32] poison, align 4
+@g = addrspace(1) global ptr null, align 8
+define void @callee(i32 %i) #0 {
+  %p = getelementptr [64 x i32], ptr addrspace(3) @lds, i32 0, i32 %i
+  %f = addrspacecast ptr addrspace(3) %p to ptr
+  store ptr %f, ptr addrspace(1) @g, align 8
+  ret void
+}
+define void @trapper() #0 {
+  call void @llvm.trap()
+  unreachable
+}
+define amdgpu_kernel void @k(i32 %i) {
+  call void @callee(i32 %i)
+  call void @trapper()
+  ret void
+}
+declare void @llvm.trap()
+attributes #0 = { noinline }
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"amdhsa_code_object_version", i32 600}
+LL
+
+# The callee is defined elsewhere, so the caller cannot tell whether the
+# returned pointer is in LDS or in global memory, and its accesses stay FLAT.
+cat > "$WORK/flatlds.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+declare ptr @slot(i32, ptr addrspace(1), i1)
+define amdgpu_kernel void @k(ptr addrspace(1) %out, ptr addrspace(1) %gbuf, i32 %v, i1 %useg) {
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %p = call ptr @slot(i32 %t, ptr addrspace(1) %gbuf, i1 %useg)
+  store i32 %v, ptr %p, align 4
+  call void @llvm.amdgcn.s.barrier()
+  %r = sub i32 63, %t
+  %q = call ptr @slot(i32 %r, ptr addrspace(1) %gbuf, i1 %useg)
+  %x = load i32, ptr %q, align 4
+  %o = getelementptr i32, ptr addrspace(1) %out, i32 %t
+  store i32 %x, ptr addrspace(1) %o, align 4
+  ret void
+}
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare void @llvm.amdgcn.s.barrier()
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"amdhsa_code_object_version", i32 600}
+LL
+
+cat > "$WORK/dynlds.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+@mode = internal addrspace(3) global i16 poison, align 2
+@dyn = external addrspace(3) global [0 x i8], align 1
+define amdgpu_kernel void @k(ptr addrspace(1) %out, i16 %m, i32 %v) {
+  store volatile i16 %m, ptr addrspace(3) @mode, align 2
+  store volatile i32 %v, ptr addrspace(3) @dyn, align 4
+  %x = load volatile i16, ptr addrspace(3) @mode, align 2
+  store i16 %x, ptr addrspace(1) %out, align 2
+  ret void
+}
+LL
+
+cat > "$WORK/clamp.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+define amdgpu_kernel void @sub(ptr addrspace(1) %p) {
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %a = getelementptr i32, ptr addrspace(1) %p, i32 %t
+  %x = load i32, ptr addrspace(1) %a
+  %r = call i32 @llvm.usub.sat.i32(i32 %x, i32 1000)
+  store i32 %r, ptr addrspace(1) %a
+  ret void
+}
+define amdgpu_kernel void @add(ptr addrspace(1) %p) {
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %a = getelementptr i32, ptr addrspace(1) %p, i32 %t
+  %x = load i32, ptr addrspace(1) %a
+  %r = call i32 @llvm.uadd.sat.i32(i32 %x, i32 65536)
+  store i32 %r, ptr addrspace(1) %a
+  ret void
+}
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+LL
+
+for p in kernarg flatlds dynlds clamp; do
+    "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
+done
+
+fn() { sed -n "/^$1:/,/^\.Lfunc_end/p" "$2"; }
+
+# 0001: the callee's shared aperture (0xc4) and the trap's queue pointer
+# (0xc8) are read through the implicit-argument pointer in s[8:9].
+fn callee "$WORK/kernarg.s" > "$WORK/callee.s"
+fn trapper "$WORK/kernarg.s" > "$WORK/trapper.s"
+if grep -q 's_load_dword s[0-9]*, s\[8:9\], 0xc4' "$WORK/callee.s" \
+    && grep -q 's_load_dwordx2 s\[0:1\], s\[8:9\], 0xc8' "$WORK/trapper.s" \
+    && ! grep -q 's_mov_b64 s\[[0-9:]*\], 0xc[48]$' "$WORK/callee.s" "$WORK/trapper.s"; then
+    r1=fixed
+elif grep -q 's_mov_b64 s\[[0-9:]*\], 0xc4$' "$WORK/callee.s" && grep -q 's_mov_b64 s\[[0-9:]*\], 0xc8$' "$WORK/trapper.s"; then
+    r1=stock
+else
+    r1=unknown
+fi
+
+# 0002: M0 is set to -1 before the FLAT accesses. The AMDGPU calling
+# convention preserves M0 on gfx6-gfx8, so one initialisation may serve
+# accesses on both sides of a call.
+fn k "$WORK/flatlds.s" > "$WORK/k.s"
+r2=$(awk '
+    /s_mov_b32 m0, -1/ { ok = 1 }
+    /flat_(load|store|atomic)/ { n++; if (ok) good++ }
+    END { if (n == 0) print "unknown"; else if (good == n) print "fixed"; else if (good == 0) print "stock"; else print "unknown" }
+' "$WORK/k.s")
+
+# 0003: the dynamic buffer starts at byte 16, after the 2-byte static
+# variable, and the kernel's fixed LDS size is padded to it.
+if grep -q '\.amdhsa_group_segment_fixed_size 16$' "$WORK/dynlds.s" && grep -q 'v_mov_b32_e32 v[0-9]*, 16$' "$WORK/dynlds.s"; then
+    r3=fixed
+elif grep -q '\.amdhsa_group_segment_fixed_size 2$' "$WORK/dynlds.s" && grep -q 'v_mov_b32_e32 v[0-9]*, 2$' "$WORK/dynlds.s"; then
+    r3=stock
+else
+    r3=unknown
+fi
+
+# 0004: the saturating add and sub keep their clamp bit; the literal is not
+# folded into a VOP2 add or sub.
+if grep -q 'v_subrev_u32_e32 v[0-9]*, vcc, 0x3e8' "$WORK/clamp.s" && grep -q 'v_add_u32_e32 v[0-9]*, vcc, 0x10000' "$WORK/clamp.s"; then
+    r4=stock
+elif [ "$(grep -c -E 'v_(sub|subrev|add)_u32_e64 .* clamp$' "$WORK/clamp.s")" -ge 2 ] \
+    && ! grep -q -E 'v_(sub|subrev|add)_u32_e32 v[0-9]+, vcc, 0x(3e8|10000)' "$WORK/clamp.s"; then
+    r4=fixed
+else
+    r4=unknown
+fi
+
+status=0
+for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4"; do
+    set -- $pair
+    echo "$1 $2: $3"
+    [ "$3" = "$MODE" ] || status=1
+done
+if [ $status -ne 0 ]; then
+    echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
+    exit 1
+fi
+echo "OK: $CLANG shows the $MODE code on all four probes"
