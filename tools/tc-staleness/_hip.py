@@ -43,13 +43,28 @@ def sync(what):
 
 
 class Dev:
-    """Device buffer that mirrors a numpy array."""
+    """Device buffer that mirrors a numpy array, with optional padding of known contents on both sides.
+
+    PAD_BYTES: bytes of padding before and after the array. PAD_FILL: zero | nan | ff. NOFREE=1 never frees.
+    """
+
+    PAD = int(os.environ.get("PAD_BYTES", "0"))
+    FILL = os.environ.get("PAD_FILL", "zero")
 
     def __init__(self, arr):
         self.arr = np.asfortranarray(arr)
         self.nbytes = max(self.arr.nbytes, 4)
-        self.p = c_vp()
-        check_hip(hip.hipMalloc(ctypes.byref(self.p), self.nbytes), "hipMalloc")
+        total = self.nbytes + 2 * self.PAD
+        self.base = c_vp()
+        check_hip(hip.hipMalloc(ctypes.byref(self.base), total), "hipMalloc")
+        if self.PAD:
+            byte = {"zero": 0, "nan": 0xFF, "ff": 0xFF}[self.FILL]
+            if self.FILL == "nan":
+                host = np.full(total // 4 + 1, np.float32("nan"), dtype=np.float32)
+                check_hip(hip.hipMemcpy(self.base, host.ctypes.data_as(c_vp), total, 1), "H2D pad")
+            else:
+                check_hip(hip.hipMemset(self.base, byte, total), "memset pad")
+        self.p = c_vp(self.base.value + self.PAD)
         self.put(self.arr)
 
     def put(self, arr):
@@ -62,7 +77,9 @@ class Dev:
         return out
 
     def free(self):
-        hip.hipFree(self.p)
+        if os.environ.get("NOFREE") == "1":
+            return
+        hip.hipFree(self.base)
 
 
 def fdev(shape, fill=0.0):
