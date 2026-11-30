@@ -1145,6 +1145,19 @@ KL divergence against the CPU on chat-format text, one-token decodes:
 budget is the VRAM free at load, so the greedy text can differ between
 starts; with `--moe-hot-mib` fixed it repeats.
 
+**Reading the KL divergence figures.** This section uses two texts, and
+their figures are not comparable. On plain prose without the chat template
+(two 2048-token or eight 512-token chunks) Gemma 4, an instruction-tuned
+model, has a perplexity near 280, and any change in rounding moves the
+result: a correct GPU build reads 0.34-0.46 against the CPU there, and the
+CPU's own two code paths differ by 0.36. Those figures only compare two
+builds on the same text (the same digits, or a shift inside the error
+bars). On chat turns in the model's own template (six 2048-token chunks,
+llama-perplexity built to parse the template's special tokens, CPU
+perplexity 1.66) the GPU reads 0.012-0.014 against the CPU with the same
+top token for 97.4-97.5% of positions. That is the figure to judge
+correctness by.
+
 **Left.** The CPU experts: close to what DDR4-2800 delivers for the bytes
 they read; fewer bytes (a smaller down-projection type for the Q8_0
 layers), a list counted for the VRAM the 64k context leaves. Then the

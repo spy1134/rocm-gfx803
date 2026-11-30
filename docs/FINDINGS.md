@@ -1640,7 +1640,9 @@ bullets are the original findings (patches 100-105); the rest build on them.
   to the next GPU kernel 145 -> 79 us, Gemma 4 26B-A4B generation 22.0 ->
   22.6 tok/s, the same greedy text and KL divergence against the CPU to
   every printed digit (0.350355 at 2 x 2048, 0.457802 at 8 x 512 one-token
-  batches). Qwen3.6 35B-A3B has no such tensors; its text is unchanged.
+  batches, on plain prose, where this model's figures run high; on chat
+  turns in its own template the GPU reads 0.012-0.014 against the CPU).
+  Qwen3.6 35B-A3B has no such tensors; its text is unchanged.
 - **A hot-expert list made Gemma 4 slower, because its hot path never ran.**
   Patch 140 takes the hot path only for layers without expert biases or
   scales: each side gets the selected ids rewritten (slot numbers on the
