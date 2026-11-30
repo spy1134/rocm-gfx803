@@ -361,8 +361,12 @@ gfx803; the user database of 6.4.4 is ignored.
    (`MIOPEN_ENABLE_LOGGING_CMD=1 MIOPEN_LOG_LEVEL=6`), and time the fp16
    weight-gradient convolutions against the baseline.
 
-**Gate.** `conv_check16`; the correctness-suite sweeps; `MIOpenDriver` with
-`-V 1` for each patched solver. Report the weight-gradient timing.
+**Gate.** The correctness suite (`run_all.sh`), every sweep that passed in
+the baseline; `bn_bwd_driver.sh`; `MIOpenDriver` with `-V 1` for each
+patched solver and for the `conv_check16` shapes in fp32 and fp16 (forward,
+input gradient, weight gradient), called at library level, because PyTorch
+does not exist on 10.2 before A6. `conv_check16.py` itself is a gate item
+of A6. Report the weight-gradient timing.
 
 ### A6. PyTorch
 
@@ -386,7 +390,7 @@ point and several defaults changed.
 **Gate.** Operator sweeps in fp32 and fp16: every operator that passed in
 the baseline passes; the top-k and rocPRIM checks; `gfx803_unet_check`
 stages 1 and 2; `linalg_check.py` 204 of 204; `shim_equal` 46 of 46;
-`eigh_batched_check.py`; the PyTorch-level reproducers of the compiler
+`eigh_batched_check.py`; `conv_check16.py` in fp32 and fp16; the PyTorch-level reproducers of the compiler
 patches (mixed fp16/fp32 elementwise operators, `torch.mode` and
 `torch.sort` in fp16).
 
