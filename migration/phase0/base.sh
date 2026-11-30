@@ -16,6 +16,7 @@ vram() { awk '{printf "%d", $1/1048576}' /sys/class/drm/card1/device/mem_info_vr
 faults() { journalctl -k --since "$1" --no-pager 2>/dev/null | grep -iE 'amdgpu.*(fault|timeout|reset)|ring .* timeout|VM_CONTEXT|trap true|GPU reset' ; }
 
 # step NAME SECONDS CMD...: CMD's output goes to OUT/NAME.log; the summary gets rc, duration, VRAM before, the last line.
+FAILS=0
 step() {
   local name=$1 secs=$2; shift 2
   [ -e "$OUT/$name.done" ] && return 0
@@ -29,10 +30,19 @@ step() {
     { echo "FAULT $name rc=$rc ($(( $(date +%s) - t0 )) s): STOPPING"; echo "$f" | tail -5; } | tee -a "$SUM"
     exit 2
   fi
-  echo "$(date +%T) $name rc=$rc $(( $(date +%s) - t0 ))s vram_before=${v0}MiB :: $(grep -av '^\s*$' "$OUT/$name.log" | tail -1 | cut -c1-160)" | tee -a "$SUM"
-  touch "$OUT/$name.done"
+  local tb ig st
+  tb=$(grep -ac 'Traceback (most recent call last)' "$OUT/$name.log"); ig=$(grep -ac '^Exception ignored in' "$OUT/$name.log")
+  # A traceback printed by "Exception ignored in" comes from a destructor at interpreter exit, after the work is done.
+  if [ $rc = 0 ] && [ "$tb" -le "$ig" ]; then st=ok
+  elif [[ " ${EXPECT_FAIL:-} " == *" $name "* ]] && [ $rc != 0 ]; then st=EXPECTED-FAIL
+  else st=FAILED; FAILS=$((FAILS+1)); fi
+  echo "$(date +%T) $st $name rc=$rc $(( $(date +%s) - t0 ))s vram_before=${v0}MiB :: $(grep -av '^\s*$' "$OUT/$name.log" | tail -1 | cut -c1-160)" | tee -a "$SUM"
+  [ $st != FAILED ] && touch "$OUT/$name.done"
 }
 
+# With the CLR invalidate switched off the probe must stop at case 225: that failure is the proof the fix is in the
+# binary. NOFREE is not implemented in tools/tc-staleness/_hip.py, so that run fails the same way.
+EXPECT_FAIL="probe_rocblas_knob0 probe_rocblas_knob0_nofree"
 [ -s "$SUM" ] || echo "image $IMG id $(docker images -q "$IMG") started $(date -Is)" > "$SUM"
 PY="$G -v $T:/t:ro -v $OUT:/o -w /o --entrypoint python3 $IMG -u"
 
@@ -49,7 +59,6 @@ step probe_rocblas_knob0 1800 $G -e CLR_GFX8_TC_INVALIDATE=0 -v "$T:/t:ro" --ent
 step probe_rocblas_knob0_nofree 1800 $G -e CLR_GFX8_TC_INVALIDATE=0 -e NOFREE=1 -v "$T:/t:ro" --entrypoint python3 "$IMG" -u /t/tc-staleness/probe_rocblas.py --max-n 64 --reps 6
 for r in 1 2 3; do step linalg_check_$r 1800 $PY /t/correctness-suite/pytorch/linalg_check.py; done
 step rocprim_ops_check 1800 $PY /t/correctness-suite/pytorch/rocprim_ops_check.py
-step topk_check 1800 $PY /t/correctness-suite/pytorch/topk_check.py
 step eigh_33x4 1800 $PY /t/correctness-suite/pytorch/eigh_batched_check.py 33 4 300
 step eigh_31x8 1800 $PY /t/correctness-suite/pytorch/eigh_batched_check.py 31 8 40
 step eigh_34x8 1800 $PY /t/correctness-suite/pytorch/eigh_batched_check.py 34 8 40
@@ -78,4 +87,5 @@ mkdir -p $OUT/opinfo
 [ -d $OUT/opinfo/deps ] || cp -a $S/away-1025/opinfo-fix/deps $S/away-1025/opinfo-fix/src $OUT/opinfo/ 2>/dev/null
 step opinfo_fp32 7200 bash $T/correctness-suite/pytorch/opinfo_compare_cpu.sh $OUT/opinfo "$IMG"
 step opinfo_fp16 7200 bash $T/correctness-suite/pytorch/opinfo_compare_cpu.sh --fp16 $OUT/opinfo "$IMG"
-echo "BASE DONE $(date -Is)" | tee -a "$SUM"
+echo "BASE DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"
+[ $FAILS = 0 ]

@@ -22,6 +22,7 @@ mkdir -p $OUT/texts; cp -n $R/workspace/scratch/k-1123/chat-text.txt $R/workspac
 vram() { awk '{printf "%d", $1/1048576}' /sys/class/drm/card1/device/mem_info_vram_used; }
 faults() { journalctl -k --since "$1" --no-pager 2>/dev/null | grep -iE 'amdgpu.*(fault|timeout|reset)|ring .* timeout|VM_CONTEXT|trap true|GPU reset|pin failed' ; }
 cleanup() { docker rm -f q38srv >/dev/null 2>&1; [ "$(docker inspect -f '{{.State.Running}}' ollama 2>/dev/null)" = true ] && $R/start-ollama.sh --stop; }
+FAILS=0
 step() {
   local name=$1 secs=$2; shift 2
   [ -e "$OUT/$name.done" ] && return 0
@@ -32,8 +33,14 @@ step() {
   if [ -n "$f" ]; then
     cleanup; { echo "FAULT $name rc=$rc ($(( $(date +%s) - t0 )) s): STOPPING"; echo "$f" | tail -5; } | tee -a "$SUM"; exit 2
   fi
-  echo "$(date +%T) $name rc=$rc $(( $(date +%s) - t0 ))s vram_before=${v0}MiB :: $(grep -av '^\s*$' "$OUT/$name.log" | tail -1 | cut -c1-400)" | tee -a "$SUM"
-  [ $rc = 0 ] && touch "$OUT/$name.done"
+  local tb ig st
+  tb=$(grep -ac 'Traceback (most recent call last)' "$OUT/$name.log"); ig=$(grep -ac '^Exception ignored in' "$OUT/$name.log")
+  # A traceback printed by "Exception ignored in" comes from a destructor at interpreter exit, after the work is done.
+  if [ $rc = 0 ] && [ "$tb" -le "$ig" ]; then st=ok
+  elif [[ " ${EXPECT_FAIL:-} " == *" $name "* ]] && [ $rc != 0 ]; then st=EXPECTED-FAIL
+  else st=FAILED; FAILS=$((FAILS+1)); fi
+  echo "$(date +%T) $st $name rc=$rc $(( $(date +%s) - t0 ))s vram_before=${v0}MiB :: $(grep -av '^\s*$' "$OUT/$name.log" | tail -1 | cut -c1-400)" | tee -a "$SUM"
+  [ $st != FAILED ] && touch "$OUT/$name.done"
 }
 [ -s "$SUM" ] || echo "image $IMG id $(docker images -q $IMG) started $(date -Is)" > "$SUM"
 cleanup
@@ -68,7 +75,7 @@ ollama_run() {  # TAG LABEL: one Ollama start, one llmbench pass, the runner's l
   docker logs ollama 2>&1 | grep -E 'MoE experts in system|moe-hot|model buffer size|KV buffer size|compute buffer size|offloaded' | tail -12
   cleanup; return $rc
 }
-export R H OUT; export -f vram cleanup ollama_run q38_run
+export R H OUT; export -f vram cleanup ollama_run
 step bench-gemma-1 3600 bash -c 'ollama_run "$@"' _ gemma-4-26b-heretic-ara:64k gemma-1
 step bench-gemma-2 3600 bash -c 'ollama_run "$@"' _ gemma-4-26b-heretic-ara:64k gemma-2
 step bench-q35-1 3600 bash -c 'ollama_run "$@"' _ qwen3.6-35b-heretic:32k q35-1
@@ -80,6 +87,8 @@ q38_run() {  # LABEL SPEC: the image's llama-server with Qwen3.8 27B (workspace/
   docker logs q38srv 2>&1 | grep -E 'model buffer size|KV buffer size|compute buffer size|offloaded|draft acceptance' | tail -10
   cleanup; return $rc
 }
+export R H OUT; export -f vram cleanup ollama_run q38_run
 step bench-q38-plain 7200 bash -c 'q38_run "$@"' _ q38-plain ""
 step bench-q38-mtp1 7200 bash -c 'q38_run "$@"' _ q38-mtp1 mtp
-echo "LLM DONE $(date -Is)" | tee -a "$SUM"
+echo "LLM DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"
+[ $FAILS = 0 ]
