@@ -59,7 +59,17 @@
 # source fallbacks) are byte-identical; the tree at rocm-libraries therock-10.2
 # carries 103,741 non-1 entries, all of which the expression below rewrites.
 #
-# NOT YET RE-VERIFIED ON REAL HARDWARE against the ROCm 10.2 build.
+# Verified on an RX 590 (gfx803) with the ROCm 10.2 build, image
+# rocm-gfx803:rocm10.2-a4 (cfe615bbad16), by forcing every applicable solution
+# by index for 21 fp32 NN shapes from 1x1x1 to 1024x1024x1024 and 768x768x3072,
+# 5 calls each (tools/repros/rocblas_sweep.cpp):
+#
+#   rocBLAS built without this rewrite : 95 of 235 shape/solution pairs wrong,
+#                                        all of them the 5 WGM8 assembly
+#                                        solutions (KLA), on every shape they
+#                                        apply to; WGM8 source (KLS) and WGM1
+#                                        assembly solutions right
+#   with this rewrite                  : 0 of 235 wrong
 #
 # Stays a sed script rather than a .patch file: this is a tree-wide rewrite
 # across every *.yaml file under Logic/, count and file set unbounded, not a

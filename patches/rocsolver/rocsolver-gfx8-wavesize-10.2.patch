@@ -30,7 +30,17 @@ WHAT
 ----
 WarpSize is 64 under __GFX8__ or __GFX9__.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE.
+Verified on an RX 590 (gfx803), image rocm-gfx803:rocm10.2-a4 (cfe615bbad16),
+with rocsolver_[sd]gecon against LAPACK's gecon on the same LU factors
+(tools/a4-blas/solver.py gecon, n = 16, 32, 33, 64, 100, 257, 1000):
+
+  without this patch : rcond exactly half of LAPACK's for every n >= 33
+                       (n = 33 float32: 4.381031e-05 against 8.762063e-05),
+                       right for n <= 32; 10 of 14 cases wrong
+  with this patch    : all 14 within 1.2e-06 of LAPACK
+
+The other rocSOLVER results (tools/a4-blas/solver.py linalg, 224 cases, and
+the batched syevd loops) are the same with and without it.
 
 --- a/library/src/include/lib_device_helpers.hpp
 +++ b/library/src/include/lib_device_helpers.hpp
