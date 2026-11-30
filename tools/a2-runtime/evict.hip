@@ -24,7 +24,8 @@
 #include <thread>
 
 __global__ void tick(unsigned long long* count) {
-    if (threadIdx.x == 0) atomicAdd(count, 1ull);
+    // One count per launch, whatever the grid size.
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(count, 1ull);
     long long t0 = clock64();
     while (clock64() - t0 < 1000) {}
 }
