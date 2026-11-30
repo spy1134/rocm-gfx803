@@ -101,7 +101,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A8 | LLM image on the 10.2 base | not started | |
 | A9 | Optional: MIGraphX and ONNX Runtime | not started | |
 | A10 | Speed pass, docs, cleanup, swap | not started | |
-| B1 | Unpatched llama.cpp b12734 on the card (6.4.4 base) | running since 2026-11-30 | `migration/results/b1.md` on `llama-b12734` |
+| B1 | Unpatched llama.cpp b12734 on the card (6.4.4 base) | done 2026-11-30 (21004/21004 operator tests; divergence level with the baseline; prompts at 5-22% of baseline speed until the patches return) | `migration/results/b1.md` on `llama-b12734` |
 | B2 | Correctness patches and clean carries | not started | |
 | B3 | MoE: upstream expert cache against ours; scheduler patches | not started | |
 | B4 | Largest measured speedups | not started | |
@@ -431,8 +431,8 @@ library names moved from `.so.0` to `.so.1`.
 | Phase | Work | Gate |
 | --- | --- | --- |
 | B1 | Build unpatched b12734 through Ollama 0.40.19 on the 6.4.4 builder. Compile probe for the wave-sync macro. Full `test-backend-ops` on the card. Each failure classed: also on the CPU, also in b11232, or new | A list of failures with a class each; the three baseline models load and their divergence against the CPU is measured |
-| B2 | 138, 132, then the clean carries 104, 105, 107, 119, 135, 090, 149, and the GPU discovery timeout patch | `test-backend-ops`; divergence no worse than B1 |
-| B3 | Measure upstream's expert cache with a hot list against the baseline's hot path, then decide which the stack uses. Port the scheduler group (108, 112, 126, 139, 140, 141, 143, 146, 150) to fit that choice | Gemma 4 and Qwen3.6 35B: divergence, greedy text, tokens per second against the baseline |
+| B2 | First, diagnosis only: on Gemma 4's chat text with the turn markers as control tokens, GPU and CPU disagree by 15 to 25 nats on single tokens (mean 0.030 to 0.035), in the shipped stack and in b12734 alike. Find the positions, and which side is wrong. Then 138, 132, the clean carries 104, 105, 107, 119, 135, 090, 149, and the GPU discovery timeout patch | The Gemma 4 outliers have a located cause; `test-backend-ops`; divergence no worse than B1 on both Gemma 4 token streams |
+| B3 | Measure upstream's expert cache with a hot list against the baseline's hot path, then decide which the stack uses (B1's first pass: with every expert in RAM and the fit target unchanged it is level with the plain fit; raising the fit target for it moves whole layers to the CPU and costs 30 to 55%). Trace the 550 to 740 MiB of VRAM that appear after the fit's plan on the MoE models. Port the scheduler group (108, 112, 126, 139, 140, 141, 143, 146, 150) to fit that choice | Gemma 4 and Qwen3.6 35B: divergence, greedy text, tokens per second against the baseline |
 | B4 | 100; 106, 127, 137; 101, 128; 118, 148; 117 | Each patch: its header's measurement repeated |
 | B5 | One change for the new attention signature, then 102, 129, 130, 131, 136, 144, 145 | Attention cases of `test-backend-ops`; long-context speed |
 | B6 | 103, 133; 111, 113, 114, 115, 116; 122, 142 | As B4 |

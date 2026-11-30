@@ -146,8 +146,13 @@ limit of 1e-7 (`llm/tbo-run1.log`); the same case passed in the second run and i
 | | -ub 2 (MTP verify batch) | 0.001668 ± 0.000052 | 97.85% | 4.7749 |
 
 The hot-list figure depends on the hot budget, which follows free VRAM at load (here `LLAMA_ARG_FIT_TARGET=2200`).
-Gemma 4 figures are valid only on the chat-format text with special-token parsing; plain-prose figures are not
-comparable.
+The Gemma 4 text is chat-formatted, but in the reference file its turn markers are tokenized as plain text
+(`<|turn>` = `<`, `|`, `turn`, `>`), not as control tokens: llama-perplexity of this stack does not parse them, although
+its source carries the special-token change. The Gemma 4 figures above are therefore valid for that token stream only.
+On the stream with control tokens, which is what a chat request produces, the same GPU libraries score 0.035110 against
+a CPU reference made by llama.cpp b12734, with single tokens above 15 nats (`migration/results/b1.md` on
+`llama-b12734`, sections 5 and 7). A later gate that uses this text states which stream it scores. Plain-prose
+figures are not comparable with either.
 
 **Greedy text and speed** (`llmbench.py`, `prompts.json`: six short prompts at 256 tokens (27B: 200), a 2k and an 8k
 prompt at 128 tokens, each long prompt twice; thinking off; temperature 0, top_k 1, seed 1). Gemma 4 and Qwen3.6 35B
