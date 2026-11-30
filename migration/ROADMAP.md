@@ -91,7 +91,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | --- | --- | --- | --- |
 | S | Source survey of every patch against the new refs | done 2026-11-29 | `migration/survey/*.md` |
 | 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
-| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | running since 2026-11-30 | `migration/results/a1.md` |
+| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | gate review 2026-11-30: HSA level passes, HIP blocked by the image extension (decision needed) | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | not started | |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | not started | |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
