@@ -1,0 +1,48 @@
+rocSOLVER: WarpSize is 64 on GFX8 as well as on GFX9.
+
+WHY
+---
+lib_device_helpers.hpp sets the compile-time wave size WarpSize to 64 only
+under __GFX9__ and to 32 everywhere else, so gfx803, which runs 64-lane waves,
+gets 32. The same file enables its DPP wave reductions for __GFX8__ and takes
+their 64-lane sequence there; reduce_wave_sum then leaves the sum of all 64
+lanes in every lane. The condition-number estimator (LACN2, the kernels
+lacn2_jump1 and lacn2_jump5 in lapack_device_functions.hpp, which
+rocsolver_<t>gecon runs) stores one partial sum per WarpSize lanes and adds
+them up:
+
+    if(tid % WarpSize == 0) sval[tid / WarpSize] = sum;
+    ...
+    for(k = 1; k < min(LACN2_BLOCKSIZE / WarpSize, (n + WarpSize - 1) / WarpSize); k++)
+        sum += sval[k];
+
+With WarpSize 32, lane 32 stores the sum of its 64-lane wave a second time, so
+for n of 33 and more every wave's sum is counted twice and the 1-norm estimate,
+and with it rcond, comes out wrong without an error. gecon is the only routine
+that reaches that indexing; the other uses of WarpSize size shared arrays,
+which only grow. The rocSOLVER of ROCm 6.4.4 has no gecon, and
+hipSOLVER and PyTorch do not call it.
+
+Wave32 GPUs (GFX10 and newer) keep 32. GFX7 and older are wave64 too but are
+not build targets of this library.
+
+WHAT
+----
+WarpSize is 64 under __GFX8__ or __GFX9__.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE.
+
+--- a/library/src/include/lib_device_helpers.hpp
++++ b/library/src/include/lib_device_helpers.hpp
+@@ -35,7 +35,10 @@
+ #include "lib_macros.hpp"
+ #include "libcommon.hpp"
+ 
+-#if defined(__GFX9__)
++// GFX8 and GFX9 run 64-lane waves. Kernels store one partial result per
++// WarpSize lanes (LACN2's lacn2_jump1/5), and reduce_wave_sum leaves the whole
++// 64-lane sum in every lane, so 32 on a 64-lane GPU stores each sum twice.
++#if defined(__GFX8__) || defined(__GFX9__)
+ __device__ static constexpr int WarpSize = 64;
+ #else
+ __device__ static constexpr int WarpSize = 32;
