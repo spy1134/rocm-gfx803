@@ -1,7 +1,12 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): dynamic LDS is
 16-byte aligned where LDS accesses must be aligned
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in rocm-gfx803:rocm10.2-a3
+(sha256:516ac68a22bbdc304e7d6e304a55768df3342d32c8efc3e3755b02ce0b91dce5):
+tools/a3-compiler/dynlds.hip, built with the image's hipcc: out[0] is right
+for fp16 and fp32, with the scratch store inline and in a non-inlined
+function. Built with the stock 10.2 compiler, the fp16 kernel with the
+function returns 5.96e-05. Not run on 10.2 yet: torch.mode.
 
 Generic (subtargets without unaligned DS access: gfx8 and older; gfx803 is
 where it was found and tested). The same code is in llvm-project main.
@@ -15,7 +20,9 @@ CUDA code relies on it: it declares the buffer as char and casts it to
 wider types. On gfx9 and later unaligned DS accesses work, so the cast is
 harmless there. gfx8 has no unaligned DS access: a ds_write_b32 or
 ds_read_b32 at an address that is not a multiple of 4 uses the address
-rounded down, and reads or overwrites the bytes before it.
+rounded down, and reads or overwrites the bytes before it (an explicit
+ds_write_b32 at LDS byte 2 writes bytes 0-3 on the RX 590, with the ROCm
+6.4.4 and with the 10.2 runtime).
 
 PyTorch's torch.mode (TensorModeKernel.cuh, compute_mode) keeps the mode in
 a static `__shared__ T mode` and later reuses the dynamic buffer as
@@ -29,10 +36,15 @@ ROCm 6.4.4). fp32 is right, because there the static size is 4.
 The shipped ROCm 10.2 compiler places the dynamic buffer the same way: a
 gfx803 kernel with a 2-byte static LDS variable and an
 `external addrspace(3) global [0 x i8], align 1` written as i32 gets
-`ds_write_b32` at byte 2 and `.amdhsa_group_segment_fixed_size 2`.
+`ds_write_b32` at byte 2 and `.amdhsa_group_segment_fixed_size 2`. Where it
+can see the buffer's address in the access, LLVM 24 splits a 4-byte access
+at byte 2 into byte accesses, which is right but slow; a non-inlined
+function that gets the buffer as a pointer cannot, and its 4-byte store
+lands on the aligned-down address.
 
 Repro (hipcc -O2 --offload-arch=gfx803):
 
+  __attribute__((noinline)) __device__ void put(unsigned* p, unsigned i, unsigned v) { p[i] = v; }
   template <typename T> __global__ void k(const T* in, T* out) {
       extern __shared__ char shmem[];
       T* smem = reinterpret_cast<T*>(shmem);
@@ -40,14 +52,15 @@ Repro (hipcc -O2 --offload-arch=gfx803):
       __shared__ T mode;
       if (threadIdx.x == 0) mode = smem[3];
       __syncthreads();
-      if (threadIdx.x < 16) reinterpret_cast<unsigned*>(shmem)[threadIdx.x] = 1000u + threadIdx.x;
+      if (threadIdx.x < 16) put(reinterpret_cast<unsigned*>(shmem), threadIdx.x, 1000u + threadIdx.x);
       __syncthreads();
       if (threadIdx.x == 0) out[0] = mode; }
 
 With T = __half and the shipped compiler shmem is at LDS byte 2 and out[0]
-is 5.96e-05 (0x03E8, the low half of 1000); declared
-`extern __shared__ __attribute__((aligned(16))) char shmem[]` it is at byte
-16 and out[0] is the expected value.
+is 5.96e-05 (0x03E8, the low half of 1000) on the RX 590; with the store
+written inline instead of in put() it is right. Declared
+`extern __shared__ __attribute__((aligned(16))) char shmem[]` the buffer is
+at byte 16 and both forms are right.
 
 WHAT
 ----

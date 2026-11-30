@@ -1,7 +1,16 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): callees read implicit
 kernel arguments through the implicit-argument pointer
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in rocm-gfx803:rocm10.2-a3
+(sha256:516ac68a22bbdc304e7d6e304a55768df3342d32c8efc3e3755b02ce0b91dce5):
+tools/a3-compiler/kernarg.hip, built with the image's hipcc: a non-inlined
+function that makes a generic pointer to its own stack returns the right sum
+in 256 of 256 lanes, and a non-inlined __builtin_trap() ends the process with
+HSA_STATUS_ERROR_EXCEPTION (code 0x1016) and a trap interrupt, no VM fault.
+The same program built with the stock 10.2 compiler ends in a GPU memory
+fault at address 0 (VM fault at page 0, read from TC4). hipRTC through the
+rebuilt comgr reads the aperture through s[8:9] (check-comgr-10.2.sh). Not
+run on 10.2 yet: PyTorch's mixed fp16/fp32 elementwise ops.
 
 Generic (all pre-gfx9 targets with code object v5 or later; gfx803 is where it
 was found and tested). The same code is in llvm-project main.
