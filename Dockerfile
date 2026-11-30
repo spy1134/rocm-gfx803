@@ -15,12 +15,17 @@
 # patches/llvm/, because LLVM generates wrong gfx8 code for non-inlined
 # functions that need implicit kernel arguments, for generic accesses that
 # land in LDS, for dynamic LDS reached through wider types, and for saturating
-# adds with a literal. The reasons are in the patch headers. Every other
-# library is the base image's own. gfx803 has no HIP image or texture objects
-# with this runtime.
+# adds with a literal. rocBLAS (with its Tensile kernels), rocSOLVER and
+# rocSPARSE carry no gfx803 code in the base image and are built here for
+# gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
+# Tensile logic that generates wrong gfx803 assembly, rocSOLVER with its wave
+# size corrected for GFX8. The SGEMM shim (patches/sgemm-shim-batched/), which
+# takes rocBLAS's fp32 and fp16 GEMMs onto faster kernels, is preloaded. The
+# reasons are in the patch headers. Every other library is the base image's
+# own. gfx803 has no HIP image or texture objects with this runtime.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a3 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-a4 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
@@ -153,7 +158,10 @@ RUN sh /patches/llvm/build-llvm-10.2.sh check
 FROM scratch AS llvm-export
 COPY --from=llvm-check /llvm-out/ /
 
-FROM ${BASE_IMAGE}
+# The runtime and the compiler; the math libraries below build in stages
+# that start here, so that their device code goes through the patched code
+# generator, and the image itself is this stage plus their libraries.
+FROM ${BASE_IMAGE} AS toolchain
 # /opt/rocm/lib is a chain of symlinks (alternatives) to core-10.2/lib, and a
 # wildcard copy through a symlinked directory can silently match nothing, so
 # files go to the real directory by name, and the check below fails the build
@@ -259,3 +267,111 @@ RUN set -eu; \
     sh /tmp/llvm-checks/check-codegen-10.2.sh "$lib/llvm/bin/clang" fixed; \
     sh /tmp/llvm-checks/check-comgr-10.2.sh "$lib" fixed; \
     rm -rf /tmp/rebuilt-llvm /tmp/llvm-checks /tmp/links-before /tmp/links-after
+
+# rocBLAS, rocSOLVER and rocSPARSE live in rocm-libraries; their own
+# repositories have no ROCm 10 tags. The commit is the one tag therock-10.2
+# points to and the base image's therock_manifest.json names. rocBLAS finds
+# Tensile in shared/tensile.
+FROM toolchain AS math-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build pkgconf python3-venv python3-pip \
+        libmsgpack-cxx-dev libfmt-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG ROCM_LIBRARIES_COMMIT=8faffed0f978198ccf6fcfbd57e8db6afc83f35f
+RUN git init -q /rocm-libraries \
+    && cd /rocm-libraries \
+    && git remote add origin https://github.com/ROCm/rocm-libraries.git \
+    && git sparse-checkout set projects/rocblas projects/rocsolver projects/rocsparse shared/tensile \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm/check-codegen-10.2.sh /patches/llvm/check-codegen-10.2.sh
+
+# Tensile's virtual environment installs its Python packages from PyPI at
+# configure time.
+FROM math-builder AS rocblas-builder
+COPY patches/rocblas/build-rocblas-10.2.sh patches/rocblas/wgm-miscompute-10.2.sh /patches/rocblas/
+RUN sh /patches/rocblas/build-rocblas-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocblas/build-rocblas-10.2.sh build
+RUN sh /patches/rocblas/build-rocblas-10.2.sh stage
+
+FROM scratch AS rocblas-export
+COPY --from=rocblas-builder /rocblas-out/ /
+
+FROM math-builder AS rocsolver-builder
+COPY patches/rocsolver/build-rocsolver-10.2.sh patches/rocsolver/rocsolver-gfx8-wavesize-10.2.sh \
+     patches/rocsolver/rocsolver-gfx8-wavesize-10.2.patch /patches/rocsolver/
+RUN sh /patches/rocsolver/build-rocsolver-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocsolver/build-rocsolver-10.2.sh build
+RUN sh /patches/rocsolver/build-rocsolver-10.2.sh stage
+
+FROM scratch AS rocsolver-export
+COPY --from=rocsolver-builder /rocsolver-out/ /
+
+FROM math-builder AS rocsparse-builder
+COPY patches/rocsparse/build-rocsparse-10.2.sh patches/rocsparse/check-clang.sh /patches/rocsparse/
+RUN sh /patches/rocsparse/build-rocsparse-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocsparse/build-rocsparse-10.2.sh build
+RUN sh /patches/rocsparse/build-rocsparse-10.2.sh stage
+
+FROM scratch AS rocsparse-export
+COPY --from=rocsparse-builder /rocsparse-out/ /
+
+# The SGEMM shim the image preloads (its header says why), and the first,
+# narrower shim, kept for A/B comparisons only. Their own stage, so that a
+# shim change rebuilds nothing else.
+FROM toolchain AS shim-builder
+COPY patches/sgemm-shim-batched/ /shim-src/batched/
+COPY patches/rocblas/sgemm-shim/ /shim-src/original/
+RUN mkdir -p /shim-out \
+    && hipcc -O2 -fPIC -shared --offload-arch=gfx803 /shim-src/batched/sgemm_shim.cpp \
+        -o /shim-out/libgfx803_sgemm_shim_batched.so -lrocblas -ldl \
+    && hipcc -O2 -fPIC -shared --offload-arch=gfx803 /shim-src/original/sgemm_shim.cpp \
+        -o /shim-out/libgfx803_sgemm_shim.so -lrocblas -ldl \
+    && for sym in rocblas_sgemm rocblas_gemm_ex rocblas_sgemm_strided_batched rocblas_gemm_strided_batched_ex; do \
+        nm -D --defined-only /shim-out/libgfx803_sgemm_shim_batched.so | grep -qw "$sym" \
+            || { echo "FATAL: the shim does not export $sym" >&2; exit 1; }; \
+    done
+
+FROM toolchain
+# The three libraries replace the stock files by name, as the runtime ones
+# above do; rocBLAS's Tensile files for gfx803 go into their own directory
+# under rocblas/library, which rocBLAS searches before the flat layout of the
+# stock files. Afterwards each SONAME link must resolve to the rebuilt file and
+# no other file of the family may exist in the image.
+COPY --from=rocblas-export / /tmp/rebuilt-math/
+COPY --from=rocsolver-export / /tmp/rebuilt-math/
+COPY --from=rocsparse-export / /tmp/rebuilt-math/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; \
+    soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }; \
+    [ ! -e "$lib/rocblas/library/gfx803" ] || { echo "FATAL: the base image already has $lib/rocblas/library/gfx803" >&2; exit 1; }; \
+    cp -r /tmp/rebuilt-math/lib/rocblas/library/gfx803 "$lib/rocblas/library/"; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    for so in librocblas.so.5 librocsolver.so.0 librocsparse.so.1; do \
+        stock=$(readlink -f "$lib/$so"); \
+        new=/tmp/rebuilt-math/lib/${stock##*/}; \
+        [ -f "$new" ] || { echo "FATAL: no rebuilt ${stock##*/} for $so" >&2; exit 1; }; \
+        [ "$(soname "$new")" = "$so" ] || { echo "FATAL: ${new##*/} has SONAME $(soname "$new"), expected $so" >&2; exit 1; }; \
+        cp "$new" "$stock"; \
+    done; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    for so in librocblas.so.5 librocsolver.so.0 librocsparse.so.1; do \
+        resolved=$(readlink -f "$lib/$so"); \
+        cmp "$resolved" "/tmp/rebuilt-math/lib/${resolved##*/}" || { echo "FATAL: $lib/$so resolves to $resolved, not the rebuilt file" >&2; exit 1; }; \
+        twins=$(find / -xdev -type f -name "${so%%.so*}.so*" ! -path "$resolved" ! -path '/tmp/rebuilt-math/*' 2>/dev/null); \
+        [ -z "$twins" ] || { echo "FATAL: other files of the $so family: $twins" >&2; exit 1; }; \
+        ldconfig -p | grep -q -F "$so (libc6,x86-64) => $lib/$so" || { echo "FATAL: no ldconfig entry $so in $lib" >&2; exit 1; }; \
+        objcopy -O binary --only-section=.hip_fatbin "$resolved" /tmp/fatbin.bin; \
+        grep -a -q 'amdgcn-amd-amdhsa--gfx803' /tmp/fatbin.bin || { echo "FATAL: $resolved has no gfx803 code object" >&2; exit 1; }; \
+    done; \
+    [ -f "$lib/rocblas/library/gfx803/TensileLibrary_lazy_gfx803.dat" ] \
+        || { echo "FATAL: no gfx803 Tensile library in $lib/rocblas/library/gfx803" >&2; exit 1; }; \
+    rm -rf /tmp/rebuilt-math /tmp/links-before /tmp/links-after /tmp/fatbin.bin
+# Last, so that the steps above run without it.
+COPY --from=shim-builder /shim-out/ /opt/rocm/core-10.2/lib/
+ENV LD_PRELOAD=/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so
