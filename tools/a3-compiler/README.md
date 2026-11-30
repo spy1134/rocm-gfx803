@@ -21,7 +21,7 @@ binary runs with the compiler libraries it was built with.
 | `kernarg.hip` | 0001 | every lane of a non-inlined function that makes a generic pointer to its own stack gets its sum | the callee reads the private aperture base from address 0xc0: a GPU memory access fault |
 | `kernarg.hip trap` | 0001 | a non-inlined `__builtin_trap()` ends the process with a trap report | the queue pointer is read from address 0xc8: a memory access fault instead of the trap |
 | `flatlds.hip` | 0002 | values written and read through a generic pointer that a non-inlined function returns into LDS, with M0 as the wave finds it and after M0 was set to 0 | with M0 below the address the accesses are dropped: loads return 0. The stock compiler also needs 0001 here, so without both patches the callee faults first |
-| `dynlds.hip` | 0003 | the static `mode` survives a 4-byte store into dynamic LDS (fp16 and fp32) | dynamic LDS at byte 2: the store lands at byte 0 and `mode` reads 5.96e-05 |
+| `dynlds.hip` | 0003 | the static `mode` survives a 4-byte store into dynamic LDS (fp16 and fp32, inline and in a non-inlined function) | dynamic LDS at byte 2: the store in the function lands at byte 0 and `mode` reads 5.96e-05 (the inline store is split into byte stores by LLVM 24 and stays right) |
 | `clamp.hip` | 0004 | saturating subtract of 1000 and add of 65536 match the host | the results wrap |
 | `mergesort` | 0004 | rocPRIM's merge sort: 0 out of order, 0 values wrong at 1,100, 3,000 and 300,000 items | out-of-order keys and detached values from about 1,024 items |
 | `rtclaunch.hip` | device-libs, through comgr | a hiprtc-compiled kernel prints from 1 and 64 lanes and every launch returns | the launch never returns: run it under a time limit |
