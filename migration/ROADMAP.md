@@ -31,9 +31,14 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
   own working tree next to the main one (`../rocm-gfx803-rocm10`). The
   Dockerfiles, patches and docs of the new stack change here. Docker builds
   for the new stack use this tree as their context.
-- **Track B, the llama.cpp and Ollama rebase**: branch `main`, in the main
-  working tree, on the 6.4.4 base. It does not depend on the ROCm version.
-  `rocm10.2` merges `main` at the start of phase A8.
+- **Track B, the llama.cpp and Ollama rebase**: branch `llama-b12734`
+  (from `main`), in its own working tree (`../rocm-gfx803-llama`), on the
+  6.4.4 base. It does not depend on the ROCm version. `main` keeps building
+  the shipped images while the patches are re-ported one at a time; the
+  branch merges into `main` when B8 passes and the owner agrees, and
+  `rocm10.2` merges it at the start of phase A8. Track B writes its phase
+  results into `migration/results/` on its own branch; the status table
+  below is updated at each gate.
 - The 6.4.4 images (`rocm-gfx803:rocm6.4.4`, `rocm-gfx803-comfyui:latest`,
   `rocm-gfx803-ollama:latest`) stay untouched and usable until the final
   swap. New-stack images are tagged `rocm-gfx803:rocm10.2-<phase>` and never
@@ -85,8 +90,8 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | Phase | What | State | Result file |
 | --- | --- | --- | --- |
 | S | Source survey of every patch against the new refs | done 2026-11-29 | `migration/survey/*.md` |
-| 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | gate review (run done 2026-11-30) | `migration/BASELINE.md`, `migration/results/phase0.md` |
-| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | not started | |
+| 0 | Baseline of the 6.4.4 stack: reference outputs and speeds | done 2026-11-30 | `migration/BASELINE.md`, `migration/results/phase0.md` |
+| A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | running since 2026-11-30 | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | not started | |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | not started | |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | not started | |
@@ -96,7 +101,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A8 | LLM image on the 10.2 base | not started | |
 | A9 | Optional: MIGraphX and ONNX Runtime | not started | |
 | A10 | Speed pass, docs, cleanup, swap | not started | |
-| B1 | Unpatched llama.cpp b12734 on the card (6.4.4 base) | not started | |
+| B1 | Unpatched llama.cpp b12734 on the card (6.4.4 base) | running since 2026-11-30 | `migration/results/b1.md` on `llama-b12734` |
 | B2 | Correctness patches and clean carries | not started | |
 | B3 | MoE: upstream expert cache against ours; scheduler patches | not started | |
 | B4 | Largest measured speedups | not started | |

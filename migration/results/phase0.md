@@ -2,7 +2,8 @@
 
 ## Status
 
-Done 2026-11-30 00:30, awaiting gate review. Every check has a result in `migration/BASELINE.md`; no GPU fault in
+Done 2026-11-30 00:30; gate passed the same night (the summary lines, hashes and divergence figures in
+`migration/BASELINE.md` were checked against the raw logs). Every check has a result in `migration/BASELINE.md`; no GPU fault in
 the whole run; all containers stopped, GPU idle, Ollama stopped. Raw logs: `workspace/baseline-6.4.4/` in the main
 working tree (`base/`, `llm/`, `comfy/`, each with `summary.txt`). Earlier, invalid attempts of a step are kept in
 `comfy/run1/`, `run2/`, `run3/`, `llm/tbo-run1.log` and `base/suite-results-concurrent-invalid/`.
