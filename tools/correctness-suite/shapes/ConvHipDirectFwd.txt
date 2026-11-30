@@ -1,0 +1,18 @@
+# ConvHipDirectFwd (ConvOclDirectFwd before MIOpen 3.5). The first six lines are the
+# shapes of ConvOclDirectFwdGen, which MIOpen 3.5 removed with no replacement; this
+# solver reports SKIP on the ones it does not take (filters above 11, stride 3).
+16 32 32 16 5 5 1 2 2
+16 32 32 16 13 13 1 1 6
+16 32 32 16 3 3 1 2 1
+16 32 32 16 7 7 1 2 3
+16 100 100 16 15 15 1 1 7
+16 32 32 16 5 5 1 3 2
+# grouped and depthwise: the plain kernel handles groups
+16 32 32 16 3 3 4 1 1
+64 32 32 64 3 3 8 1 1
+240 16 50 240 3 3 240 1 1
+32 24 24 64 5 5 2 1 2
+64 28 28 64 3 3 64 2 1
+# plain 3x3 and 5x5
+16 32 32 16 3 3 1 1 1
+64 16 16 32 5 5 1 1 2
