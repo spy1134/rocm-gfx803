@@ -94,7 +94,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A1 | Spike: card enumerates and one kernel is right on the 10.2 runtime | done 2026-11-30 (three ROCR patches; no HIP image objects on gfx803, decision D9) | `migration/results/a1.md` |
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | done 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | done 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM and comgr are built in TheRock's manylinux image; `TensorTopK` compiles for gfx803 with the 10.2 compiler; a defect in M0 handling across calls is open (D10) | `migration/results/a3.md` |
-| A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | gate review 2026-11-30: all gate items pass in `rocm10.2-a4` (cfe615bbad16); D6 retired (no small-GEMM patch); rocSOLVER wave-size fix for GFX8 (gecon); with the cache fix off probe_rocblas stops at case 61 on 10.2, not 225 | `migration/results/a4.md` |
+| A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | done 2026-11-30: all gate items pass in `rocm10.2-a4` (cfe615bbad16); D6 retired (no small-GEMM patch); rocSOLVER wave-size fix for GFX8 (gecon); with the cache fix off probe_rocblas stops at case 61 on 10.2, not 225 | `migration/results/a4.md` |
 | A5 | MIOpen | not started | |
 | A6 | PyTorch 2.15, torchvision, torchaudio | not started | |
 | A7 | Base image complete, ComfyUI image, LoRA training | not started | |
@@ -146,7 +146,7 @@ Open, with a recommendation each (ASSUMED until the owner answers):
 | D3 | Rebuild rocRAND and rocFFT for gfx803 now, or after the card shows a dropped launch | After: A6 sweeps for it |
 | D4 | OpenCL (`clinfo`) support | Skip; HIP only |
 | D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Decided 2026-11-30, closed in A2: replays read stale data in 999 of 1,000 steps on gfx803, so `ihipGraphInstantiate` builds the classic (per-command) executor on gfx7/gfx8, whose kernel dispatches carry the cache slot |
-| D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | A4 tests without it first; retire it if the reproducer passes |
+| D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | Decided 2026-11-30, retired in A4: with the cache-invalidate fix on, every rocBLAS solution forced by index is exact on the small shapes the patch steered away from the assembly kernels (159,928 calls, 0 wrong; 151,573 wrong with the fix off), so the patch has nothing to fix on 10.2. The ORT test count that was its first evidence is re-checked in A9 |
 | D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
 | D9 | HIP image and texture objects on gfx803. ROCR 10.2 dropped the address library for GFX8 and older (`image/addrlib/src/r800`), so the image manager cannot start for this card. A1 makes the runtime stop advertising the image extension for an agent it cannot serve; HIP then reports no image support. Porting the old address library back (about 350 KB of source) would restore it | Do not port. No shipped workload uses textures: the 10.2 sources of PyTorch, torchvision, torchaudio, llama.cpp, Ollama, MIOpen, MIGraphX and the math libraries were searched for texture and image-array calls. Revisit only if a workload needs them |
 | D10 | M0 across calls on gfx6-gfx8. The calling convention and the pass that merges M0 initialisations treat M0 as preserved by a call, but a non-inlined function that writes M0 (`s_sendmsg` does) returns without restoring it, so an LDS access in the caller after such a call can be dropped without a fault. The stock LLVM 24 and the 6.4.4 compiler behave alike; not reproduced on the card (`migration/results/a3.md` section 4.3) | Fix in the compiler as a fifth patch, with a card reproducer, in A10 at the latest. It does not block A4 to A8: the only M0 writer other than the `-1` initialisation is the host-call signal of device `printf` and `assert`, which no shipped kernel calls, and which `hipcc` builds inline |
@@ -333,7 +333,8 @@ rocSOLVER assumes 32-lane waves in one helper.
 3. rocSOLVER and rocSPARSE with the patched compiler; the wave-size fix.
 
 **Gate.** `probe_rocblas.py` 511 of 511 with the A2 fix on, and stopping at
-case 225 with it off; the rocSPARSE sort check; the shim against a CPU
+its first wrong case with it off (case 61 on 10.2, case 225 on 6.4.4); the
+rocSPARSE sort check; the shim against a CPU
 reference on the 46 `shim_equal` shapes, and rocSOLVER (the `linalg_check`
 factorizations and the batched `eigh` loop) against LAPACK, both called at
 library level, because PyTorch does not exist on 10.2 before A6. The
