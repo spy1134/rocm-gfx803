@@ -1,8 +1,8 @@
 #!/bin/sh
 # Compile a saturating unsigned subtract of a 32-bit literal for gfx803 with the installed clang and make sure the
-# result keeps its clamp. The compiler without 0004-amdgpu-gfx8-carry-add-sub-clamp.patch folds the literal into
+# result keeps its clamp. The compiler without patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp*.patch folds the literal into
 # v_subrev_u32_e32, which has no clamp bit, and `x < 1000 ? 0 : x - 1000` wraps for x < 1000. A stage that compiles
-# device code with the patched clang-19 runs this first, so a stale or missing copy stops the build.
+# device code with the patched clang runs this first, so a stale or missing copy stops the build.
 #
 # Needs no GPU. Usage: check-clang.sh [clang++ to test]
 set -eu
