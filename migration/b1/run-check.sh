@@ -6,6 +6,7 @@
 #      cache size; the cache sizes are the baseline's hot-list budgets (Gemma 3,524 MiB, Qwen 4,452 MiB).
 #   3. Copy of the used experts for prompt batches (llama_context::sched_copy_experts): Gemma 4 with every expert
 #      in system RAM (-cmoe), default batch, KL divergence; every MoE layer of every batch then goes through it.
+#   3b. The shipped GPU stack against the new Gemma reference (kld-old.sh).
 #   4. Ollama 0.40.19's GPU discovery on this card (no model loaded, empty model directory).
 . $LLAMA_TREE/migration/b1/lib.sh
 . "$H/bench-lib.sh"
@@ -33,6 +34,10 @@ step check-q35-cache-s05 3600 bash -c 'cachebench "$@"' _ q35-cache-s05 4452 0.5
 step kld-gemma-gpu-ub1-cache 3600 env FITT=$((2200 + 3524)) $K gemma-chat-gpu-ub1-cache $GEMMA $T/chat-text.txt 6 gpu -b 2048 -ub 1 --moe-cache-mib 3524
 step kld-q35-gpu-ub1-cache 3600 env FITT=$((1400 + 4452)) $K q35-text-gpu-ub1-cache $Q35 $T/kld-text.txt 2 gpu -b 2048 -ub 1 --moe-cache-mib 4452
 step kld-gemma-gpu-cmoe 3600 $K gemma-chat-gpu-cmoe $GEMMA $T/chat-text.txt 6 gpu -cmoe
+# The shipped stack's GPU (b11232 + patches, the baseline's tools) against the new CPU reference: the new reference's
+# token stream parses Gemma 4's turn markers as control tokens, which b11232's tokenizer never produced, so this is
+# the only like-for-like GPU comparison on that stream.
+step kld-gemma-oldgpu-newref 3600 env FITT=2200 IMG=rocm-gfx803-ollama:latest KBIN=$R/workspace/baseline-6.4.4/llm/kbin BASE=gemma-chat $H/kld-old.sh gemma-chat-oldgpu $GEMMA $T/chat-text.txt 6 gpu
 . $LLAMA_TREE/container-args.sh; gfx803_gpu_args
 export GFX803_ARGS_STR="${GFX803_ARGS[*]}"
 discover() {
