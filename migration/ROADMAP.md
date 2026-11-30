@@ -148,6 +148,7 @@ Open, with a recommendation each (ASSUMED until the owner answers):
 | D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Test it in A2; close it only if a workload we ship uses graph replay |
 | D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | A4 tests without it first; retire it if the reproducer passes |
 | D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
+| D9 | HIP image and texture objects on gfx803. ROCR 10.2 dropped the address library for GFX8 and older (`image/addrlib/src/r800`), so the image manager cannot start for this card. A1 makes the runtime stop advertising the image extension for an agent it cannot serve; HIP then reports no image support. Porting the old address library back (about 350 KB of source) would restore it | Do not port. No shipped workload uses textures: the 10.2 sources of PyTorch, torchvision, torchaudio, llama.cpp, Ollama, MIOpen, MIGraphX and the math libraries were searched for texture and image-array calls. Revisit only if a workload needs them |
 
 ## 6. Phase 0: baseline of the 6.4.4 stack
 
