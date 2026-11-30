@@ -72,9 +72,13 @@ lines=$(journalctl -k --since "$since" --no-pager 2>/dev/null | grep -i -E 'amdg
 krc=0
 if [ -n "$lines" ]; then
     echo "$lines" > "$OUT/$NAME.kernel.txt"
+    # A wave that raises an interrupt with s_sendmsg (ockl does, after every signal update of a
+    # hostcall such as printf) is logged by amdgpu's gfx8 SQ handler as "SQ instruction intr
+    # detected ... No EDC error has occurred"; that is not a fault.
     # A here-string, not a pipe: grep -q stops at the first match, and under pipefail the
     # writer's SIGPIPE would turn that match into "no match".
-    if grep -i -q -E 'fault|error|reset|evict|hang|timeout|fail|ring .* (stall|timeout)|page' <<< "$lines"; then
+    other=$(grep -v 'SQ instruction intr detected' <<< "$lines" || true)
+    if grep -i -q -E 'fault|error|reset|evict|hang|timeout|fail|ring .* (stall|timeout)|page' <<< "$other"; then
         krc=3
     fi
 fi
