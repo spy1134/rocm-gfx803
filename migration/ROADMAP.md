@@ -95,7 +95,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | done 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | done 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM and comgr are built in TheRock's manylinux image; `TensorTopK` compiles for gfx803 with the 10.2 compiler; a defect in M0 handling across calls is open (D10) | `migration/results/a3.md` |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | done 2026-11-30: all gate items pass in `rocm10.2-a4` (cfe615bbad16); D6 retired (no small-GEMM patch); rocSOLVER wave-size fix for GFX8 (gecon); with the cache fix off probe_rocblas stops at case 61 on 10.2, not 225 | `migration/results/a4.md` |
-| A5 | MIOpen | not started | |
+| A5 | MIOpen | running since 2026-11-30 | `migration/results/a5.md` |
 | A6 | PyTorch 2.15, torchvision, torchaudio | not started | |
 | A7 | Base image complete, ComfyUI image, LoRA training | not started | |
 | A8 | LLM image on the 10.2 base | not started | |
