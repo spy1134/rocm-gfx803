@@ -70,10 +70,12 @@ WHAT
 
 Applies after rocr-gfx8-legacy-doorbell-10.2.patch.
 
-To check: CLR's queue log (AMD_LOG_LEVEL=3, AMD_LOG_MASK including the queue
-bit) must report "size 16384" for each HIP stream; tools/a1-spike creates
-queues of 128 to 131072 packets through HSA directly and must create all of
-them, and the kernel log must stay clean.
+To check: tools/a1-spike/hsa_queue_probe must create queues of 64 to 131072
+packets and complete its full-ring fills; CLR's queue log
+(AMD_LOG_LEVEL=3 AMD_LOG_MASK=16) must report "size 16384" for each HIP
+stream; the kernel log must stay clean. With only the doorbell patch,
+hsa_queue_create succeeds at 64 packets and fails with
+HSA_STATUS_ERROR_OUT_OF_RESOURCES at every larger size.
 
 diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp
 index 5c80e8c..e941d19 100644
