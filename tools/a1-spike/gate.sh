@@ -76,11 +76,16 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp "${mounts[@]}" "$IMAGE" 
 note "built test programs in a container without the card"
 
 for r in $(seq 1 "$ROUNDS"); do
-    for d in rocminfo vadd1 vadd100 vadd10000 probe; do mkdir -p "$OUT/r$r-$d"; done
-    step "r$r-rocminfo"  60  sh /spike/spike.sh rocminfo
-    step "r$r-vadd1"     120 sh /spike/spike.sh vadd /out/bin 1
-    step "r$r-vadd100"   120 sh /spike/spike.sh vadd /out/bin 100
-    step "r$r-vadd10000" 600 sh /spike/spike.sh vadd /out/bin 10000
-    step "r$r-probe"     180 sh /spike/spike.sh probe /out/bin
+    for d in rocminfo hsavadd1 hsavadd100 hsavadd10000 probe vadd1 vadd100 vadd10000; do
+        mkdir -p "$OUT/r$r-$d"
+    done
+    step "r$r-rocminfo"     60  sh /spike/spike.sh rocminfo
+    step "r$r-hsavadd1"     120 sh /spike/spike.sh hsavadd /out/bin 1
+    step "r$r-hsavadd100"   120 sh /spike/spike.sh hsavadd /out/bin 100
+    step "r$r-hsavadd10000" 600 sh /spike/spike.sh hsavadd /out/bin 10000
+    step "r$r-probe"        180 sh /spike/spike.sh probe /out/bin
+    step "r$r-vadd1"        120 sh /spike/spike.sh vadd /out/bin 1
+    step "r$r-vadd100"      120 sh /spike/spike.sh vadd /out/bin 100
+    step "r$r-vadd10000"    600 sh /spike/spike.sh vadd /out/bin 10000
 done
 note "GATE PASS: $ROUNDS rounds, every step from a fresh container"
