@@ -40,10 +40,11 @@ vadd)
     n=${3:-1}
     if [ "$n" = 1 ]; then
         # Level 3 with the queue mask: CLR logs each queue it creates with the size that
-        # hsa_amd_queue_create accepted.
+        # hsa_amd_queue_create accepted. The mask is given in decimal; "0x10" here selects
+        # nothing.
         log="${LOG_DIR:-$bin}/clr-queue.log"
         rc=0
-        AMD_LOG_LEVEL=3 AMD_LOG_MASK=0x10 "$bin/vadd" 2> "$log" || rc=$?
+        AMD_LOG_LEVEL=3 AMD_LOG_MASK=16 "$bin/vadd" 2> "$log" || rc=$?
         grep 'Created SWq' "$log" || { echo "FAIL no queue creation logged" >&2; exit 1; }
         if grep 'Created SWq' "$log" | grep -v -q ' size 16384 '; then
             echo "FAIL a HIP queue was created smaller than 16384 packets" >&2; exit 1
