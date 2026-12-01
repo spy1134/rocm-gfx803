@@ -18,6 +18,7 @@ another library directory (default `/opt/rocm/lib`).
 | `gemm.py check` | the 46 shapes of `shim_equal.py` (mm with all four transposes, bmm, addmm, baddbmm), each through `rocblas_gemm_ex` or `rocblas_gemm_strided_batched_ex` with fp32 operands, the same with fp16 operands and fp32 compute, and `rocblas_sgemm` or `rocblas_sgemm_strided_batched`: 138 cases against a float64 product |
 | `gemm.py speed` | fp32 and fp16 time and TFLOPS for the five shapes of `blas4.py`, laid out as `torch.mm(x, w.t())` |
 | `smallgemm.cpp` | every rocBLAS solution, assembly and source, for fp32 strided-batched GEMMs of 1 to 16 cubed (NN) and 1 to 8 cubed (NT, TN, TT), batch 4, forced by index on buffers that are freed and allocated again per shape and refilled before each call, against the exact product |
+| `wgmsweep.cpp [reps] [s|d|sd] [NN,NT,TN,TT]` | every solution rocBLAS offers for 17 fp32/fp64 shapes (1x1x1 to 2048x2048x1), forced by index, NaN-filled C, against a double-precision CPU product; one CSV row per shape and solution. `WGMSWEEP_EXTRA=FILE` adds the solution indices listed in FILE, `WGMSWEEP_ONLY=1` runs only those, `WGMSWEEP_ATOMICS=1` allows atomics, which the GlobalSplitU > 1 assembly solutions require. `wgm-solutions-gfx803.txt` lists the 74 gfx803 assembly solutions with WorkGroupMapping > 1 (indices of the library built from rocm-libraries 8faffed0); run without the SGEMM shim (`env -u LD_PRELOAD`) so that rocBLAS's own kernels run |
 | `solver.py linalg [max_n]` | the rocSOLVER routines behind the `torch.linalg` calls of `linalg_check.py`, fp32 and fp64, n = 2 to 257, unbatched and batch 4, judged by residuals with the limits of `linalg_check.py` |
 | `solver.py eigh N BATCH CALLS` | `rocsolver_ssyevd_strided_batched` called repeatedly on one batch, as `eigh_batched_check.py` does through `torch.linalg.eigh` |
 | `solver.py gecon` | `rocsolver_[sd]gecon` against LAPACK's `gecon` on the same LU factors, n = 16 to 1000 |
@@ -66,4 +67,4 @@ tools/a2-runtime/run.sh step rocm-gfx803:rocm10.2-a4 OUT gemm 900 \
 ```
 
 `smallgemm.cpp` builds with the image's hipcc:
-`hipcc -O2 --offload-arch=gfx803 smallgemm.cpp -lrocblas -o smallgemm`.
+`hipcc -O2 --offload-arch=gfx803 smallgemm.cpp -lrocblas -o smallgemm`, and `wgmsweep.cpp` the same way.
