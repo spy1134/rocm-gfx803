@@ -24,6 +24,7 @@ binary runs with the compiler libraries it was built with.
 | `dynlds.hip` | 0003 | the static `mode` survives a 4-byte store into dynamic LDS (fp16 and fp32, inline and in a non-inlined function) | dynamic LDS at byte 2: the store in the function lands at byte 0 and `mode` reads 5.96e-05 (the inline store is split into byte stores by LLVM 24 and stays right) |
 | `clamp.hip` | 0004 | saturating subtract of 1000 and add of 65536 match the host | the results wrap |
 | `mergesort` | 0004 | rocPRIM's merge sort: 0 out of order, 0 values wrong at 1,100, 3,000 and 300,000 items | out-of-order keys and detached values from about 1,024 items |
+| `m0call.hip` | 0005 | LDS store and load after a call to a non-inlined function that writes M0 (indexing a vector held in registers) land in all 64 lanes | the function returns with its own M0 (the index, 0); the caller's LDS store after the call is dropped and its load returns 0 in all 64 lanes |
 | `rtclaunch.hip` | device-libs, through comgr | a hiprtc-compiled kernel prints from 1 and 64 lanes and every launch returns | the launch never returns: run it under a time limit |
 
 The `trap` mode and the stock binaries of `kernarg` and `flatlds` end in a trap or a GPU memory fault by

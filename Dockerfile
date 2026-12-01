@@ -14,8 +14,9 @@
 # libamd_comgr with its embedded device libraries) is rebuilt with
 # patches/llvm/, because LLVM generates wrong gfx8 code for non-inlined
 # functions that need implicit kernel arguments, for generic accesses that
-# land in LDS, for dynamic LDS reached through wider types, and for saturating
-# adds with a literal. rocBLAS (with its Tensile kernels), rocSOLVER and
+# land in LDS, for dynamic LDS reached through wider types, for saturating
+# adds with a literal, and for called functions that return with their own
+# M0. rocBLAS (with its Tensile kernels), rocSOLVER and
 # rocSPARSE carry no gfx803 code in the base image and are built here for
 # gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
 # Tensile logic that generates wrong gfx803 assembly, rocSOLVER with its wave
@@ -33,7 +34,7 @@
 # built on this one run the same check as their last step.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a7 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-r1 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab

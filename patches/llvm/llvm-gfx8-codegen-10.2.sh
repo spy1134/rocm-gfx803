@@ -38,6 +38,7 @@ apply "$SELF_DIR/0001-amdgpu-callee-implicit-kernarg-10.2.patch"
 apply "$SELF_DIR/0002-amdgpu-gfx8-flat-lds-m0-10.2.patch"
 apply "$SELF_DIR/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch"
 apply "$SELF_DIR/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch"
+apply "$SELF_DIR/0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch"
 
 [ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
     || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
@@ -52,4 +53,6 @@ grep -q 'MinDynLDSAlign,' "$MFI" && grep -q 'Align MinDynLDSAlign;' "$MFIH" \
     || { echo "FATAL: dynamic-LDS alignment patch did not apply" >&2; exit 1; }
 grep -q 'The e32 form has no clamp bit' "$FOLD" \
     || { echo "FATAL: carry add/sub clamp patch did not apply to $FOLD" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment and carry add/sub clamp patches applied"
+grep -q 'restoreCallerM0(MF, \*MRI, TRI, TII);' "$FIXSGPR" \
+    || { echo "FATAL: M0-preserved-across-calls patch did not apply to $FIXSGPR" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp and M0 across calls patches applied"

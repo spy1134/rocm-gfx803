@@ -100,7 +100,20 @@ declare i32 @llvm.usub.sat.i32(i32, i32)
 declare i32 @llvm.uadd.sat.i32(i32, i32)
 LL
 
-for p in kernarg flatlds dynlds clamp; do
+# The callee indexes a vector held in registers with a uniform index, which
+# compiles to s_movrels/v_movrels through M0.
+cat > "$WORK/m0call.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+define float @pick(<16 x float> %v, i32 inreg %i) #0 {
+  %e = extractelement <16 x float> %v, i32 %i
+  ret float %e
+}
+attributes #0 = { noinline }
+!llvm.module.flags = !{!0}
+!0 = !{i32 1, !"amdhsa_code_object_version", i32 600}
+LL
+
+for p in kernarg flatlds dynlds clamp m0call; do
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
 done
 
@@ -151,8 +164,19 @@ else
     r4=unknown
 fi
 
+# 0005: a function that writes M0 copies the caller's M0 to an SGPR on entry
+# and writes it back before it returns.
+fn pick "$WORK/m0call.s" > "$WORK/pick.s"
+r5=$(awk '
+    /s_mov_b32 s[0-9]+, m0$/ { split($2, a, ","); saved = a[1] }
+    /s_mov_b32 m0, / { last = $3 }
+    /v_movrels_b32/ { mov = 1 }
+    /s_setpc_b64/ { if (!mov) print "unknown"; else if (saved != "" && last == saved) print "fixed"; else if (saved == "") print "stock"; else print "unknown"; exit }
+' "$WORK/pick.s")
+
 status=0
-for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4"; do
+for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4" \
+            "0005 m0-preserved-across-calls $r5"; do
     set -- $pair
     echo "$1 $2: $3"
     [ "$3" = "$MODE" ] || status=1
@@ -161,4 +185,4 @@ if [ $status -ne 0 ]; then
     echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
     exit 1
 fi
-echo "OK: $CLANG shows the $MODE code on all four probes"
+echo "OK: $CLANG shows the $MODE code on all five probes"
