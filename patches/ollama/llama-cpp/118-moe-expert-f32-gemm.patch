@@ -4,8 +4,6 @@ GEMM that dequantizes the weights on their way into shared memory, instead
 of mmq.
 gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 In a 2048-token prompt batch of Qwen3.6 35B-A3B (Q4_K_M; 256 experts, 8 per
@@ -98,6 +96,18 @@ CPU-computed logits (llama-perplexity, 8 chunks of 512 tokens in
 512-token batches, q8_0 KV cache): mean KLD 0.00965 +- 0.00042 with this
 patch and 0.01070 +- 0.00051 with mmq, PPL 13.350 and 13.384 (CPU
 13.355), same top token 95.64% and 95.29%.
+
+Re-verified on an RX 590 with llama.cpp b12734, development build on top of
+the B2 set, 106, 127 and 137 (libggml-hip.so md5 f469599cfad4) in image
+b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT_ID 1160/1160
+against the CPU backend, with 83 added cases (Qwen3.6 35B-A3B's and Gemma 4
+26B-A4B's expert shapes at 300-2048 tokens, last tiles of 1-64 tokens,
+broadcast activations) for Q4_K, Q6_K, Q5_0 and Q8_0. llama-bench, Qwen3.6
+35B-A3B Q4_K_M, -ncmoe 99, without -> with the patch: pp2048 in one
+2048-token batch 53.0 -> 259.8 tok/s, pp512 156.5 -> 169.2. Against CPU
+logits with every B4 patch (llama-perplexity, 2 chunks of 2048 tokens,
+512-token batches): mean KLD 0.005015, same top token 96.58% (without the
+B4 patches: 0.004888, 96.48%).
 
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 new file mode 100644

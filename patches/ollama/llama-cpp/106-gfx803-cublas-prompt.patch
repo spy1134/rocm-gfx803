@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803,
 prompt batches of quantized matmuls run as fp32 GEMMs on the image's gfx803
 SGEMM, with the weights dequantized into padded rows.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Prompt processing goes through mmq, which emulates int8 dot products: gfx803
@@ -67,6 +65,15 @@ WHAT
 4. ggml_cuda_mul_mat: on GCN4, from 128 src1 columns on, matmuls with such a
    dequantizer and an fp32 copy of at most 512 MiB go to
    ggml_cuda_mul_mat_cublas before mmq is considered.
+
+Re-verified on an RX 590 with llama.cpp b12734, development build of this
+patch on top of the B2 set (libggml-hip.so md5 7a55fb0d6805) in image
+b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT 2804/2804 against
+the CPU backend, with 80 added cases at 127-2048 columns for ten quantized
+types (and 8192-row outputs). llama-bench, flash attention on, q8_0 KV
+cache, without -> with the patch: Qwen3.6 35B-A3B Q4_K_M, every expert in
+system RAM (-ncmoe 99), pp512 46.1 -> 156.5 tok/s (its dense projections;
+the expert matmuls are 118's).
 
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
 index 601c63232..af1a63dc1 100644
