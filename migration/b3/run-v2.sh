@@ -1,5 +1,5 @@
 #!/bin/bash
-# run-v2.sh: the B3 build with the overlap change (moe_overlap: Qwen's shared expert and Gemma 4's dense MLP go into
+# run-v2.sh: the B3 image (b3-ollama:b12734, its own binaries) with the overlap change (moe_overlap: Qwen's shared expert and Gemma 4's dense MLP go into
 # the graph right after the cached experts), the event-based hand-off of host-split results (139's port; off with
 # GGML_SCHED_HOST_READ_EVENT=0) and no zero slots in the fixed cache.
 #   *-ov       fixed list cache at the A/B's budget, six greedy prompts: against ab-*-fixed (overlap + 139)
@@ -9,7 +9,7 @@
 #   kld-q-ub1-e  Qwen3.6 35B at one-token batches: must equal run-kld.sh's figure digit for digit (ordering only)
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
-export BIN=${BIN:-$B/bin}
+export IMG=${IMG:-b3-ollama:b12734} BIN=${BIN:-none}
 GB=${GB:-3524} QB=${QB:-4452}
 L="--moe-cache-cpu-share 1 --moe-cache-list $HOT"
 TR="-e B3_POOL_TRACE=1"

@@ -1,6 +1,7 @@
 #!/bin/bash
 # kld.sh LABEL MODEL TEXT CHUNKS base|gpubase|gpu [extra llama-perplexity args]
-# migration/b2/kld.sh with the B3 build (BIN) mounted over the image's /opt/b1/bin and the hot lists at /moe-hot.
+# migration/b2/kld.sh with the B3 build (BIN; none = the image's own) mounted over the image's /opt/b1/bin and the hot
+# lists at /moe-hot.
 # Same settings as migration/b1/kld.sh (2048-token chunks, 8 threads, LLAMA_ARG_FIT_TARGET=FITT, default 1400).
 #   base     CPU only (-dev none), writes REF/<LABEL>.bin
 #   gpubase  on the card, writes REF/<LABEL>.bin (the card's own log-probabilities, for per-token comparison)
@@ -17,8 +18,9 @@ case $MODE in
   gpu)     A=(--kl-divergence-base "$REF/${BASE:-${L%%-gpu*}}.bin" --kl-divergence) ;;
 esac
 . $LLAMA_TREE/container-args.sh; gfx803_gpu_args
+V=(); [ "$BIN" != none ] && V=(-v "$BIN:/opt/b1/bin:ro")
 docker run --rm --name "${NAMEPFX:-b3s}-kld-$$" "${GFX803_ARGS[@]}" -e LD_LIBRARY_PATH=/opt/b1/bin -e LLAMA_ARG_FIT_TARGET=${FITT:-1400} \
-  ${DENV:-} -v "$R/ollama:$R/ollama:ro" -v "$R/ollama/moe-hot:/moe-hot:ro" -v "$BIN:/opt/b1/bin:ro" -v "$(dirname "$TXT"):/txt:ro" -v "$OUT:$OUT" -v "$REF:$REF" -w /opt/b1/bin \
+  ${DENV:-} -v "$R/ollama:$R/ollama:ro" -v "$R/ollama/moe-hot:/moe-hot:ro" "${V[@]}" -v "$(dirname "$TXT"):/txt:ro" -v "$OUT:$OUT" -v "$REF:$REF" -w /opt/b1/bin \
   --entrypoint /opt/b1/bin/llama-perplexity "$IMG" \
   -m "$R/ollama/$M" -f "/txt/$(basename "$TXT")" -c 2048 --chunks "$CH" -t 8 "${A[@]}" "$@" > "$OUT/kld-$L.txt" 2>&1
 rc=$?

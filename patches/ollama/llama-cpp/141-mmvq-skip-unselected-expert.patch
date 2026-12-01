@@ -1,28 +1,37 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 140): the HIP part of patch 140. The quantized matrix-vector kernels of
 MUL_MAT_ID write zero rows for an expert id of -1 and read no weights for
 it.
 
 WHY
 ---
-Patch 140 runs a token's hot experts on the GPU and its other experts on
-the CPU, and passes each side the ids it should not compute as -1. Without
-this patch mul_mat_vec_q would take -1 as an expert index and read memory
-before the weights; with it, a block whose expert is -1 writes its rows as
-zeros, which the sum with the CPU's output needs, and returns.
-mul_mat_vec_q_moe (2-8 tokens with ids) gets the same check; patch 140
-uses only one-token batches.
+ggml documents that a MUL_MAT_ID id of -1 skips the slot and zeroes the
+matching row of the result, and the CPU backend does that, but the CUDA/HIP
+kernels take -1 as an expert index: mul_mat_vec_q reads the weights at
+expert -1, before the tensor. Patch 140 runs a token's cached experts on
+the GPU and its other experts on the CPU, and passes the GPU the ids of the
+experts it does not hold as -1; without this patch those blocks read memory
+before the expert tensor and write garbage rows into a sum that needs zeros.
+llama.cpp's own MoE cache avoids -1 on the device by pointing misses at
+all-zero slots, which costs a full matrix-vector product per miss on zero
+weights.
 
-VERIFIED ON REAL HARDWARE: see patch 140 (the exactness runs go through
-these kernels).
+With this patch a block whose expert is -1 writes its rows as zeros and
+returns before it reads any weights. mul_mat_vec_q_moe (2 to 8 tokens) gets
+the same test. The shared-expert row of the fused shared-expert launch
+(the last block row) keeps its own weights and is exempt. MMQ and the other
+MUL_MAT_ID paths are unchanged; patch 140 sends ids of -1 to the device
+only in one-token batches, which take mul_mat_vec_q for quantized experts.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -674,6 +674,15 @@
+@@ -747,6 +747,15 @@ static __global__ void mul_mat_vec_q(
      channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
      sample_dst = blockIdx.z;
  
-+    if (ncols_dst == 1 && ids && int32_t(channel_x) < 0) {
++    if (!shared_expert && ncols_dst == 1 && ids && int32_t(channel_x) < 0) {
 +        // this expert runs on another device, whose output is added to this one: the rows must be zero
 +        if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
 +            (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
@@ -34,11 +43,11 @@ diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
      const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
      const uint32_t sample_y    = sample_dst;
  
-@@ -945,6 +954,14 @@
-     const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+@@ -1026,6 +1035,14 @@ static __global__ void mul_mat_vec_q_moe(
+     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
      const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
  
-+    if (int32_t(channel_x) < 0) {
++    if (!shared_expert && int32_t(channel_x) < 0) {
 +        // this expert runs on another device, whose output is added to this one: the rows must be zero
 +        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
 +            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
