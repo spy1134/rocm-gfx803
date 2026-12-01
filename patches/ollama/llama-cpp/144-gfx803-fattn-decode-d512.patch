@@ -1,8 +1,11 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 102 and 129): patch 102's decode kernel for head size 512, which Gemma 4
 uses in its full-attention layers.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
 (device code).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE (b12734 port; the measurements below
+are from b11232).
 
 WHY
 ---
@@ -53,7 +56,7 @@ system RAM, llama-server, q8_0 KV cache, greedy:
 
 Prompt processing is unchanged.
 
-VERIFIED ON REAL HARDWARE (RX 590):
+Measured on b11232:
 - test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT: all 604 q8_0 cases
   pass against the CPU backend, including 240 added one-token cases with
   q8_0 K/V: head sizes 256 and 512, 1, 2 and 4 K/V heads, GQA ratios 2, 3,
@@ -64,11 +67,12 @@ VERIFIED ON REAL HARDWARE (RX 590):
   2 chunks of 2048 tokens, which score positions past the 1024-token
   sliding window, 0.322 / 0.324 (82.3% / 82.4%). Two CPU code paths (with
   and without weight repacking) differ by 0.36 on this model.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-index 12c2b01..cb3965d 100644
+index 78ea48f..aab8fee 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-@@ -283,19 +283,28 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context
+@@ -310,19 +310,28 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context
  
  template <int D>
  static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
@@ -109,7 +113,7 @@ index 12c2b01..cb3965d 100644
      }
  }
  
-@@ -331,6 +340,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+@@ -360,6 +369,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
          case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2< 64>(ctx, dst, gqa_ratio); return true;
          case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<128>(ctx, dst, gqa_ratio); return true;
          case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<256>(ctx, dst, gqa_ratio); return true;
@@ -118,10 +122,10 @@ index 12c2b01..cb3965d 100644
      }
  }
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 9eddea0..4336227 100644
+index 6f2d856..64aa57c 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -763,6 +763,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -830,6 +830,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:

@@ -1,9 +1,12 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 135): the gfx803 prompt flash-attention kernels for head sizes 96, 128 and
 256 (patches 130 and 131) start their blocks with the query heads of one
 K/V head side by side, instead of every query tile of one head in a row.
 The results are the same bits.
 gfx803-specific: these kernels run only on GCN4.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE (b12734 port; the measurements below
+are from b11232).
 
 WHY
 ---
@@ -65,9 +68,10 @@ AMDGPU_TARGETS=gfx803, then with and without the patch:
     test-backend-ops perf -b ROCm0 -o FLASH_ATTN_EXT -p "hsk=128,hsv=128,nh=8"
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
+index 697a106..d9a37a3 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -468,10 +468,18 @@
+@@ -470,10 +470,18 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
      const int ty   = (lane >> 1) & (NG - 1);
  
      const int N        = ne01.z;
@@ -89,7 +93,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn
  
      const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
      const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-@@ -552,7 +560,7 @@
+@@ -554,7 +562,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
          const int row = min(q0 + wave*WR + tx + NG*i, ne31 - 1);
          mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
      }
@@ -98,7 +102,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn
      const int num_tiles = (k_end + BC - 1) / BC;
  
      if (int(blockIdx.y) < num_tiles) {
-@@ -840,10 +848,15 @@
+@@ -843,10 +851,15 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
      const int ty   = lane & (NG - 1);
  
      const int N        = ne01.z;
@@ -117,7 +121,7 @@ diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn
  
      const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
      const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-@@ -924,7 +937,7 @@
+@@ -927,7 +940,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
          const int row = min(q0 + wave*WR + tx + NR*i, ne31 - 1);
          mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
      }
