@@ -19,6 +19,7 @@ faults() {
     grep -iE 'amdgpu.*(fault|timeout|reset|evict)|ring .* timeout|VM_CONTEXT|trap true|GPU reset|pin failed|Failed to pin'
 }
 FAILS=0
+export NAMEPFX=b2s
 step() {
   local name=$1 secs=$2; shift 2
   [ -e "$OUT/$name.done" ] && return 0
@@ -27,12 +28,12 @@ step() {
   flock "$LOCK" bash -c 'echo "start $(date +%T) vram $(awk "{printf \"%d\", \$1/1048576}" /sys/class/drm/card1/device/mem_info_vram_used) MiB load $(cut -d" " -f1-3 /proc/loadavg)"; exec timeout "$0" "$@"' "$secs" "$@" > "$OUT/$name.log" 2>&1
   rc=$?
   # timeout stops the docker client, not the container it started.
-  docker ps -q --filter name='^b2' | xargs -r docker rm -f >/dev/null
+  docker ps -q --filter name='^b2s-' | xargs -r docker rm -f >/dev/null
   load=$(cut -d' ' -f1-3 /proc/loadavg)
   f=$(faults "$since")
   if [ -n "$f" ]; then
     { echo "FAULT $name rc=$rc ($(( $(date +%s) - t0 )) s): STOPPING"; echo "$f" | tail -8; } | tee -a "$SUM"
-    docker ps -q --filter name='^b2' | xargs -r docker rm -f >/dev/null
+    docker ps -q --filter name='^b2s-' | xargs -r docker rm -f >/dev/null
     exit 2
   fi
   if [ $rc = 0 ]; then st=ok; else st=FAILED; FAILS=$((FAILS+1)); fi

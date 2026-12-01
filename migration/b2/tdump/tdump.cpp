@@ -29,6 +29,8 @@ struct dump_state {
     std::vector<int> pos;
     int n_tokens = 0;
     int first = 0;
+    int n_ubatch = 0;
+    int ubatch = -1;
     FILE * out = nullptr;
     std::vector<uint8_t> buf;
 };
@@ -53,14 +55,20 @@ static float to_f32(const uint8_t * p, ggml_type t) {
 
 static bool cb(struct ggml_tensor * t, bool ask, void * ud) {
     auto & st = *(dump_state *) ud;
+    // the first layer's input norm runs once per ubatch and marks where the next ubatch starts
+    if (strcmp(t->name, "attn_norm-0") == 0) {
+        if (!ask) st.ubatch++;
+        if (!wanted(st, t->name)) return true;
+    }
     if (!wanted(st, t->name)) return false;
     if (ask) return true;
     if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) return true;
 
     // token dimension: the highest one equal to the batch size, or to the number of outputs (last layer)
-    int td = -1; int off = 0;
-    for (int d = 3; d >= 0 && td < 0; --d) if (t->ne[d] == st.n_tokens) td = d;
-    for (int d = 3; d >= 0 && td < 0; --d) if (t->ne[d] == st.n_tokens - st.first) { td = d; off = st.first; }
+    // (every ubatch at or after the first output position is all outputs, so a pruned tensor has the same rows)
+    int td = -1;
+    const int off = st.ubatch * st.n_ubatch;
+    for (int d = 3; d >= 0 && td < 0; --d) if (t->ne[d] == st.n_ubatch) td = d;
     if (td < 0) return true;
 
     const size_t nbytes = ggml_nbytes(t);
@@ -129,6 +137,8 @@ int main(int argc, char ** argv) {
     if (!ctx) return 1;
 
     st.n_tokens = n_ctx;
+    st.n_ubatch = llama_n_ubatch(ctx);
+    if (st.first % st.n_ubatch != 0) { fprintf(stderr, "ubatch must divide n_ctx/2\n"); return 1; }
     st.first = n_ctx / 2;
     if (llama_vocab_get_add_bos(vocab)) tokens[0] = llama_vocab_bos(vocab);
 

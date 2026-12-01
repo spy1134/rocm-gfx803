@@ -16,7 +16,7 @@ case $MODE in
   gpu)     A=(--kl-divergence-base "$REF/${BASE:-${L%%-gpu*}}.bin" --kl-divergence) ;;
 esac
 . $LLAMA_TREE/container-args.sh; gfx803_gpu_args
-docker run --rm --name "b2kld-$$" "${GFX803_ARGS[@]}" -e LD_LIBRARY_PATH=/opt/b1/bin -e LLAMA_ARG_FIT_TARGET=${FITT:-1400} \
+docker run --rm --name "${NAMEPFX:-b2x}-kld-$$" "${GFX803_ARGS[@]}" -e LD_LIBRARY_PATH=/opt/b1/bin -e LLAMA_ARG_FIT_TARGET=${FITT:-1400} \
   ${DENV:-} -v "$R/ollama:$R/ollama:ro" -v "$(dirname "$TXT"):/txt:ro" -v "$OUT:$OUT" -v "$REF:$REF" -w /opt/b1/bin \
   --entrypoint /opt/b1/bin/llama-perplexity "$IMG" \
   -m "$R/ollama/$M" -f "/txt/$(basename "$TXT")" -c 2048 --chunks "$CH" -t 8 "${A[@]}" "$@" > "$OUT/kld-$L.txt" 2>&1
