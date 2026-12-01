@@ -5,6 +5,7 @@
 for a in "$@"; do
   s=${a%%:*}; FILTER=; [ "$s" != "$a" ] && FILTER=${a#*:}; export FILTER
   $LLAMA_B5_TREE/migration/b5/run-stage.sh "$s" fa
+  rc=$?; [ $rc = 75 ] || [ $rc = 76 ] && { echo "QUEUE STOP: card refused or GPU message (rc $rc) at $s"; exit $rc; }
   L=$REPO/workspace/scratch/rocm10/b5/out/fa-$s.log
   grep -aq '^end ' "$L" || { echo "QUEUE STOP: $s did not finish"; exit 1; }
   grep -a 'FAIL' "$L" | grep -av 'Failing tests\|Backend ROCm0\|^.\[1;31mFAIL' | cut -c1-260
