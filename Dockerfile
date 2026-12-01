@@ -16,7 +16,9 @@
 # functions that need implicit kernel arguments, for generic accesses that
 # land in LDS, for dynamic LDS reached through wider types, for saturating
 # adds with a literal, and for called functions that return with their own
-# M0. rocBLAS (with its Tensile kernels), rocSOLVER and
+# M0, and because its SLP vectorizer groups i8 arithmetic that gfx8 has to
+# split again, at twice the registers. rocBLAS (with its Tensile kernels),
+# rocSOLVER and
 # rocSPARSE carry no gfx803 code in the base image and are built here for
 # gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
 # Tensile logic that generates wrong gfx803 assembly, rocSOLVER with its wave

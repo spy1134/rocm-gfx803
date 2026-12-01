@@ -113,9 +113,42 @@ attributes #0 = { noinline }
 !0 = !{i32 1, !"amdhsa_code_object_version", i32 600}
 LL
 
+# Four independent i8 multiply-adds that the SLP vectorizer can group into one
+# <4 x i8> operation; it runs in the optimizer, so this probe is read as IR.
+cat > "$WORK/i8slp.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %q, ptr addrspace(1) %out) {
+  %x = load <4 x i8>, ptr addrspace(1) %p, align 4
+  %y = load <4 x i8>, ptr addrspace(1) %q, align 4
+  %x0 = extractelement <4 x i8> %x, i64 0
+  %x1 = extractelement <4 x i8> %x, i64 1
+  %x2 = extractelement <4 x i8> %x, i64 2
+  %x3 = extractelement <4 x i8> %x, i64 3
+  %y0 = extractelement <4 x i8> %y, i64 0
+  %y1 = extractelement <4 x i8> %y, i64 1
+  %y2 = extractelement <4 x i8> %y, i64 2
+  %y3 = extractelement <4 x i8> %y, i64 3
+  %m0 = mul i8 %x0, %y0
+  %m1 = mul i8 %x1, %y1
+  %m2 = mul i8 %x2, %y2
+  %m3 = mul i8 %x3, %y3
+  %a0 = add i8 %m0, %x0
+  %a1 = add i8 %m1, %x1
+  %a2 = add i8 %m2, %x2
+  %a3 = add i8 %m3, %x3
+  %v0 = insertelement <4 x i8> poison, i8 %a0, i64 0
+  %v1 = insertelement <4 x i8> %v0, i8 %a1, i64 1
+  %v2 = insertelement <4 x i8> %v1, i8 %a2, i64 2
+  %v3 = insertelement <4 x i8> %v2, i8 %a3, i64 3
+  store <4 x i8> %v3, ptr addrspace(1) %out, align 4
+  ret void
+}
+LL
+
 for p in kernarg flatlds dynlds clamp m0call; do
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
 done
+"$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S -emit-llvm "$WORK/i8slp.ll" -o "$WORK/i8slp.opt.ll"
 
 fn() { sed -n "/^$1:/,/^\.Lfunc_end/p" "$2"; }
 
@@ -174,9 +207,18 @@ r5=$(awk '
     /s_setpc_b64/ { if (!mov) print "unknown"; else if (saved != "" && last == saved) print "fixed"; else if (saved == "") print "stock"; else print "unknown"; exit }
 ' "$WORK/pick.s")
 
+# 0006: the four i8 multiplies stay scalar on gfx8.
+if grep -q -E '= mul <[0-9]+ x i8>' "$WORK/i8slp.opt.ll"; then
+    r6=stock
+elif [ "$(grep -c -E '= mul i8 ' "$WORK/i8slp.opt.ll")" -eq 4 ]; then
+    r6=fixed
+else
+    r6=unknown
+fi
+
 status=0
 for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4" \
-            "0005 m0-preserved-across-calls $r5"; do
+            "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6"; do
     set -- $pair
     echo "$1 $2: $3"
     [ "$3" = "$MODE" ] || status=1
@@ -185,4 +227,4 @@ if [ $status -ne 0 ]; then
     echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
     exit 1
 fi
-echo "OK: $CLANG shows the $MODE code on all five probes"
+echo "OK: $CLANG shows the $MODE code on all six probes"

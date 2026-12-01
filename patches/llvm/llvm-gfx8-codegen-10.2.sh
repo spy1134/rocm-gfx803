@@ -23,9 +23,10 @@ MFIH="$T/AMDGPUMachineFunctionInfo.h"
 SIMFI="$T/SIMachineFunctionInfo.cpp"
 LOWERLDS="$T/AMDGPULowerModuleLDSPass.cpp"
 FOLD="$T/SIFoldOperands.cpp"
+TTI="$T/AMDGPUTargetTransformInfo.cpp"
 HSAQS="$SRC/amd/device-libs/ockl/src/hsaqs.cl"
 
-for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$HSAQS"; do
+for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$TTI" "$HSAQS"; do
     [ -f "$f" ] || { echo "FATAL: $f is missing; the sparse checkout lacks a directory the patches touch" >&2; exit 1; }
 done
 
@@ -39,6 +40,7 @@ apply "$SELF_DIR/0002-amdgpu-gfx8-flat-lds-m0-10.2.patch"
 apply "$SELF_DIR/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch"
 apply "$SELF_DIR/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch"
 apply "$SELF_DIR/0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch"
+apply "$SELF_DIR/0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch"
 
 [ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
     || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
@@ -55,4 +57,6 @@ grep -q 'The e32 form has no clamp bit' "$FOLD" \
     || { echo "FATAL: carry add/sub clamp patch did not apply to $FOLD" >&2; exit 1; }
 grep -q 'restoreCallerM0(MF, \*MRI, TRI, TII);' "$FIXSGPR" \
     || { echo "FATAL: M0-preserved-across-calls patch did not apply to $FIXSGPR" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp and M0 across calls patches applied"
+grep -q 'ST->getGeneration() >= AMDGPUSubtarget::GFX9)' "$TTI" \
+    || { echo "FATAL: no-i8-SLP patch did not apply to $TTI" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls and no-i8-SLP patches applied"
