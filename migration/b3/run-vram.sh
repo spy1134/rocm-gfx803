@@ -15,6 +15,7 @@ vr() {  # LABEL MODEL ARGS...
   return $rc
 }
 export -f vr
+[ "${1:-}" = --functions-only ] && return 0
 # shellcheck disable=SC2086
 {
 step vr-g-fit   2400 bash -c 'vr "$@"' _ vr-g-fit $GEMMA $GEMMA_ARGS

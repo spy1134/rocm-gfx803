@@ -13,10 +13,17 @@ bench3() {
   echo "load before the server: $(cut -d' ' -f1-3 /proc/loadavg)"
   if awk '{exit !($1 > 4)}' /proc/loadavg; then echo "CONTENDED at start"; return 3; fi
   "$H/srv.sh" "$l" "$m" -lv 4 "$@" || return 1
+  rm -f "${OUT:?}/cpu-${l:?}.txt"; "$H/cpusample.sh" "$OUT/cpu-$l.txt" & local sp=$!
   python3 "$H/llmbench.py" server x "$l" "$OUT/bench" "$n"; local rc=$?
+  kill $sp
   echo "loaded: VRAM $(vram) MiB  load at end: $(cut -d' ' -f1-3 /proc/loadavg)"
-  awk '{exit !($1 > 4)}' /proc/loadavg && echo "CONTENDED at end"
   "$H/srv.sh" --stop "$l"
+  # the one-minute average at the end still holds the server's own threads: read it after a minute of cool-down, and
+  # judge the run by the CPU other processes used while it ran
+  sleep 60
+  local foreign; foreign=$(awk '{s+=$1; if ($1>m) m=$1; n++} END {printf "mean %.2f max %.2f cores over %d samples", s/n, m, n}' "$OUT/cpu-$l.txt")
+  echo "load after cool-down: $(cut -d' ' -f1-3 /proc/loadavg); other processes' CPU during the run: $foreign"
+  awk '{exit !($1 > 4)}' /proc/loadavg && echo "CONTENDED at end"
   grep -aE 'moe_cache|MoE cache|listed experts|model buffer size|KV buffer size|compute buffer size|offloaded|MiB free|fitting|projected' "$OUT/srv-$l.log" | cut -c1-220 | tail -24
   return $rc
 }
@@ -29,7 +36,11 @@ qstep() {  # NAME SECS CMD...: step, retried while the bench reports contention 
     [ -e "$OUT/$name.done" ] && return 0
     step "$@"
     [ -e "$OUT/$name.done" ] && return 0
-    grep -q 'CONTENDED at start' "$OUT/$name.log" || return 0
+    if grep -q 'CONTENDED at end' "$OUT/$name.log"; then
+      cp "$OUT/$name.log" "$OUT/$name.contended-$i.log"; rm -f "${OUT:?}/${name:?}.done"
+    elif ! grep -q 'CONTENDED at start' "$OUT/$name.log"; then
+      return 0
+    fi
     echo "$(date +%T) retry $name (contended)" >> "$SUM"
     sleep 300
   done
