@@ -14,4 +14,6 @@ run ./run-models.sh b1 vis
 run env IMG=$I ./run-models.sh image vis
 run ./run-models.sh 102 q35 long
 run ./run-models.sh 144 gemma long
+run env IMG=$I KTAG=image ./run-gate.sh kldq8
+run env KTAG=b1 IMG=b1-ollama:b12734 ./run-gate.sh kldq8
 echo "QUEUE GATE DONE $(date -Is)"

@@ -4,9 +4,6 @@ GEMMs are wrong on gfx803): prompt attention at head size 512 as two fp32
 GEMMs with an exact softmax.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE (b12734 port; the measurements below
-are from b11232).
-
 WHY
 ---
 Prompt batches at head size 512 (Gemma 4's five full-attention layers, 16
@@ -43,10 +40,11 @@ a 32k context 1036 -> 1068 MiB.
 
 ggml_cuda_flash_attn_ext() takes this path in the tile branch, after 144's
 decode kernel, for gfx803, head size 512, two or more query tokens, f32 Q, an
-f16 mask or none, no sinks, no ALiBi and no logit softcap, and K/V types with
+f16 mask without a head dimension or none, K/V read in order (no kv_rows
+list), no sinks, no ALiBi and no logit softcap, and K/V types with
 an fp32 converter. Every other case keeps its kernel.
 
-Result on an RX 590, 512-token batch, one layer (q8_0 K/V, GQA 8):
+Result on an RX 590 on b11232, 512-token batch, one layer (q8_0 K/V, GQA 8):
 
     K/V length        2048     8192    16384
     tile kernel        214      851     1711 ms
@@ -83,6 +81,21 @@ Measured on b11232, in the image built with this patch:
   prompts, 300 greedy tokens against the image before 144: the same text
   for all eight, generation 40.21 / 40.13 tok/s, prompts 314-320 tok/s in
   both. No GPU fault.
+
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, 2 K/V heads x 8 query heads, q8_0, 512
+queries, ms per layer, unpatched -> patched:
+
+    K/V length        2048          8192          16384
+                  165.1 -> 17.0  646.7 -> 61.5  1275 -> 130
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644

@@ -1,9 +1,6 @@
 llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a gfx803 kernel
 for token generation with a q8_0 KV cache and grouped-query attention.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE (b12734 port; the measurements below
-are from b11232).
-
 WHY
 ---
 On gfx803, token generation with a q8_0 KV cache slows down as the context
@@ -78,10 +75,35 @@ To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
     test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
-    test-backend-ops perf -b ROCm0 -o FLASH_ATTN_EXT \
-        -p "hsk=128,hsv=128,nh=8,nr23=\[4,1\],kv=8192,nb=1,.*type_K=q8_0"
+    llama-bench -m <Qwen3 8B Q4_K_M> -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 \
+        -p 0 -n 64 -d 0,4096,8192
 
 Applies on its own; it does not touch the files of 100- and 101-.
+
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, one query token, q8_0 K/V, us per layer,
+unpatched -> patched:
+
+    K/V length              256        1024        4096        8192
+    Qwen3 (8 x 4, D 128)    25 -> 20    53 -> 40   166 -> 94   287 -> 151
+    Qwen2.5 (4 x 7, D 128)  25 -> 20    62 -> 35   139 -> 78   240 -> 138
+
+    K/V length                         1024       8192        32768
+    Qwen3.6 35B-A3B (2 x 8, D 256)    56 -> 41   275 -> 116   954 -> 650
+    Qwen3.8 27B (4 x 6, D 256)        78 -> 49   387 -> 363  1409 -> 1182
+    Gemma 4 sliding layers (8 x 2, D 256, 1536 keys): 89 -> 73
+
+The same kernel without its own reductions (ggml's warp_reduce_* on the
+*_sync shuffles) spills and takes 1112 us at the Qwen3 shape and 8192 keys,
+4x the vec kernel.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 new file mode 100644

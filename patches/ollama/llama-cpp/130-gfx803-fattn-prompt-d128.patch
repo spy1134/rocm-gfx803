@@ -5,9 +5,6 @@ gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
 (device code). launch_fattn() gains a parameter whose default keeps every
 other kernel's behaviour.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE (b12734 port; the measurements below
-are from b11232).
-
 WHY
 ---
 Prompt attention grows with the square of the prompt. At head size 128 the
@@ -60,7 +57,7 @@ and from 8 at head size 96. Conditions as in patch 129: no ALiBi, no logit
 softcap, no sinks, equal K and V head sizes, 16-byte aligned Q rows, any K/V
 type the tile kernel takes.
 
-Measured on an RX 590, test-backend-ops perf, f16 K/V, mask, 4 K/V heads,
+Measured on an RX 590 on b11232, test-backend-ops perf, f16 K/V, mask, 4 K/V heads,
 GQA 1/2/4/7/8, 64-2048 queries, 512-16384 keys (180 shapes): geometric mean
 0.485x the time of the shipped kernels. At model shapes, ms per call:
 
@@ -72,7 +69,7 @@ GQA 1/2/4/7/8, 64-2048 queries, 512-16384 keys (180 shapes): geometric mean
                                    16384    512     137.3     34.5   0.9 -> 3.5
                                    16384   2048     549.2    126.8   0.9 -> 3.8
 
-Result on an RX 590, llama-server, 16k context, q8_0 KV cache, prompt time:
+Result on an RX 590 on b11232, llama-server, 16k context, q8_0 KV cache, prompt time:
 
     Qwen2.5-Coder 7B Q4_K_M, 13,316 tokens   97.4 -> 65.8 s
                               4,625 tokens   24.4 -> 20.3 s
@@ -87,13 +84,13 @@ rocprof: Coder 7B's attention 42.6 -> 10.7 s, Qwen3 8B's 21.1 -> 17.1 s
 so there the kernel runs at about 3.0 TFLOPS). Generation and the greedy
 answers are unchanged.
 
-Verified on an RX 590: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
+Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
 passes all 3982 cases against the CPU backend, plus 938 added cases at head
 sizes 96 and 128 (GQA 1, 2, 3, 4, 7, 8, two sequences, 32-512 queries around
 the 64- and 96-row block edges, 113 / 512 / 1000 keys, with and without a
 mask, and q8_0 K/V at 4096 and 8192 keys) and patch 129's 1212. On the cases
 the new kernel serves the error against the CPU is at parity with the tile
-kernel (geometric mean 1.025x). To reproduce, build llama.cpp b11232 with
+kernel (geometric mean 1.025x). To reproduce, build llama.cpp b12734 with
 GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
     test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
@@ -101,6 +98,26 @@ GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run with and without the patch:
         -ctk q8_0 -ctv q8_0
         (send a 13,000-token prompt; the response's timings give the
         prompt time)
+
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, f16 K/V, mask, ms per call, unpatched ->
+patched (130's lone effect; 129 already in both):
+
+                                   keys   queries   before   after
+    Qwen3 8B shape (8 x 4)          4096    512      142.9    11.7
+                                   16384    512      563.6    43.9
+                                   16384   2048     2258     150
+    Coder 7B shape (4 x 7)          4096    512      155.2     9.5
+                                   16384    512      602.0    36.7
+                                   16384   2048     2398     134
 
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
 index fc0cc74..3e7a457 100644
