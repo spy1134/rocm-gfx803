@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""profstat.py RUN.CSV NTOK: from rocprof's per-dispatch trace, per generated token (the last NTOK graph evaluations;
-a graph is cut where the trace's first kernel name repeats, the token embedding lookup that starts every graph): wall
-time from first to last dispatch, GPU busy time (the union of the dispatch intervals), gaps, dispatch count, and the
-kernels with the most time per token."""profstat.py RUN.CSV NTOK: from rocprof's per-dispatch trace, the generation phase (the last NTOK tokens, found as
-the last NTOK runs of the dispatch that ends each token: the one with the largest number of calls equal to the
-token count is not known in general, so tokens are cut at the get_rows of the token embedding, the first dispatch
-of every graph) and per token: wall time, GPU busy time (union of dispatch intervals), gaps."""profstat.py RUN.CSV NTOK: from rocprof's per-dispatch trace, per generated token (the last NTOK graph evaluations;
-a graph is cut where the trace's first kernel name repeats, the token embedding lookup that starts every graph): wall
-time from first to last dispatch, GPU busy time (the union of the dispatch intervals), gaps, dispatch count, and the
-kernels with the most time per token."""
+"""profstat.py RUN.CSV NTOK [MARKER]: from rocprof's per-dispatch trace, per generated token (the last NTOK graph
+evaluations; a graph ends with the kernel MARKER, by default softcap_f32, Gemma 4's final logit softcap, which runs
+once per graph): wall time from the previous graph's last dispatch to this one's, GPU busy time (the union of the dispatch intervals), gaps, dispatch count, and the kernels with the most
+time per token."""
 import csv, sys, collections
 f, ntok = sys.argv[1], int(sys.argv[2])
+marker = sys.argv[3] if len(sys.argv) > 3 else "softcap_f32"
 rows = []
 for r in csv.DictReader(open(f)):
     try:
@@ -18,13 +13,11 @@ for r in csv.DictReader(open(f)):
     except (KeyError, ValueError):
         pass
 rows.sort()
-# a graph starts with the embedding lookup: the first kernel name of the trace repeats once per graph evaluation
-first = rows[0][2] if rows else ""
-starts = [i for i, r in enumerate(rows) if r[2] == first]
-graphs = [rows[a:b] for a, b in zip(starts, starts[1:] + [len(rows)])]
+ends = [i for i, r in enumerate(rows) if r[2].startswith(marker)]
+graphs = [rows[a + 1:b + 1] for a, b in zip(ends, ends[1:])]
 gen = graphs[-ntok:]
 walls, busys, ndisp = [], [], []
-for g in gen[1:]:
+for g in gen:
     t0, t1 = g[0][0], g[-1][1]
     busy, cur_s, cur_e = 0, None, None
     for b, e, _ in g:
@@ -43,7 +36,7 @@ w = sum(walls) / n / 1e6; b = sum(busys) / n / 1e6
 print(f"graphs {len(graphs)}, generation graphs used {n}: per token wall {w:.2f} ms (first to last dispatch), GPU busy {b:.2f} ms, "
       f"gaps {w-b:.2f} ms, dispatches {sum(ndisp)/n:.0f}")
 per = collections.Counter()
-for g in gen[1:]:
+for g in gen:
     for bb, e, k in g:
         per[k.split("(")[0][:60]] += (e - bb)
 print("top kernels per token (ms):")

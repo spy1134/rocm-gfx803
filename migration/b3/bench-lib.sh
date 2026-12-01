@@ -5,7 +5,7 @@
 HOT=/moe-hot
 bench3() {
   local l=$1 n=$2 m=$3; shift 3
-  export FITT=$(ollama_fitt); echo "fit target: $FITT  load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
+  export FITT=$(( $(ollama_fitt) + ${FITT_EXTRA:-0} )); echo "fit target: $FITT  load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
   # a speed run counts only below load 4. The one-minute average still carries the previous card job's CPU work for a
   # few minutes, so wait up to 5 minutes for it to decay before giving the card back
   local t
