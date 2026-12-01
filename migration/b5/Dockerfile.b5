@@ -85,13 +85,14 @@ RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
 RUN find dist/lib/ollama/rocm_v7_2 -mindepth 1 ! -name libggml-hip.so -exec rm -rf {} +
 
 # One flat directory with the tools, their libraries and the HIP module, so a tool started from it finds every
-# backend beside itself. The path is the one the B1 drivers use.
+# backend beside itself. The path is the one the B1 drivers use. The kernel names are checked in the build tree's
+# library: the installed one is stripped.
 RUN mkdir -p /opt/b1/bin \
     && cp -a build/llama-server-cpu/bin/. /opt/b1/bin/ \
     && cp -a dist/lib/ollama/rocm_v7_2/libggml-hip.so /opt/b1/bin/ \
     && ls /opt/b1/bin/test-backend-ops /opt/b1/bin/llama-perplexity /opt/b1/bin/llama-bench /opt/b1/bin/llama-server \
-    && grep -q flash_attn_gcn4_prompt_qreg16 /opt/b1/bin/libggml-hip.so \
-    && grep -q gcn4_fattn_extra_eval /opt/b1/bin/test-backend-ops \
+    && grep -q flash_attn_gcn4_prompt_qreg16 build/llama-server-rocm_v7_2/bin/libggml-hip.so \
+    && grep -q GGML_TBO_GCN4 /opt/b1/bin/test-backend-ops \
     || { echo "the installed tools lack the B5 changes" >&2; exit 1; }
 
 ARG OLLAMA_VERSION=0.40.19
