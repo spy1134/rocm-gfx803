@@ -1,5 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): a 4-byte integer
-dot product for gfx803's decode kernels built from SDWA byte selects.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a 4-byte
+integer dot product for gfx803's decode kernels built from SDWA byte
+selects.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -64,10 +67,10 @@ mmq-vec-dot.cuh sets. Other architectures compile exactly what they did
 before.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 5363dd0..343f471 100644
+index 5b3c32858..cb2a3fc44 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -728,6 +728,75 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+@@ -789,6 +789,75 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
          : "+v"(c), "=&v"(tmp1), "=&v"(tmp2)
          : "v"(a), "v"(b)
      );
@@ -143,7 +146,7 @@ index 5363dd0..343f471 100644
  #else
      const int8x4_t va = reinterpret_cast<const int8x4_t&>(a);
      const int8x4_t vb = reinterpret_cast<const int8x4_t&>(b);
-@@ -748,6 +817,32 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+@@ -809,6 +878,32 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
  #endif // defined(GGML_USE_HIP)
  }
  
@@ -177,7 +180,7 @@ index 5363dd0..343f471 100644
      acc += v*u;
  }
 diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-index 4ca6542..9e9fcc1 100644
+index a75dd046e..62e989ded 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 @@ -49,7 +49,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
@@ -208,7 +211,7 @@ index 4ca6542..9e9fcc1 100644
                       x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0], y_df[j*MMQ_TILE_Y_K + (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1)]);
              }
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index f2a6f20..b7f4543 100644
+index d5ff93b91..aa21020e7 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -115,7 +115,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
@@ -313,7 +316,7 @@ index f2a6f20..b7f4543 100644
  
          const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
          sum += d * float(sumi);
-@@ -409,13 +409,13 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
+@@ -412,13 +412,13 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
  
  #pragma unroll
          for (int i = i0; i < i0 + QI8_1/2; ++i) {
@@ -329,7 +332,7 @@ index f2a6f20..b7f4543 100644
          }
          sumf_d8 += dm2f1.x * sumi_d1;
  
-@@ -427,14 +427,14 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
+@@ -430,14 +430,14 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
              int sumi_m0 = 0;
  #pragma unroll
              for (int i = i0; i < i0 + QI8_1/2; ++i) {
@@ -346,7 +349,7 @@ index f2a6f20..b7f4543 100644
              }
              sumf_d8 -= dm2f1.y * sumi_m1;
          }
-@@ -492,7 +492,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
+@@ -493,7 +493,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
  
  #pragma unroll
          for (int i = i0; i < i0 + QI8_1/2; ++i) {
@@ -355,7 +358,7 @@ index f2a6f20..b7f4543 100644
          }
  
          sumi += sumi_sc * scales[i0 / (QI8_1/2)];
-@@ -543,7 +543,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
+@@ -544,7 +544,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
  
  #pragma unroll
          for (int j = 0; j < QI8_1; ++j) {
@@ -364,7 +367,7 @@ index f2a6f20..b7f4543 100644
          }
  
          const float2 ds8f = __half22float2(ds8[i]);
-@@ -606,7 +606,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
+@@ -607,7 +607,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
  
  #pragma unroll
          for (int j = 0; j < QI8_1; ++j) {
@@ -373,7 +376,7 @@ index f2a6f20..b7f4543 100644
          }
  
          const float2 ds8f = __half22float2(ds8[i]);
-@@ -662,11 +662,11 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
+@@ -668,11 +668,11 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
  
  #pragma unroll
          for (int i = i0; i < i0 + 2; ++i) {
@@ -389,7 +392,7 @@ index f2a6f20..b7f4543 100644
          }
  
          sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
-@@ -1343,8 +1343,8 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+@@ -1406,8 +1406,8 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
          const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
          const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
  
@@ -400,7 +403,7 @@ index f2a6f20..b7f4543 100644
      }
  
      const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
-@@ -1368,8 +1368,8 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+@@ -1431,8 +1431,8 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
          const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
          const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
  

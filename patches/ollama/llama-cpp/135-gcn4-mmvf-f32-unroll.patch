@@ -1,7 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-134): on gfx803, the fp32 loop of mul_mat_vec_f is unrolled by 8. The
-results are the same bits.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, the
+fp32 loop of mul_mat_vec_f is unrolled by 8. The results are the same bits.
 gfx803-specific: the pragma is compiled only for GCN4 (__gfx803__).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -37,9 +38,10 @@ and without this patch, and rocprof --hip-trace --stats around llama-bench
 -p 0 -n 32 (GGML_CUDA_DISABLE_GRAPHS=1) for the per-call times.
 
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index dbc84c224..e3e2b8e63 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -135,6 +135,11 @@
+@@ -157,6 +157,11 @@ static __global__ void mul_mat_vec_f(
              }
          }
  

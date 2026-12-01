@@ -1,6 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-137): flash_attn_combine_results writes 0 for a query row whose keys are
-all masked, as the CPU backend does, instead of 0/0.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734):
+flash_attn_combine_results writes 0 for a query row whose keys are all
+masked, as the CPU backend does, instead of 0/0.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -31,9 +33,10 @@ case, the same suite passed without the patch, which places the NaN in the
 split path.
 
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index fc0cc7403..fc58dffaf 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -969,7 +969,9 @@
+@@ -1025,7 +1025,9 @@ static __global__ void flash_attn_combine_results(
          VKQ_denominator += KQ_max_scale * meta[l].y;
      }
  

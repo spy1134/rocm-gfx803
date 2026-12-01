@@ -1,6 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-146): the per-expert output scales stay on the device when the experts'
-weights go to system RAM. Not gfx803-specific code; measured on gfx803.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): the per-expert
+output scales stay on the device when the experts' weights go to system RAM.
+Not gfx803-specific code; measured on gfx803.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -50,10 +52,12 @@ by one built with this patch, against the image's own:
   for the image before it (three per server start, two starts each);
   Qwen3.6 35B-A3B (no expert scales) the same greedy text, 31.35 against
   31.16 tok/s. No GPU fault.
-diff -ru a/common/common.h b/common/common.h
---- a/common/common.h	2026-11-22 19:02:27.000000000 -0800
-+++ b/common/common.h	2026-11-22 19:02:41.000000000 -0800
-@@ -1159,7 +1159,10 @@
+
+diff --git a/common/common.h b/common/common.h
+index 22724e817..1b592ffca 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1290,7 +1290,10 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
  // FFN offload utils
  //
  
@@ -65,10 +69,11 @@ diff -ru a/common/common.h b/common/common.h
  
  const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
  
-diff -ru a/common/fit.cpp b/common/fit.cpp
---- a/common/fit.cpp	2026-11-22 19:02:27.000000000 -0800
-+++ b/common/fit.cpp	2026-11-22 19:02:41.000000000 -0800
-@@ -520,7 +520,8 @@
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc09..72ddf2635 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -607,7 +607,8 @@ static void common_params_fit_impl(
              case LAYER_FRACTION_MOE: {
                  static std::array<std::string, n_strings> patterns;
                  if (patterns[il].empty()) {
@@ -78,7 +83,7 @@ diff -ru a/common/fit.cpp b/common/fit.cpp
                  }
                  return patterns[il].c_str();
              }
-@@ -615,7 +616,7 @@
+@@ -716,7 +717,7 @@ static void common_params_fit_impl(
  
      int64_t global_surplus_cpu_moe = 0;
      if (hp_nex > 0) {

@@ -1,5 +1,7 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): one 16-byte load
-for q5_K's scales in the decode dot product.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): one 16-byte
+load for q5_K's scales in the decode dot product.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -34,10 +36,10 @@ In ggml/src/ggml-cuda/vecdotq.cuh:
 3. The block and activation pointers are __restrict__.
 
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index a851553..bff8439 100644
+index aa21020e7..94ce81db9 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
-@@ -565,27 +565,33 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
+@@ -566,27 +566,33 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
      const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
      const uint8_t * __restrict__ m, const half2 & dm5, const float * __restrict__ d8) {
  
@@ -48,6 +50,20 @@ index a851553..bff8439 100644
 -    for (int i = 0; i < QR5_K; ++i) {
 -        const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
 -        const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
+-
+-        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+-        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+-
+-        const int v0i = vl0i | vh0i;
+-        const int v1i = vl1i | vh1i;
+-
+-        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
+-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
+-
+-        sumf_d += d8[i] * (dot1 * sc[i]);
+-        sumf_m += d8[i] * (dot2 * m[i]);
+-
+-    }
 +    // i = 0
 +    const int vl0_0 = vl[0] & 0x0F0F0F0F;
 +    const int vl1_0 = vl[1] & 0x0F0F0F0F;
@@ -69,28 +85,17 @@ index a851553..bff8439 100644
 +    const int vh1_1 = (vh[1] << 3) & 0x10101010;
 +    const int v0_1  = vl0_1 | vh0_1;
 +    const int v1_1  = vl1_1 | vh1_1;
- 
--        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
--        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
++
 +    const int dot1_1 = ggml_cuda_dp4a(v0_1, u[2], ggml_cuda_dp4a(v1_1, u[3], 0));
 +    const int dot2_1 = ggml_cuda_dp4a(0x01010101, u[2], ggml_cuda_dp4a(0x01010101, u[3], 0));
- 
--        const int v0i = vl0i | vh0i;
--        const int v1i = vl1i | vh1i;
--
--        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
--        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
--
--        sumf_d += d8[i] * (dot1 * sc[i]);
--        sumf_m += d8[i] * (dot2 * m[i]);
--
--    }
++
 +    sumf_d += d8[1] * (dot1_1 * sc[1]);
 +    sumf_m += d8[1] * (dot2_1 * m[1]);
  
      const float2 dm5f = __half22float2(dm5);
  
-@@ -968,6 +974,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+@@ -1023,7 +1029,11 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
+ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
      const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
  
 -    const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
@@ -102,7 +107,7 @@ index a851553..bff8439 100644
  
      int   vl[2];
      int   vh[2];
-@@ -976,8 +986,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+@@ -1031,8 +1041,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
      float d8[QR5_K];
  
      const int bq8_offset = QR5_K * ((iqs/2) / (QI8_1/2));
@@ -113,7 +118,7 @@ index a851553..bff8439 100644
  
      vl[0] = ql[0];
      vl[1] = ql[4];
-@@ -985,14 +995,13 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+@@ -1040,14 +1050,13 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
      vh[0] = qh[0] >> bq8_offset;
      vh[1] = qh[4] >> bq8_offset;
  
@@ -132,7 +137,7 @@ index a851553..bff8439 100644
  
      const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
  
-@@ -1005,15 +1014,15 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+@@ -1060,15 +1069,15 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
  
  #pragma unroll
      for (int i = 0; i < QR5_K; ++i) {

@@ -1,5 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): reserve a
-multimodal projector's memory on the device it runs on when fitting the model.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): reserve a
+multimodal projector's memory on the device it runs on when fitting the
+model.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -34,10 +37,10 @@ the margin becomes 1024 + 1149 MiB and 30 of 33 layers are offloaded;
 projector on the CPU, the margin stays 1024 MiB and all 33 are offloaded.
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 611e82a..37fd0f1 100644
+index a9040260c..48a074e6c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1083,16 +1083,42 @@ private:
+@@ -1299,16 +1299,42 @@ private:
                  }
                  SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                  GGML_ASSERT(!params_base.fit_params_target.empty());

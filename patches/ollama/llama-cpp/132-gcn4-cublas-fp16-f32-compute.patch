@@ -1,7 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-131): on gfx803, matmuls with fp16 weights that go to cuBLAS (hipBLAS) ask
-for fp32 compute instead of fp16.
-gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803,
+matmuls with fp16 weights that go to cuBLAS (hipBLAS) ask for fp32 compute
+instead of fp16. gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -46,7 +47,7 @@ projector, llama-server: 14.19 -> 13.61 s.
 
 Verified on an RX 590: test-backend-ops test -b ROCm0 -o MUL_MAT and
 -o MUL_MAT_ID pass, with the image's shim preloaded; only the fp16-weight
-cases change. To reproduce, build llama.cpp b11232 with GGML_HIP=ON and
+cases change. To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then with and without the patch:
 
     test-backend-ops test -b ROCm0 -o MUL_MAT -p type_a=f16
@@ -56,11 +57,11 @@ AMDGPU_TARGETS=gfx803, then with and without the patch:
         (send a 1080p image; the response's timings give the prompt time)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b8be34b..b07d408 100644
+index c014bbe5b..878816d32 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1541,6 +1541,16 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
-         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+@@ -2017,6 +2017,16 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
      }
  
 +    // gfx803 has no packed fp16 math, so fp16 accumulation buys no speed, and rocBLAS's fp16-compute

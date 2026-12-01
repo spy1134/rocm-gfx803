@@ -1,8 +1,9 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-118): the router-weighted sum of the expert outputs (moe_weighted_reduction)
-loads all of a token's expert rows before it accumulates, four columns per
-thread.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): the
+router-weighted sum of the expert outputs (moe_weighted_reduction) loads all
+of a token's expert rows before it accumulates, four columns per thread.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -35,9 +36,10 @@ gives the same per-chunk perplexity, KL divergence and top-token agreement
 as a run without the patch, line for line.
 
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 11ec58497..28143982b 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-@@ -24,6 +24,49 @@
+@@ -24,6 +24,49 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
      dst[token * n_embd + col] = sum;
  }
  
@@ -87,7 +89,7 @@ diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/m
  static void launch_moe_weighted_reduction(const float * experts,
                                            const float * expert_scale,
                                            const float * weights,
-@@ -33,6 +76,16 @@
+@@ -33,6 +76,16 @@ static void launch_moe_weighted_reduction(const float * experts,
                                            int           n_expert_used,
                                            cudaStream_t  stream) {
      constexpr int threads = 256;
