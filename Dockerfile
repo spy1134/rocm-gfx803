@@ -21,7 +21,7 @@
 # rocSOLVER and
 # rocSPARSE carry no gfx803 code in the base image and are built here for
 # gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
-# Tensile logic that generates wrong gfx803 assembly, rocSOLVER with its wave
+# Tensile kernel writer that generates wrong gfx803 assembly, rocSOLVER with its wave
 # size corrected for GFX8. MIOpen is rebuilt with patches/miopen/: a Winograd
 # solver for 3x3 convolutions on gfx8, and fixes for grouped fused direct
 # convolutions, the product reduction and the batch-norm training kernels.
@@ -300,7 +300,8 @@ COPY patches/llvm/check-codegen-10.2.sh /patches/llvm/check-codegen-10.2.sh
 # Tensile's virtual environment installs its Python packages from PyPI at
 # configure time.
 FROM math-builder AS rocblas-builder
-COPY patches/rocblas/build-rocblas-10.2.sh patches/rocblas/wgm-miscompute-10.2.sh /patches/rocblas/
+COPY patches/rocblas/build-rocblas-10.2.sh patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.sh \
+     patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch /patches/rocblas/
 RUN sh /patches/rocblas/build-rocblas-10.2.sh prepare
 ARG BUILD_PARALLEL_LEVEL
 RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocblas/build-rocblas-10.2.sh build

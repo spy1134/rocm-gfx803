@@ -7,9 +7,9 @@
 # rocBLAS still supports gfx803 in source (Tensile maps it to the r9nano logic,
 # and an explicit target is accepted although the default target list omits
 # it), so it is built here with the image's compiler, after
-# wgm-miscompute-10.2.sh has rewritten the Tensile logic that generates wrong
-# gfx803 assembly. hipBLASLt has no gfx803 kernels, so rocBLAS is built
-# without it.
+# tensile-gfx803-wgm-vgpr-clobber-10.2.sh has corrected the Tensile kernel
+# writer, which generates wrong gfx803 assembly for WorkGroupMapping > 1.
+# hipBLASLt has no gfx803 kernels, so rocBLAS is built without it.
 #
 # Device code goes through the image's clang, which must be the patched one
 # (patches/llvm/): rocBLAS's own kernels and Tensile's source kernels are
@@ -38,7 +38,7 @@ prepare)
     [ "$head" = "$ROCM_LIBRARIES_COMMIT" ] || {
         echo "FATAL: rocm-libraries is at $head, expected $ROCM_LIBRARIES_COMMIT" >&2; exit 1; }
     sh /patches/llvm/check-codegen-10.2.sh "$CORE/lib/llvm/bin/clang" fixed
-    sh "$PATCHES/wgm-miscompute-10.2.sh" "$RB"
+    sh "$PATCHES/tensile-gfx803-wgm-vgpr-clobber-10.2.sh" "$SRC"
     ;;
 build)
     jobs="${BUILD_PARALLEL_LEVEL:-$(nproc)}"
@@ -79,11 +79,17 @@ stage)
         echo "FATAL: no Tensile library for $ARCH in $lib ($n files)" >&2; exit 1; }
     other=$(find "$inst/lib/rocblas/library" -mindepth 1 -maxdepth 1 ! -name "$ARCH")
     [ -z "$other" ] || { echo "FATAL: Tensile files for another target: $other" >&2; exit 1; }
-    # The kernel names no longer carry the WorkGroupMapping, and the code
-    # objects are compressed; the solution tables (.dat, msgpack) carry it per
-    # solution. Every one must be 1 after wgm-miscompute-10.2.sh. Tensile's
-    # own virtualenv of this build has msgpack.
-    "$RB/build/release/virtualenv/bin/python3" - "$lib" <<'PY' || { echo "FATAL: WorkGroupMapping check failed" >&2; exit 1; }
+    # The build must have run the patched kernel writer: the Tensile that
+    # Tensile's own virtualenv imports carries the fix. The solution tables
+    # (.dat, msgpack) carry the WorkGroupMapping per solution; with the logic
+    # unchanged they hold the mappings the gfx803 logic files of rocm-libraries
+    # 8faffed0 give, WGM 2, 4 and 8 included, so a library built from rewritten
+    # logic (every solution WGM 1) or from a different logic set fails here.
+    venv="$RB/build/release/virtualenv/bin/python3"
+    kwa=$("$venv" -c 'import Tensile.KernelWriterAssembly as k; print(k.__file__)')
+    grep -q 'not globalParameters\["AsmCaps"\]\[kernel\["ISA"\]\]\["HasSMulHi"\]' "$kwa" \
+        || { echo "FATAL: the Tensile that generated the kernels ($kwa) lacks the WGM VGPR clobber fix" >&2; exit 1; }
+    "$venv" - "$lib" <<'PY' || { echo "FATAL: WorkGroupMapping check failed" >&2; exit 1; }
 import collections, glob, sys, msgpack
 wgm = collections.Counter()
 def walk(o):
@@ -97,8 +103,8 @@ def walk(o):
             walk(v)
 for f in glob.glob(sys.argv[1] + "/*.dat"):
     walk(msgpack.unpackb(open(f, "rb").read(), strict_map_key=False))
-print("WorkGroupMapping over all solutions:", dict(wgm))
-sys.exit(0 if wgm and set(wgm) == {1} else 1)
+print("WorkGroupMapping over all solutions:", dict(sorted(wgm.items())))
+sys.exit(0 if dict(wgm) == {1: 191, 2: 4, 4: 17, 8: 715} else 1)
 PY
 
     mkdir -p "$OUT/lib/rocblas/library/$ARCH"
