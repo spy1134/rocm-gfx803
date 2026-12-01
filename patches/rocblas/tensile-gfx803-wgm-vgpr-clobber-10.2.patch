@@ -73,26 +73,29 @@ WGM 8, 17 with WGM 4, 4 with WGM 2; its solution tables byte-identical to
 the stock generator's; only the WGM > 1 assembly kernels differ in their
 disassembly)
 
-  tools/repros/rocblas_sweep.cpp, every applicable solution forced by index,
-  21 fp32 NN shapes, 5 calls each:
-    stock generator : 95 of 235 shape/solution pairs wrong (the 5 WGM 8
-                      assembly solutions, every shape they apply to)
-    this patch      : 0 of 235 wrong
-  tools/a4-blas/wgmsweep.cpp with the 74 WGM > 1 assembly solutions of
-  tools/a4-blas/wgm-solutions-gfx803.txt forced by index (atomics allowed,
-  which the GlobalSplitU > 1 solutions require), fp32 and fp64, NN/NT/TN/TT,
-  17 shapes, 3 calls each, NaN-filled C, double-precision CPU reference:
-    stock generator : 823 of 824 applicable rows wrong (53 fp32 solutions)
-    this patch      : 0 of 824 wrong
-  tools/a4-blas/smallgemm.cpp (5,632 small shapes, every offered solution,
-  159,928 calls), SGEMM shim off and on: 0 wrong.
-  Default dispatch speed within 1% of the library built with every
-  WorkGroupMapping set to 1.
+Every WGM > 1 assembly solution rocBLAS can run (the 53 fp32 WGM 8 ones of
+tools/a4-blas/wgm-solutions-gfx803.txt), forced by index with
+tools/a4-blas/wgmsweep.cpp on 17 shapes from 1x1x1 to 1024^3 and
+768x768x3072, all four transposes, 3 calls each, against a CPU reference in
+double; the GlobalSplitU > 1 ones with atomics allowed
+(rocblas_set_atomics_mode), which they need:
 
-Not exercised: 13 of the 66 fp32 and all 8 fp64 WGM > 1 assembly solutions;
-rocBLAS refuses to run them on the sweep shapes (their predicates fail, and
-the fp64 ones have empty size tables, so default dispatch never selects
-them either).
+  stock generator : 823 of 824 shape/solution pairs wrong, all 53 solutions
+                    (the right one is 1x1x1)
+  this patch      : 0 of 824 wrong
+
+  tools/repros/rocblas_sweep.cpp (21 fp32 NN shapes, 5 calls): 0 of 235
+  wrong (stock generator: 95). tools/a4-blas/smallgemm.cpp: 0 wrong of
+  159,928 calls, with and without the SGEMM shim.
+
+The other 21 of the 74 WGM > 1 assembly solutions (13 fp32 TT WGM 4, all 8
+fp64) are in sub-libraries with empty size tables; rocBLAS never loads them,
+not even when asked for them by index, so they cannot be run through rocBLAS
+at all and are unexercised.
+
+Speed against WorkGroupMapping forced to 1: the fixed WGM 8 assembly kernels
+are no faster (fp32 1024^3 to 4096^3 and 768-sized shapes 0.98-1.04x the
+time, fp32 TN 2048^3 1.00-1.10x).
 
 --- a/Tensile/KernelWriterAssembly.py
 +++ b/Tensile/KernelWriterAssembly.py
