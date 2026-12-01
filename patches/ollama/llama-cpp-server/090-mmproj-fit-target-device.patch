@@ -32,7 +32,11 @@ The projector's per-device memory is matched against the model's device list:
 --device when given, otherwise the order the model uses (RPC servers, then
 discrete GPUs, then integrated GPUs only when there is no discrete one).
 Memory on a device outside that list, such as the CPU, has no fit target and
-is not added. Same model and 8k context on the RX 590: projector on the GPU,
+is not added. The model's own selection has two more rules that this list
+does not repeat: a GPU whose device id an earlier GPU already reported is
+skipped, and integrated GPUs are kept from one backend only. Both matter
+only with several GPUs; there a projector on such a skipped device gets no
+target, as before. Same model and 8k context on the RX 590: projector on the GPU,
 the margin becomes 1024 + 1149 MiB and 30 of 33 layers are offloaded;
 projector on the CPU, the margin stays 1024 MiB and all 33 are offloaded.
 
