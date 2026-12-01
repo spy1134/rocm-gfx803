@@ -1,8 +1,10 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-126): on gfx803, a prompt matmul whose output rows are a multiple of 32 KiB
-apart writes into padded rows first.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, a
+prompt matmul whose output rows are a multiple of 32 KiB apart writes into
+padded rows first.
 gfx803-specific: engages only where patch 106 dequantizes into padded rows
 (GCN4).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -41,9 +43,11 @@ Qwen3.6 35B-A3B and Qwen3 8B. The 752-token batch gains nothing: the
 two-wavefront tile takes only column counts that are multiples of 128,
 and a batch that short spends most of its time on the expert copies.
 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d94378955..a5ff424ef 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1567,7 +1567,24 @@
+@@ -2085,7 +2085,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
      // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
      //     probably because the internal kernel selection logic is suboptimal.
@@ -63,7 +67,7 @@ and a batch that short spends most of its time on the expert copies.
 +                    (const float *) alpha, (const float *) src0_ptr, s01,
 +                                           (const float *) src1_ptr, s11,
 +                    (const float *) beta,  gcn4_dst_pad.get(), ldd));
-+        CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, ne0*sizeof(float), gcn4_dst_pad.get(), ldd*sizeof(float), ne0*sizeof(float), ne11,
++        CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, ldc*sizeof(float), gcn4_dst_pad.get(), ldd*sizeof(float), ne0*sizeof(float), ne11,
 +            cudaMemcpyDeviceToDevice, main_stream));
 +    } else if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
          CUBLAS_CHECK(

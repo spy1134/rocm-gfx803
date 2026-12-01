@@ -1,0 +1,82 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d0deb9109..5b4e77945 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15154,6 +15154,62 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
+     return n_fail == 0;
+ }
+ 
++// Extra cases for the gfx803 prompt-path patches 106, 127, 137, 118 and 148 (migration phase B4, dev builds only).
++// GGML_TBO_B4=eval adds correctness cases to the normal list; GGML_TBO_B4=perf replaces the perf list.
++static void b4_extra_eval(std::vector<std::unique_ptr<test_case>> & tc) {
++    const ggml_type f32 = GGML_TYPE_F32;
++    // 106/127/137: dense quantized matmuls from 128 columns on run as padded fp32 GEMMs; 752 and 1000 columns are
++    // rounded up to whole 128-column tiles, 8192 rows take the padded output
++    for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
++                        GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
++        for (int n : {127, 128, 129, 752, 1000, 2048}) {
++            tc.emplace_back(new test_mul_mat(t, f32, 512, n, 1024, {1, 1}, {1, 1}));
++        }
++        tc.emplace_back(new test_mul_mat(t, f32, 8192, 512, 512, {1, 1}, {1, 1}));
++        tc.emplace_back(new test_mul_mat(t, f32, 8192, 752, 512, {1, 1}, {1, 1}));
++    }
++    // 118/148: grouped fp32 expert GEMM. Token counts per expert that leave last tiles of 1-64 rows, and the expert
++    // shapes of Qwen3.6 35B-A3B (256 experts, 8 used) and Gemma 4 26B-A4B (128 experts, 8 used).
++    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
++        for (int n : {16, 17, 31, 32, 33, 47, 48, 49, 64, 65, 97, 129}) {
++            tc.emplace_back(new test_mul_mat_id(t, f32, 4, 4, false, 512, n, 256));
++        }
++        tc.emplace_back(new test_mul_mat_id(t, f32, 8, 2, true, 256, 128, 512));
++        tc.emplace_back(new test_mul_mat_id(t, f32, 16, 2, false, 384, 300, 768));
++        for (int n : {512, 2048}) {
++            tc.emplace_back(new test_mul_mat_id(t, f32, 256, 8, true,  512, n, 2048));
++            tc.emplace_back(new test_mul_mat_id(t, f32, 256, 8, false, 2048, n, 512));
++        }
++    }
++    for (ggml_type t : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
++        tc.emplace_back(new test_mul_mat_id(t, f32, 4, 4, false, 256, 64, 96));
++        for (int n : {300, 512, 2048}) {
++            tc.emplace_back(new test_mul_mat_id(t, f32, 128, 8, false, 2816, n, 704));
++        }
++    }
++    for (int n : {300, 512, 2048}) {
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, f32, 128, 8, true, 1408, n, 2816));
++    }
++}
++
++static void b4_extra_perf(std::vector<std::unique_ptr<test_case>> & tc) {
++    const ggml_type f32 = GGML_TYPE_F32;
++    for (int n : {512, 2048}) {
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, f32, 256, 8, true,  512, n, 2048));
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, f32, 256, 8, false, 2048, n, 512));
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, f32, 256, 8, false, 2048, n, 512));
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, f32, 128, 8, true, 1408, n, 2816));
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, f32, 128, 8, false, 2816, n, 704));
++        tc.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, f32, 128, 8, false, 2816, n, 704));
++    }
++    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
++        for (int n : {128, 512, 752, 2048}) {
++            tc.emplace_back(new test_mul_mat(t, f32, 4096, n, 14336, {1, 1}, {1, 1}));
++        }
++        tc.emplace_back(new test_mul_mat(t, f32, 8192, 2048, 2048, {1, 1}, {1, 1}));
++    }
++}
++
+ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
+@@ -15168,6 +15224,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+             test_cases = make_test_cases_perf();
+             break;
+         }
++        const char * b4 = getenv("GGML_TBO_B4");
++        if (b4 && std::string(b4) == "eval" && mode != MODE_PERF) {
++            b4_extra_eval(test_cases);
++        }
++        if (b4 && std::string(b4) == "perf" && mode == MODE_PERF) {
++            test_cases.clear();
++            b4_extra_perf(test_cases);
++        }
+     } else {
+         test_cases = make_test_cases_from_file(test_file_path);
+     }

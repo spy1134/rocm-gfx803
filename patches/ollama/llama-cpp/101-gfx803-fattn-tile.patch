@@ -1,5 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): run gfx803's wide
-flash-attention tiles on the fp32 path, and at occupancy 1 for head size 128.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): run gfx803's
+wide flash-attention tiles on the fp32 path, and at occupancy 1 for head
+size 128.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -72,14 +75,13 @@ Applies on top of 100-gfx803-mmq-tile-table.patch.
 
 diff --git a/ggml/src/ggml-cuda/fattn-tile-kernel.cuh b/ggml/src/ggml-cuda/fattn-tile-kernel.cuh
 new file mode 100644
-index 0000000..d07f8f9
+index 000000000..e79a3f2a0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-tile-kernel.cuh
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,776 @@
 +// Device code of the flash-attention tile kernel. fattn-tile.cuh includes this file
 +// twice, once per arithmetic path, each time inside its own namespace; it has no
 +// include guard on purpose. FATTN_TILE_FAST_FP16 selects packed half2 arithmetic.
-+
 +// TODO: deduplicate with mma-f16
 +template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
 +static __device__ __forceinline__ void flash_attn_tile_load_tile(
@@ -504,6 +506,7 @@ index 0000000..d07f8f9
 +        const char * mask_ptr,
 +        const char * sinks_ptr,
 +        const int  * KV_max_ptr,
++        const int  * KV_rows_ptr,
 +        float      * dst_ptr,
 +        float2     * dst_meta_ptr,
 +        const float scale,
@@ -518,7 +521,7 @@ index 0000000..d07f8f9
 +                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
 +                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
 +#ifdef FLASH_ATTN_AVAILABLE
 +    const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
 +    const char * GGML_CUDA_RESTRICT K        = K_ptr;
@@ -528,6 +531,7 @@ index 0000000..d07f8f9
 +    const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
 +    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
 +    float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
++    GGML_UNUSED(KV_rows_ptr);
 +
 +    // Skip unused kernel variants for faster compilation:
 +
@@ -564,7 +568,7 @@ index 0000000..d07f8f9
 +    const half2 * K_h2 = (const half2 *) (K + nb13*sequence + nb12*(head0 / gqa_ratio));
 +    const half2 * V_h2 = (const half2 *) (V + nb23*sequence + nb22*(head0 / gqa_ratio)); // K and V have same shape
 +
-+    const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33)) : nullptr;
++    const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32)) : nullptr;
 +
 +    const int stride_K2   = nb11 / sizeof(half2);
 +    const int stride_V2   = nb21 / sizeof(half2);
@@ -662,7 +666,7 @@ index 0000000..d07f8f9
 +    if (ncols2 == 1) {
 +        // Branch with out-of-bounds checks.
 +        int k_VKQ_0 = blockIdx.y*nbatch_fa;
-+        while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
++        while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
 +            constexpr bool oob_check = false;
 +            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
 +                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -839,7 +843,7 @@ index 0000000..d07f8f9
 +        }
 +    }
 +#else
-+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
++    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
 +              nb01, nb02, nb03,
@@ -852,7 +856,7 @@ index 0000000..d07f8f9
 +#endif // FLASH_ATTN_AVAILABLE
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index b5ea915..2286f22 100644
+index 177b2f065..ed546974c 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -234,6 +234,89 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
@@ -954,7 +958,7 @@ index b5ea915..2286f22 100644
  #else
      return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
  #endif // RDNA
-@@ -373,776 +458,36 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
+@@ -373,778 +458,36 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
      return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
  }
  
@@ -1398,6 +1402,7 @@ index b5ea915..2286f22 100644
 -        const char * mask_ptr,
 -        const char * sinks_ptr,
 -        const int  * KV_max_ptr,
+-        const int  * KV_rows_ptr,
 -        float      * dst_ptr,
 -        float2     * dst_meta_ptr,
 -        const float scale,
@@ -1412,7 +1417,7 @@ index b5ea915..2286f22 100644
 -                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
 -                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
 -                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
--                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+-                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
 -#ifdef FLASH_ATTN_AVAILABLE
 -    const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
 -    const char * GGML_CUDA_RESTRICT K        = K_ptr;
@@ -1422,6 +1427,7 @@ index b5ea915..2286f22 100644
 -    const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
 -    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
 -    float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
+-    GGML_UNUSED(KV_rows_ptr);
 -
 -    // Skip unused kernel variants for faster compilation:
 -
@@ -1458,7 +1464,7 @@ index b5ea915..2286f22 100644
 -    const half2 * K_h2 = (const half2 *) (K + nb13*sequence + nb12*(head0 / gqa_ratio));
 -    const half2 * V_h2 = (const half2 *) (V + nb23*sequence + nb22*(head0 / gqa_ratio)); // K and V have same shape
 -
--    const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33)) : nullptr;
+-    const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32)) : nullptr;
 -
 -    const int stride_K2   = nb11 / sizeof(half2);
 -    const int stride_V2   = nb21 / sizeof(half2);
@@ -1556,7 +1562,7 @@ index b5ea915..2286f22 100644
 -    if (ncols2 == 1) {
 -        // Branch with out-of-bounds checks.
 -        int k_VKQ_0 = blockIdx.y*nbatch_fa;
--        while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
+-        while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
 -            constexpr bool oob_check = false;
 -            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
 -                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -1738,7 +1744,7 @@ index b5ea915..2286f22 100644
 -        }
 -    }
 -#else
--    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
+-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 -        max_bias, m0, m1, n_head_log2, logit_softcap,
 -        ne00, ne01, ne02, ne03,
 -              nb01, nb02, nb03,
@@ -1754,7 +1760,7 @@ index b5ea915..2286f22 100644
  }
  
  template <int DKQ, int DV, int ncols2, bool use_logit_softcap>
-@@ -1161,7 +506,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1163,7 +506,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              constexpr int cols_per_block = 64;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
@@ -1763,7 +1769,7 @@ index b5ea915..2286f22 100644
              launch_fattn<DV, cols_per_block/ncols2, ncols2>
                  (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
              return;
-@@ -1177,7 +522,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1179,7 +522,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              constexpr int cols_per_block = 32;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
@@ -1772,7 +1778,7 @@ index b5ea915..2286f22 100644
              launch_fattn<DV, cols_per_block/ncols2, ncols2>
                  (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
              return;
-@@ -1189,7 +534,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1191,7 +534,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              constexpr int cols_per_block = 16;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
@@ -1781,7 +1787,7 @@ index b5ea915..2286f22 100644
              launch_fattn<DV, cols_per_block/ncols2, ncols2>
                  (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
              return;
-@@ -1201,7 +546,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1203,7 +546,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              constexpr int cols_per_block = 8;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
@@ -1790,7 +1796,7 @@ index b5ea915..2286f22 100644
              launch_fattn<DV, cols_per_block/ncols2, ncols2>
                  (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
              return;
-@@ -1213,7 +558,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1215,7 +558,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              constexpr int cols_per_block = 4;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
@@ -1799,7 +1805,7 @@ index b5ea915..2286f22 100644
              launch_fattn<DV, cols_per_block/ncols2, ncols2>
                  (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
              return;
-@@ -1224,7 +569,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1226,7 +569,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
          constexpr int cols_per_block = 2;
          const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
          const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);

@@ -1,9 +1,11 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-127; changes code that patch 101 adds): on gfx803, flash-attention tiles
-that serve one query head per K/V head run at most 32 columns wide, with a
-register budget chosen per head size.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734; changes code
+that patch 101 adds): on gfx803, flash-attention tiles that serve one query
+head per K/V head run at most 32 columns wide, with a register budget chosen
+per head size.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
 (device code).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---
@@ -79,9 +81,11 @@ To reproduce the slowdown, run test-backend-ops perf -o FLASH_ATTN_EXT with
 a case of head size 72, 16 heads, one query head per K/V head, 4096 queries
 and keys, f16 K/V and no mask, with and without the patch.
 
+diff --git a/ggml/src/ggml-cuda/fattn-tile-kernel.cuh b/ggml/src/ggml-cuda/fattn-tile-kernel.cuh
+index e79a3f2a0..920cf6271 100644
 --- a/ggml/src/ggml-cuda/fattn-tile-kernel.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile-kernel.cuh
-@@ -418,7 +418,7 @@
+@@ -417,7 +417,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
  }
  
  template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap> // D == head size
@@ -90,7 +94,7 @@ and keys, f16 K/V and no mask, with and without the patch.
  static __global__ void flash_attn_tile(
          const char * Q_ptr,
          const char * K_ptr,
-@@ -467,13 +467,13 @@
+@@ -468,13 +468,13 @@ static __global__ void flash_attn_tile(
          return;
      }
  
@@ -108,9 +112,11 @@ and keys, f16 K/V and no mask, with and without the patch.
  
      // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
  
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index ed546974c..c766b1616 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
-@@ -317,6 +317,44 @@
+@@ -317,6 +317,44 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
      return 0;
  }
  
@@ -155,7 +161,7 @@ and keys, f16 K/V and no mask, with and without the patch.
  static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd_rdna(const int DKQ, const int DV, const int ncols) {
      GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
      GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
-@@ -400,6 +438,8 @@
+@@ -400,6 +438,8 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
          if (GGML_CUDA_CC_IS_RDNA(cc)) {
              return ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols);
          }
@@ -164,7 +170,7 @@ and keys, f16 K/V and no mask, with and without the patch.
          return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
      }
      if (fast_fp16_available(cc)) {
-@@ -408,12 +448,14 @@
+@@ -408,12 +448,14 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
      return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
  }
  
@@ -180,7 +186,7 @@ and keys, f16 K/V and no mask, with and without the patch.
  #else
      return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
  #endif // RDNA
-@@ -430,32 +472,36 @@
+@@ -430,32 +472,36 @@ static __host__ int ggml_cuda_fattn_tile_get_nthreads(const int DKQ, const int D
      return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols, cc) >> 0) & ((1 << 10) - 1);
  }
  
@@ -221,7 +227,7 @@ and keys, f16 K/V and no mask, with and without the patch.
  }
  
  // gfx803 has fp16 arithmetic but no packed half2 instructions and no double-rate
-@@ -502,7 +548,7 @@
+@@ -502,7 +548,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
  
  #ifdef GGML_USE_HIP
      if constexpr (DKQ <= 128) {
@@ -230,7 +236,7 @@ and keys, f16 K/V and no mask, with and without the patch.
              constexpr int cols_per_block = 64;
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-@@ -518,7 +564,8 @@
+@@ -518,7 +564,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
      if constexpr (DKQ <= 256)
  #endif // GGML_USE_HIP
      {
