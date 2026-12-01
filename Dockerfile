@@ -29,9 +29,11 @@
 # int8 matrix products on rocBLAS), into a Python 3.12 environment in /opt/venv.
 # The reasons are in the patch headers. Every other library is the base
 # image's own. gfx803 has no HIP image or texture objects with this runtime.
+# The last step checks the finished image (runtime/check-image.sh); images
+# built on this one run the same check as their last step.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a6 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-a7 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
@@ -538,6 +540,23 @@ ENV PATH=/opt/venv/bin:$PATH
 # PyTorch keeps archs outside hipBLASLt's list on rocBLAS by itself; the
 # variable makes rocBLAS the default BLAS backend explicitly.
 ENV TORCH_BLAS_PREFER_HIPBLASLT=0
-# Last, so that the steps above run without it.
+# After every build step above, so that none of them runs with it.
 COPY --from=shim-builder /shim-out/ /opt/rocm/core-10.2/lib/
 ENV LD_PRELOAD=/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so
+# This PyTorch has no torch.distributed backend, and accelerate, which
+# sd-scripts trains through, still calls into it in a single-process run;
+# runtime/python/ holds the start-up modules that answer those calls, each
+# explained in its own header. sitecustomize imports them in every Python
+# process.
+COPY runtime/python/ /opt/gfx803/python/
+ENV PYTHONPATH=/opt/gfx803/python
+# PyTorch extensions built on this image (pip packages with a HIP extension,
+# torch.utils.cpp_extension at run time) take their offload targets from this
+# variable, and without it from the cards visible to the build: in a docker
+# build there is none, and hipcc then compiles for its own default target,
+# which is not gfx803. The build gives no error, and the kernels fail only at
+# launch on the card.
+ENV PYTORCH_ROCM_ARCH=gfx803
+COPY runtime/check-image.sh /opt/gfx803/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-comgr-10.2.sh /opt/gfx803/checks/
+RUN /opt/gfx803/check-image.sh
