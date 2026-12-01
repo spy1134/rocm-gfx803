@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): the per-expert
 output scales stay on the device when the experts' weights go to system RAM.
 Not gfx803-specific code; measured on gfx803.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Gemma 4 26B-A4B multiplies each layer's expert outputs by a per-expert
@@ -52,6 +50,21 @@ by one built with this patch, against the image's own:
   for the image before it (three per server start, two starts each);
   Qwen3.6 35B-A3B (no expert scales) the same greedy text, 31.35 against
   31.16 tok/s. No GPU fault.
+
+RE-VERIFIED ON REAL HARDWARE (RX 590) with llama.cpp b12734, image
+b2-ollama:b12734 (32e23e2b7e94) against the unpatched b1-ollama:b12734,
+llama-server with Ollama 0.40.19's arguments for the 64k tag (64k
+context, -b/-ub 1024, q8_0 KV cache, fit with start-ollama.sh's margin),
+no desktop session, load average below 3 at start and end:
+- placement: the model buffer on the card grows by 0.01 MiB and the host
+  buffer shrinks by the same (5966.53 / 10613.86 -> 5966.54 / 10613.85
+  MiB), the scales of the layers whose experts stay in RAM.
+- generation: short greedy set 20.43 -> 20.66 tok/s, after 2k-token
+  prompts 18.42 -> 18.53, after 8k-token prompts 15.61 -> 16.03 (one run
+  each); prompts unchanged (24.5 / 23.4 -> 24.7 / 23.4 tok/s); all eleven
+  texts identical.
+- llama-perplexity KL divergence against the CPU: the same digits as the
+  unpatched build on both of Gemma 4's test streams.
 
 diff --git a/common/common.h b/common/common.h
 index 22724e817..1b592ffca 100644
