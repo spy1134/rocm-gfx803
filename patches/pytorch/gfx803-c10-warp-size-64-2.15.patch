@@ -1,0 +1,105 @@
+PyTorch (ROCm/pytorch release/2.15, commit 59c089f): C10_WARP_SIZE is 64 in
+GFX8 device code, as in GFX9.
+
+WHY
+gfx803 (GCN3) runs 64-lane wavefronts only. torch/headeronly/macros/Macros.h
+makes the device-side C10_WARP_SIZE 64 for __GFX9__ and 32 for every other
+AMD target, and its bounds C10_WARP_SIZE_LOWER_BOUND/UPPER_BOUND 32 with it,
+while the host side (at::cuda::warp_size(), from the device properties)
+reports 64 for the same GPU. Kernels whose launch is sized on the host and
+whose device code numbers warps, reduces per warp or sizes shared memory with
+C10_WARP_SIZE then disagree with themselves on gfx8, and ballots and
+__popcll counts span 64 lanes while the warp arithmetic assumes 32. In 2.15
+that is at least:
+
+  - layer norm: the vectorized forward reduces over half of each row; the
+    input-gradient kernel stores 8 warp partials into room for 4.
+  - index_put with accumulate: half of the duplicate runs are never summed.
+  - embedding backward: shared-memory rows 32 apart, written 64 wide.
+  - sparse COO coalesce: values strided by 32 in a 64-wide block; the bool
+    kernel's launch bound (4 * C10_WARP_SIZE_UPPER_BOUND = 128) is below its
+    256-thread launch, so the launch fails.
+  - block reductions and the persistent softmax: shared memory sized per
+    64-lane warp, indexed per 32-lane warp.
+  - top-k (ROCm gatherTopK, orderedWarpOffset) and the radix select behind
+    topk, kthvalue, median and mode (countRadixAggregateCounts): only waves
+    whose lane 0 has an even 32-lane warp number store their counts, the odd
+    slots are summed uninitialised, and the write index of top-k goes wrong
+    and ends in a device assert.
+
+Each of these is a site where the device code assumes the width the
+hardware does not have; the one value that makes all of them agree with the
+hardware and with the host is the device-side warp size itself. The kernels
+that need 32-lane groups on 64-lane hardware state that themselves: group
+norm's 1D gamma/beta backward reduces its fixed 32x16 tile with ReduceSum32
+whatever C10_WARP_SIZE is. With 64, gfx8 compiles the same device code as
+GFX9, which runs 64-lane wavefronts too.
+
+WHAT
+Device-side C10_WARP_SIZE and both bounds are 64 under __GFX8__ as under
+__GFX9__. Host code, CUDA builds and wave32 targets (GFX10 and newer) are
+unchanged.
+
+VERIFICATION (RX 590, gfx803, image rocm-gfx803:rocm10.2-a6 8cbf27ce627e)
+The checks of tools/a6-pytorch and tools/correctness-suite, against the CPU,
+with the image's torch/lib replaced by a build of the same tree without this
+patch, and by a build with it (same replacement, as a control):
+
+                                    without                     with
+  reductions (sum, max, argmax,     161 of 206 (sum of 64       206 of 206
+   var, logsumexp, norm)             fp32 values off by 6.3)
+  layer norm, forward and grads     170 of 248 (forward off     248 of 248
+                                     by up to 4.4)
+  index_put with accumulate         12 of 20                    20 of 20
+  embedding backward                GPU memory fault (VM fault, 42 of 42
+                                     read)
+  sparse COO coalesce fp32/fp16/    23 of 45 wrong              0 wrong
+   bool, widths 1-1024
+  softmax/log_softmax (smem sizes)  13 of 64 wrong (row sums    0 wrong
+                                     off by up to 1.2)
+  torch.topk, 13 sizes to 1M        device assert in            180 of 180
+                                     sbtopk::gatherTopK
+  topk_check.py (798 + 150 cases)   device assert in            798/798, 150/150
+                                     sbtopk::gatherTopK
+  torch.kthvalue, 13 sizes          0 of 108                    108 of 108
+  median                            40 of 78                    78 of 78
+  torch_op_suite.py                 110 of 118 (layer norm)     118 of 118
+
+Group norm (88 cases, including the 1x1 shapes with more than 128 rows that
+reach the fixed 32x16 tile), batch norm in training mode (336), torch.mode
+(39) and the warp merge-sort top-k and sort paths (slices up to 256) are
+right either way. With the patch the image also passes the operator sweeps
+(OpInfo test_compare_cpu in fp32: no operator that passed on ROCm 6.4.4
+fails), rocprim_ops_check.py 118 of 118, the SD 1.5 UNet check and the
+convolution checks.
+
+diff --git a/torch/headeronly/macros/Macros.h b/torch/headeronly/macros/Macros.h
+index 718bd35..8ae320b 100644
+--- a/torch/headeronly/macros/Macros.h
++++ b/torch/headeronly/macros/Macros.h
+@@ -386,17 +386,21 @@ static __device__ inline int C10_WARP_SIZE_INTERNAL() {
+ }
+ #else // __SPIRV__
+ static __device__ inline constexpr int C10_WARP_SIZE_INTERNAL() {
+-#if defined(__GFX9__)
++// GCN3 (gfx8) runs only 64-lane wavefronts, as GFX9 does: the host-side
++// at::cuda::warp_size() reports 64, launches are sized by it, and ballots and
++// shuffles span 64 lanes. With 32 here, device code that sizes shared memory,
++// numbers warps or reduces per warp covers only half of each wavefront.
++#if defined(__GFX8__) || defined(__GFX9__)
+   return 64;
+-#else // __GFX9__
++#else // __GFX8__ || __GFX9__
+   return 32;
+-#endif // __GFX9__
++#endif // __GFX8__ || __GFX9__
+ }
+ #endif // __SPIRV__
+ #if defined(__SPIRV__)
+ #define C10_WARP_SIZE_LOWER_BOUND 32
+ #define C10_WARP_SIZE_UPPER_BOUND 64
+-#elif defined(__GFX9__)
++#elif defined(__GFX8__) || defined(__GFX9__)
+ #define C10_WARP_SIZE_LOWER_BOUND 64
+ #define C10_WARP_SIZE_UPPER_BOUND 64
+ #else

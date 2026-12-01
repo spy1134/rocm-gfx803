@@ -1,0 +1,116 @@
+PyTorch (ROCm/pytorch release/2.15, commit 59c089f): route torch._int_mm to
+rocBLAS on archs hipBLASLt does not support.
+
+WHY
+torch._int_mm (int8 x int8 -> int32) fails on every call on gfx803. On ROCm,
+at::cuda::blas::int8_gemm calls hipBLASLt and has no other path, and hipBLASLt
+has no kernels for gfx803, so its heuristic query returns
+HIPBLAS_STATUS_INVALID_VALUE:
+
+  RuntimeError: CUDA error: HIPBLAS_STATUS_INVALID_VALUE when calling
+  `hipblasLtMatmulAlgoGetHeuristic( ltHandle, ...`
+
+The floating-point GEMM paths do not have this problem: Context turns the
+preferred BLAS backend from hipBLASLt to rocBLAS on any device outside
+getHipblasltSupportedArchs(), and addmm checks the same list before it takes
+the Lt path. int8_gemm checks neither. Anything that quantizes a linear layer
+to int8 reaches it. To reproduce, run torch._int_mm on two 1024x1024 int8
+GPU tensors.
+
+WHAT
+int8_gemm calls rocblas_gemm_ex (int8 inputs, int32 output and compute) when
+the current device is not in getHipblasltSupportedArchs(), the list the rest
+of PyTorch uses to decide whether hipBLASLt can serve a device. The call uses
+the same handle and column-major contract as the file's other
+rocblas_gemm_ex call. Devices hipBLASLt supports keep the Lt path unchanged.
+The gfx803 rocBLAS of this image carries int8 Tensile kernels for every
+transpose layout.
+
+VERIFICATION (RX 590, gfx803, image rocm-gfx803:rocm10.2-a6 8cbf27ce627e)
+tools/a6-pytorch/int_mm.py, torch._int_mm against the exact integer product
+on the CPU, six shapes from 17x8x8 to 2048x6144x2048, plain, transposed-A and
+transposed-B inputs: 18 of 18 bit-exact. With the image's torch/lib replaced
+by a build of the same tree without this patch, all 18 raise the
+HIPBLAS_STATUS_INVALID_VALUE error above.
+
+diff --git a/aten/src/ATen/cuda/CUDABlas.cpp b/aten/src/ATen/cuda/CUDABlas.cpp
+index c9c767a..3bc5fee 100644
+--- a/aten/src/ATen/cuda/CUDABlas.cpp
++++ b/aten/src/ATen/cuda/CUDABlas.cpp
+@@ -2198,6 +2198,60 @@ void scaled_gemm(
+   return;
+ }
+ 
++#ifdef USE_ROCM
++// GFX803_INT8_GEMM_ROCBLAS_PATCH: hipBLASLt has no kernels for archs outside
++// getHipblasltSupportedArchs(), so its heuristic query fails there with
++// HIPBLAS_STATUS_INVALID_VALUE. rocBLAS has int8 -> int32 kernels for them,
++// with the same column-major contract as the Lt call below.
++static void int8_gemm_rocblas(
++    bool transpose_mat1,
++    bool transpose_mat2,
++    int64_t m,
++    int64_t n,
++    int64_t k,
++    const int8_t* mat1_ptr,
++    int64_t mat1_ld,
++    const int8_t* mat2_ptr,
++    int64_t mat2_ld,
++    int32_t* result_ptr,
++    int64_t result_ld) {
++  CUDABLAS_NONNEGINT_CHECK(int8_gemm, m);
++  CUDABLAS_NONNEGINT_CHECK(int8_gemm, n);
++  CUDABLAS_NONNEGINT_CHECK(int8_gemm, k);
++  CUDABLAS_POSINT_CHECK(int8_gemm, mat1_ld);
++  CUDABLAS_POSINT_CHECK(int8_gemm, mat2_ld);
++  CUDABLAS_POSINT_CHECK(int8_gemm, result_ld);
++  cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
++  int32_t alpha = 1;
++  int32_t beta = 0;
++  TORCH_CUDABLAS_CHECK(rocBLASStatusToHIPStatus(rocblas_gemm_ex(
++      (rocblas_handle)handle,
++      transpose_mat1 ? rocblas_operation_transpose : rocblas_operation_none,
++      transpose_mat2 ? rocblas_operation_transpose : rocblas_operation_none,
++      m,
++      n,
++      k,
++      &alpha,
++      mat1_ptr,
++      rocblas_datatype_i8_r,
++      mat1_ld,
++      mat2_ptr,
++      rocblas_datatype_i8_r,
++      mat2_ld,
++      &beta,
++      result_ptr,
++      rocblas_datatype_i32_r,
++      result_ld,
++      result_ptr,
++      rocblas_datatype_i32_r,
++      result_ld,
++      rocblas_datatype_i32_r,
++      rocblas_gemm_algo_standard,
++      0,
++      0)));
++}
++#endif
++
+ void int8_gemm(
+     bool transpose_mat1,
+     bool transpose_mat2,
+@@ -2210,6 +2264,15 @@ void int8_gemm(
+     int64_t mat2_ld,
+     int32_t* result_ptr,
+     int64_t result_ld) {
++#ifdef USE_ROCM
++  if (!at::detail::getCUDAHooks().isGPUArch(
++          at::detail::getCUDAHooks().getHipblasltSupportedArchs())) {
++    int8_gemm_rocblas(
++        transpose_mat1, transpose_mat2, m, n, k,
++        mat1_ptr, mat1_ld, mat2_ptr, mat2_ld, result_ptr, result_ld);
++    return;
++  }
++#endif
+ 
+   cublasComputeType_t computeType = CUBLAS_COMPUTE_32I;
+   cudaDataType_t scaleType = CUDA_R_32I;

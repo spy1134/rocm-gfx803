@@ -23,12 +23,15 @@
 # solver for 3x3 convolutions on gfx8, and fixes for grouped fused direct
 # convolutions, the product reduction and the batch-norm training kernels.
 # The SGEMM shim (patches/sgemm-shim-batched/), which
-# takes rocBLAS's fp32 and fp16 GEMMs onto faster kernels, is preloaded. The
-# reasons are in the patch headers. Every other library is the base image's
-# own. gfx803 has no HIP image or texture objects with this runtime.
+# takes rocBLAS's fp32 and fp16 GEMMs onto faster kernels, is preloaded.
+# PyTorch, torchvision and torchaudio are built from AMD's forks for gfx803
+# with that compiler and patches/pytorch/ (64-lane warps in gfx8 device code,
+# int8 matrix products on rocBLAS), into a Python 3.12 environment in /opt/venv.
+# The reasons are in the patch headers. Every other library is the base
+# image's own. gfx803 has no HIP image or texture objects with this runtime.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a5 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-a6 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
@@ -372,6 +375,51 @@ RUN sh /patches/miopen/build-miopen-10.2.sh stage
 FROM scratch AS miopen-export
 COPY --from=miopen-builder /miopen-out/ /
 
+# PyTorch, torchvision and torchaudio as wheels, from AMD's forks at the
+# release branches' commits, with Python 3.12 from uv (Ubuntu 26.04 ships only
+# 3.14, and the rest of the stack stays on 3.12 for now). The stage starts
+# from toolchain, so the patched compiler builds the device code and no step
+# runs with the preloaded shim; it links against the base image's math
+# libraries, whose SONAMEs the gfx803 builds keep.
+FROM toolchain AS pytorch-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential pkg-config ccache python3-venv \
+        libopenblas-dev libomp-dev libdrm-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG UV_VERSION=0.13.10
+ARG PYTHON_VERSION=3.12.16
+ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1
+RUN python3 -m venv /opt/uv \
+    && /opt/uv/bin/pip install --no-cache-dir "uv==${UV_VERSION}" \
+    && /opt/uv/bin/uv python install "${PYTHON_VERSION}" \
+    && /opt/uv/bin/uv venv --seed -p "${PYTHON_VERSION}" --python-preference only-managed /build-venv
+ENV PATH=/build-venv/bin:$PATH
+ARG PYTORCH_COMMIT=59c089ffa3829716bd6c1347b09c5e9dd217e1d3
+ARG VISION_COMMIT=e42907033b8db78fb39fb1e6db072b7f1e0aafe8
+ARG AUDIO_COMMIT=5a0073f9485506b41f7fa9479d2019cb2a86ebca
+RUN set -e; for r in "pytorch $PYTORCH_COMMIT" "vision $VISION_COMMIT" "audio $AUDIO_COMMIT"; do \
+        set -- $r; \
+        git init -q "/$1"; \
+        git -C "/$1" fetch -q --depth 1 "https://github.com/ROCm/$1.git" "$2"; \
+        git -C "/$1" checkout -q FETCH_HEAD; \
+        git -C "/$1" submodule update -q --init --recursive --depth 1 --jobs 8; \
+    done
+RUN /opt/uv/bin/uv pip install -p /build-venv/bin/python -r /pytorch/requirements-build.txt build==1.6.1 wheel==0.48.0
+COPY patches/llvm/check-codegen-10.2.sh /patches/llvm/check-codegen-10.2.sh
+COPY patches/pytorch/build-pytorch-2.15.sh \
+     patches/pytorch/gfx803-c10-warp-size-64-2.15.sh patches/pytorch/gfx803-c10-warp-size-64-2.15.patch \
+     patches/pytorch/gfx803-int8-gemm-rocblas-2.15.sh patches/pytorch/gfx803-int8-gemm-rocblas-2.15.patch \
+     /patches/pytorch/
+RUN sh /patches/pytorch/build-pytorch-2.15.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN --mount=type=cache,target=/root/.cache/ccache,id=gfx803-pytorch-2.15-ccache \
+    BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh torch
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh vision
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh audio
+
+FROM scratch AS pytorch-export
+COPY --from=pytorch-builder /wheels/ /
+
 FROM toolchain
 # The three libraries replace the stock files by name, as the runtime ones
 # above do; rocBLAS's Tensile files for gfx803 go into their own directory
@@ -447,6 +495,49 @@ RUN set -eu; \
         grep -a -q -F "$marker" "$resolved" || { echo "FATAL: $resolved lacks $marker" >&2; exit 1; }; \
     done; \
     rm -rf /tmp/rebuilt-miopen /tmp/links-before /tmp/links-after
+# PyTorch, torchvision and torchaudio in a Python 3.12 virtual environment, the
+# interpreter copied from the build stage. PyTorch's CPU side links OpenBLAS
+# and LLVM's OpenMP runtime. Exactly one torch may exist in the image, its HIP
+# library must carry a gfx803 code object, and every library it needs must
+# resolve to the files above.
+RUN apt-get update && apt-get install -y --no-install-recommends libopenblas0 libomp5 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=pytorch-builder /opt/python /opt/python
+COPY --from=pytorch-export / /tmp/wheels/
+ARG PYTHON_VERSION=3.12.16
+ENV VIRTUAL_ENV=/opt/venv
+RUN set -eu; \
+    /opt/python/cpython-${PYTHON_VERSION}-linux-x86_64-gnu/bin/python3.12 -m venv /opt/venv; \
+    /opt/venv/bin/pip install --no-cache-dir /tmp/wheels/*.whl numpy==2.5.4; \
+    rm -rf /tmp/wheels; \
+    n=$(find / -xdev -path '*/site-packages/torch/__init__.py' 2>/dev/null | wc -l); \
+    [ "$n" -eq 1 ] || { echo "FATAL: $n torch packages in the image" >&2; exit 1; }; \
+    tl=/opt/venv/lib/python3.12/site-packages/torch/lib; \
+    objcopy -O binary --only-section=.hip_fatbin $tl/libtorch_hip.so /tmp/fatbin.bin; \
+    targets=$(/opt/rocm/core-10.2/lib/llvm/bin/clang-offload-bundler --list --type=o --input=/tmp/fatbin.bin | grep '^hip-' | sort -u | tr '\n' ' '); \
+    rm -f /tmp/fatbin.bin; \
+    [ "$targets" = "hip-amdgcn-amd-amdhsa--gfx803 " ] || { echo "FATAL: libtorch_hip.so has device code for '$targets', expected gfx803 only" >&2; exit 1; }; \
+    for f in $tl/libtorch_hip.so $tl/libc10_hip.so; do \
+        missing=$(ldd "$f" | grep 'not found' || true); \
+        [ -z "$missing" ] || { echo "FATAL: $f: $missing" >&2; exit 1; }; \
+        for so in librocblas.so.5 libMIOpen.so.1 libamdhip64.so.7; do \
+            loaded=$(ldd "$f" | awk -v so="$so" '$1 == so {print $3}'); \
+            [ -z "$loaded" ] || [ "$(readlink -f "$loaded")" = "$(readlink -f /opt/rocm/core-10.2/lib/$so)" ] \
+                || { echo "FATAL: $f loads $so from $loaded" >&2; exit 1; }; \
+        done; \
+    done; \
+    /opt/venv/bin/python -c "import torch, torchvision, torchaudio; assert torch.version.hip; print('torch', torch.__version__, 'HIP', torch.version.hip, 'torchvision', torchvision.__version__, 'torchaudio', torchaudio.__version__)"; \
+    /opt/venv/bin/pip list --format=freeze | grep -E '^(torch|torchvision|torchaudio)==' > /opt/pip-constraints.txt; \
+    [ "$(wc -l < /opt/pip-constraints.txt)" -eq 3 ] || { echo "FATAL: constraints: $(cat /opt/pip-constraints.txt)" >&2; exit 1; }
+# A package that depends on torch would otherwise let pip or uv replace this
+# build with a generic wheel without gfx803 code, silently; pinning the
+# installed versions turns that into a resolution error. pip reads
+# PIP_CONSTRAINT, uv UV_CONSTRAINT.
+ENV PIP_CONSTRAINT=/opt/pip-constraints.txt UV_CONSTRAINT=/opt/pip-constraints.txt
+ENV PATH=/opt/venv/bin:$PATH
+# PyTorch keeps archs outside hipBLASLt's list on rocBLAS by itself; the
+# variable makes rocBLAS the default BLAS backend explicitly.
+ENV TORCH_BLAS_PREFER_HIPBLASLT=0
 # Last, so that the steps above run without it.
 COPY --from=shim-builder /shim-out/ /opt/rocm/core-10.2/lib/
 ENV LD_PRELOAD=/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so
