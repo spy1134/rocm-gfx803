@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, the
 fp32 loop of mul_mat_vec_f is unrolled by 8. The results are the same bits.
 gfx803-specific: the pragma is compiled only for GCN4 (__gfx803__).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 mul_mat_vec_f gives each output row one block of 128 threads, and with fp32
@@ -36,6 +34,13 @@ Verified on an RX 590: test-backend-ops test -b ROCm0 -o MUL_MAT and
 To reproduce, run the llama-perplexity identity check of patch 133 with
 and without this patch, and rocprof --hip-trace --stats around llama-bench
 -p 0 -n 32 (GGML_CUDA_DISABLE_GRAPHS=1) for the per-call times.
+
+Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94):
+llama-perplexity at one-token batches (Qwen3.6 35B-A3B, 2 x 2048 tokens)
+gives the same per-chunk perplexity, KL divergence and top-token agreement
+as the build without it; test-backend-ops 21,004 of 21,004; MUL_MAT f32
+4096x14336 at one column 1064 -> 1015 us per run (two rounds). The
+router's per-call time under rocprof was not repeated.
 
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 index dbc84c224..e3e2b8e63 100644

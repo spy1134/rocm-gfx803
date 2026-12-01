@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a 4-byte
 integer dot product for gfx803's decode kernels built from SDWA byte
 selects.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 ggml_cuda_dp4a is the inner operation of every quantized dot product. gfx906
@@ -65,6 +63,24 @@ mxfp4 and nvfp4 dot products call ggml_cuda_dp4a_plain; the q4_0, q4_1 and
 q8_0 helpers shared by mmq and mmvq take a plain template flag, which
 mmq-vec-dot.cuh sets. Other architectures compile exactly what they did
 before.
+
+Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94), against
+the same build without this set: mul_mat_vec_q kernels above 128 VGPRs
+65 -> 12 (the 12: NVFP4 and IQ4_XS at 3-8 columns, which keep the byte-wise
+product, and q2_K at 5 columns at 143), spilling 2 -> 0; full
+test-backend-ops 21,004 of 21,004; llama-perplexity KL divergence against
+the CPU the same digits with and without, at one token and at full
+batches (the SDWA product is exact). MUL_MAT 4096x14336, us per run for
+1/2/4/8/512 columns, two rounds each, with 105:
+  q4_K              213/268/460/922/354769 -> 198/271/462/855/355173
+  q5_K              240/297/488/940/32634  -> 229/288/485/881/32685
+  q6_K              239/279/504/1083/29488 -> 246/325/539/1008/29417
+  q8_0              284/292/436/618/22229  -> 283/306/357/645/22204
+  q2_K              174/341/509/1548/165637 -> 159/265/570/826/165593
+  q3_K              204/254/648/1275/27064 -> 204/311/523/1023/27064
+  iq4_xs            158/199/438/875/22895  -> 156/199/439/877/22932
+One column gains up to 9%, 8 columns up to 1.9x (q2_K); at 2 columns q6_K
+and q3_K lose 16% and 23%, and q2_K at 4 columns 12%.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 index 5b3c32858..cb2a3fc44 100644
