@@ -35,10 +35,9 @@ qstep() {  # NAME SECS CMD...: step, retried while the bench reports contention 
   for i in $(seq 30); do
     [ -e "$OUT/$name.done" ] && return 0
     step "$@"
-    [ -e "$OUT/$name.done" ] && return 0
     if grep -q 'CONTENDED at end' "$OUT/$name.log"; then
       cp "$OUT/$name.log" "$OUT/$name.contended-$i.log"; rm -f "${OUT:?}/${name:?}.done"
-    elif ! grep -q 'CONTENDED at start' "$OUT/$name.log"; then
+    elif [ -e "$OUT/$name.done" ] || ! grep -q 'CONTENDED at start' "$OUT/$name.log"; then
       return 0
     fi
     echo "$(date +%T) retry $name (contended)" >> "$SUM"
