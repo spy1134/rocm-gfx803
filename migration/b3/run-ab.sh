@@ -1,0 +1,26 @@
+#!/bin/bash
+# run-ab.sh: expert placement A/B on the B3 build, Gemma 4 26B :64k and Qwen3.6 35B :32k with Ollama 0.40.19's
+# arguments and start-ollama.sh's fit margin, the llmbench set (BASELINE.md's), one server start per variant:
+#   fit     llama-server's fit alone (whole layers of experts on the card)
+#   up05    every expert in host memory (-cmoe), upstream's cache at the baseline's hot budget, CPU share 0.5, no list
+#   dyn     -cmoe, the cache filled from the hot list at the start, CPU share 1, upstream's per-lookup plan
+#           (LLAMA_MOE_CACHE_DYNAMIC=1, a measurement switch of the scratch build)
+#   fixed   -cmoe, the cache filled from the hot list, CPU share 1, fixed one-token lookups (no read-back, -1 skipped)
+# Every run logs the HIP pool's new buffers (B3_POOL_TRACE, measurement only) for the VRAM trace.
+. $LLAMA_TREE/migration/b3/lib.sh
+. $LLAMA_TREE/migration/b3/bench-lib.sh
+export BIN=${BIN:-$B/bin-ab1}
+GB=${GB:-3524} QB=${QB:-4452}
+T="-e B3_POOL_TRACE=1"
+# shellcheck disable=SC2086
+{
+step ab-g-fixed 3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-g-fixed 256 $GEMMA $GEMMA_ARGS -cmoe --moe-cache-mib $GB --moe-cache-cpu-share 1 --moe-cache-list $HOT
+step ab-g-dyn   3600 env EXTRA_ENV="$T -e LLAMA_MOE_CACHE_DYNAMIC=1" bash -c 'bench3 "$@"' _ ab-g-dyn 256 $GEMMA $GEMMA_ARGS -cmoe --moe-cache-mib $GB --moe-cache-cpu-share 1 --moe-cache-list $HOT
+step ab-g-fit   3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-g-fit 256 $GEMMA $GEMMA_ARGS
+step ab-g-up05  3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-g-up05 256 $GEMMA $GEMMA_ARGS -cmoe --moe-cache-mib $GB --moe-cache-cpu-share 0.5
+step ab-q-fixed 3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-q-fixed 256 $Q35 $Q35_ARGS -cmoe --moe-cache-mib $QB --moe-cache-cpu-share 1 --moe-cache-list $HOT
+step ab-q-dyn   3600 env EXTRA_ENV="$T -e LLAMA_MOE_CACHE_DYNAMIC=1" bash -c 'bench3 "$@"' _ ab-q-dyn 256 $Q35 $Q35_ARGS -cmoe --moe-cache-mib $QB --moe-cache-cpu-share 1 --moe-cache-list $HOT
+step ab-q-fit   3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-q-fit 256 $Q35 $Q35_ARGS
+step ab-q-up05  3600 env EXTRA_ENV="$T" bash -c 'bench3 "$@"' _ ab-q-up05 256 $Q35 $Q35_ARGS -cmoe --moe-cache-mib $QB --moe-cache-cpu-share 0.5
+}
+echo "AB DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"
