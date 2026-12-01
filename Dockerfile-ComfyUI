@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1
 # ComfyUI and sd-scripts (SD1.5 LoRA training) on the rocm-gfx803 base image.
 # Build the base first, from the repository root:
-#   docker build -t rocm-gfx803:rocm6.4.4 -f Dockerfile .
-#   docker build -t rocm-gfx803-comfyui:latest -f Dockerfile-ComfyUI --build-context tools=tools .
-FROM rocm-gfx803:rocm6.4.4
+#   docker build -t rocm-gfx803:rocm10.2-a7 -f Dockerfile .
+#   docker build -t rocm-gfx803-comfyui:rocm10.2-a7 -f Dockerfile-ComfyUI --build-context tools=tools .
+# Python packages go into the base image's /opt/venv under its pip
+# constraints, so a requirement that would replace the gfx803 torch,
+# torchvision or torchaudio fails the build instead.
+FROM rocm-gfx803:rocm10.2-a7
 
 # None of these projects has release branches to pin to, so each is pinned to the
 # exact commit this image was last built and verified with on gfx803. Override a
@@ -18,9 +21,10 @@ ARG SAM2_REF=2b90b9f5ceec907a1c18123530e92e794ad901a4
 ARG SD_SCRIPTS_REF=690ea7f96c23182352ec63def76d431c6120bd2f
 
 # Compilers for the pip packages that build native extensions here (sam2 below
-# builds against the image's torch).
+# builds against the image's torch). libgl1 and libglib2.0: opencv-python's
+# cv2 links them, and the base image has neither.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git cmake ninja-build build-essential \
+    git cmake ninja-build build-essential libgl1 libglib2.0-0t64 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone https://github.com/comfyanonymous/ComfyUI.git /opt/ComfyUI \
@@ -86,21 +90,42 @@ RUN pip check || true
 RUN mkdir -p /home/gfx803 /opt/ComfyUI/temp \
     && chmod 1777 /home/gfx803 /opt/ComfyUI/temp
 
-# Fused attention for training, from tools/ (named build context "tools"):
-# gfx803-train.sh runs sd-scripts' attention through it, see
-# training/gfx803_attn_launch.py.
-COPY --from=tools gfx803_fused_attention.hip gfx803_attention.py /opt/gfx803-attn/
-RUN hipcc -O3 -shared -fPIC --offload-arch=gfx803 -o /opt/gfx803-attn/libgfx803_attn.so \
-        /opt/gfx803-attn/gfx803_fused_attention.hip \
-    && nm -D --defined-only /opt/gfx803-attn/libgfx803_attn.so | grep -qw gfx803_fused_attention_train_bwd \
-    || { echo "libgfx803_attn.so lacks the training entry points" >&2; exit 1; }
+# The gfx803 kernels from tools/ (named build context "tools"), compiled with
+# the base image's compiler: fused attention, GEGLU and group norm.
+# gfx803-train.sh runs sd-scripts' attention through the fused attention (see
+# training/gfx803_attn_launch.py); the ComfyUI node ComfyUI-gfx803-attention
+# hooks all three into ComfyUI. The libraries load through ctypes and link
+# the HIP runtime, so a copy built against another ROCm release does not load
+# here, and the node then falls back to PyTorch without an error: the node is
+# staged with links to these files rather than with copies.
+COPY --from=tools gfx803_fused_attention.hip gfx803_geglu.hip gfx803_group_norm_silu.hip \
+     gfx803_attention.py gfx803_geglu.py gfx803_norm.py /opt/gfx803-attn/
+COPY --from=tools ComfyUI-gfx803-attention/__init__.py /opt/staging_nodes/ComfyUI-gfx803-attention/
+RUN set -eu; cd /opt/gfx803-attn; \
+    for p in "attn gfx803_fused_attention" "geglu gfx803_geglu" "norm gfx803_group_norm_silu"; do \
+        set -- $p; \
+        hipcc -O3 -shared -fPIC --offload-arch=gfx803 -o libgfx803_$1.so $2.hip; \
+    done; \
+    for s in "attn gfx803_fused_attention_forward" "attn gfx803_fused_attention_forward_strided" \
+             "attn gfx803_fused_attention_train_bwd" "geglu gfx803_geglu_fwd" "norm gfx803_group_norm_fwd"; do \
+        set -- $s; \
+        nm -D --defined-only libgfx803_$1.so | grep -qw "$2" || { echo "FATAL: libgfx803_$1.so lacks $2" >&2; exit 1; }; \
+    done; \
+    for f in gfx803_attention.py gfx803_geglu.py gfx803_norm.py libgfx803_attn.so libgfx803_geglu.so libgfx803_norm.so; do \
+        ln -s /opt/gfx803-attn/$f /opt/staging_nodes/ComfyUI-gfx803-attention/$f; \
+    done
 
-# Training wrapper and GPU-vs-CPU checks. Last, so
-# editing them rebuilds only this layer.
+# Training wrapper and GPU-vs-CPU checks. Late, so
+# editing them rebuilds only this layer and the check below.
 COPY training/ /opt/gfx803-training/
 RUN cd /opt/gfx803-training \
     && chmod +x gfx803-train.sh \
     && ln -s /opt/gfx803-training/gfx803-train.sh /usr/local/bin/gfx803-train
+
+# The finished image against the gfx803 builds of the base image, with the
+# kernels above.
+RUN /opt/gfx803/check-image.sh /opt/gfx803-attn/libgfx803_attn.so /opt/gfx803-attn/libgfx803_geglu.so \
+        /opt/gfx803-attn/libgfx803_norm.so
 
 WORKDIR /opt/ComfyUI
 EXPOSE 8188
@@ -111,4 +136,9 @@ EXPOSE 8188
 # runs out of memory on 8 GB and falls back to tiles (14.3 s against 3.4 s).
 # The original SDXL VAE overflows fp16 and decodes to black; a checkpoint
 # that carries it needs the fp16-fix SDXL VAE loaded with a Load VAE node.
-CMD ["sh", "-c", "cp -an /opt/staging_nodes/* /opt/ComfyUI/custom_nodes/ 2>/dev/null || true; exec python3 main.py --listen 0.0.0.0 --lowvram --use-split-cross-attention --fp16-vae"]
+# --disable-dynamic-vram: ComfyUI turns on its dynamic VRAM manager
+# (comfy-aimdo, its own allocator and address-space reservation) by itself on
+# ROCm 7.14 and later; on gfx803 it is untested, and --lowvram does nothing
+# while it is on. Without it ComfyUI loads models the way the ROCm 6.4 images
+# did, which is what this image is verified with.
+CMD ["sh", "-c", "cp -an /opt/staging_nodes/* /opt/ComfyUI/custom_nodes/ 2>/dev/null || true; exec python3 main.py --listen 0.0.0.0 --lowvram --use-split-cross-attention --fp16-vae --disable-dynamic-vram"]
