@@ -95,7 +95,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A2 | Runtime: cache-invalidate fix, device printf, image assembly rules | done 2026-11-30: all gate items pass in `rocm10.2-a2` (1f5a0c11221d); graph replay routed to the per-command path on gfx8 (D5) | `migration/results/a2.md` |
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | done 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM and comgr are built in TheRock's manylinux image; `TensorTopK` compiles for gfx803 with the 10.2 compiler; a defect in M0 handling across calls is open (D10) | `migration/results/a3.md` |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | done 2026-11-30: all gate items pass in `rocm10.2-a4` (cfe615bbad16); D6 retired (no small-GEMM patch); rocSOLVER wave-size fix for GFX8 (gecon); with the cache fix off probe_rocblas stops at case 61 on 10.2, not 225 | `migration/results/a4.md` |
-| A5 | MIOpen | gate review 2026-11-30: all gate items pass in `rocm10.2-a5` (5820c54dfc92); five patches (Winograd F2x3 re-ported, grouped fused direct conv gated, product reduction, batch-norm variant 1 incl. a new backward defect, MIOpenDriver BN reference); two Winograd patches not needed; fp32 8x8 forward GEMM slower in the shim (reported) | `migration/results/a5.md` |
+| A5 | MIOpen | done 2026-11-30: all gate items pass in `rocm10.2-a5` (5820c54dfc92); five patches (Winograd F2x3 re-ported, grouped fused direct conv gated, product reduction, batch-norm variant 1 with a new backward defect, MIOpenDriver batch-norm reference); the two patches that disabled Winograd solvers are not needed; weight-gradient speed level with the baseline; one shim fp32 kernel is slower with LLVM 24 (A10) | `migration/results/a5.md` |
 | A6 | PyTorch 2.15, torchvision, torchaudio | not started | |
 | A7 | Base image complete, ComfyUI image, LoRA training | not started | |
 | A8 | LLM image on the 10.2 base | not started | |
@@ -147,7 +147,7 @@ Open, with a recommendation each (ASSUMED until the owner answers):
 | D4 | OpenCL (`clinfo`) support | Skip; HIP only |
 | D5 | Close the gap in the cache-invalidate fix for replayed HIP graphs | Decided 2026-11-30, closed in A2: replays read stale data in 999 of 1,000 steps on gfx803, so `ihipGraphInstantiate` builds the classic (per-command) executor on gfx7/gfx8, whose kernel dispatches carry the cache slot |
 | D6 | Keep or retire `patches/rocblas` small-GEMM assembly patch | Decided 2026-11-30, retired in A4: with the cache-invalidate fix on, every rocBLAS solution forced by index is exact on the small shapes the patch steered away from the assembly kernels (159,928 calls, 0 wrong; 151,573 wrong with the fix off), so the patch has nothing to fix on 10.2. The ORT test count that was its first evidence is re-checked in A9 |
-| D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds both and runs the operator sweep on each |
+| D7 | Wave size in PyTorch: one global 64 for gfx8, or per-site patches | A6 builds the global variant first and runs every gate item on it, and shows on a build without it which checks fail. The per-site variant is built only if the global one fails a gate item; with equal results the variant with fewer patches stays |
 | D9 | HIP image and texture objects on gfx803. ROCR 10.2 dropped the address library for GFX8 and older (`image/addrlib/src/r800`), so the image manager cannot start for this card. A1 makes the runtime stop advertising the image extension for an agent it cannot serve; HIP then reports no image support. Porting the old address library back (about 350 KB of source) would restore it | Do not port. No shipped workload uses textures: the 10.2 sources of PyTorch, torchvision, torchaudio, llama.cpp, Ollama, MIOpen, MIGraphX and the math libraries were searched for texture and image-array calls. Revisit only if a workload needs them |
 | D10 | M0 across calls on gfx6-gfx8. The calling convention and the pass that merges M0 initialisations treat M0 as preserved by a call, but a non-inlined function that writes M0 (`s_sendmsg` does) returns without restoring it, so an LDS access in the caller after such a call can be dropped without a fault. The stock LLVM 24 and the 6.4.4 compiler behave alike; not reproduced on the card (`migration/results/a3.md` section 4.3) | Fix in the compiler as a fifth patch, with a card reproducer, in A10 at the latest. It does not block A4 to A8: the only M0 writer other than the `-1` initialisation is the host-call signal of device `printf` and `assert`, which no shipped kernel calls, and which `hipcc` builds inline |
 
@@ -382,17 +382,25 @@ point and several defaults changed.
 1. Diff the ROCm fork against upstream `v2.15.0` for the patched files,
    and repeat the apply checks against the fork.
 2. Build, with the survey's flag list. Triton is not needed.
-3. Build the two wave-size variants (D7) and run the operator sweep on
-   both.
+3. Wave size (D7): build with `C10_WARP_SIZE` 64 for gfx8, run the gate,
+   and show on a build without the change which checks fail. Build the
+   per-site variant only if the first fails a gate item.
 4. Sweep for launches that silently do nothing in libraries without
-   gfx803 code (rocRAND, rocFFT; D3).
+   gfx803 code (rocRAND, rocFFT; D3). A4 found the stock 10.2 math
+   libraries carry no gfx803 code at all, so a library PyTorch calls on
+   the card and that fails here is rebuilt for gfx803 with the patched
+   compiler, as rocSPARSE was.
 
 **Gate.** Operator sweeps in fp32 and fp16: every operator that passed in
 the baseline passes; the top-k and rocPRIM checks; `gfx803_unet_check`
 stages 1 and 2; `linalg_check.py` 204 of 204; `shim_equal` 46 of 46;
 `eigh_batched_check.py`; `conv_check16.py` in fp32 and fp16; the PyTorch-level reproducers of the compiler
 patches (mixed fp16/fp32 elementwise operators, `torch.mode` and
-`torch.sort` in fp16).
+`torch.sort` in fp16); the checks A4 and A5 could only run at library
+level (`shim_alpha0_check.py`, `fp16_gemm_sweep.py`, `blas4.py`,
+`sparse_coalesce_check.py`, `softmax_smem_check.py`,
+`torchvision_ops_check.py`, `libtest.py`, batch norm in training mode
+through PyTorch).
 
 ### A7. Base image, ComfyUI, training
 
@@ -424,7 +432,18 @@ the ROCm execution provider is gone, the `mlir.cpp` edit must be removed).
 
 ### A10. Speed, docs, swap
 
-Speed pass on what the gates reported. `docs/STACK.md`, `docs/FINDINGS.md`,
+Speed pass on what the gates reported:
+
+- A5: the shim's fp32 kernel `gfx803_sgemm_p2_fast_kernel` at small m and
+  large k (m=64, k=11520 and 23040) is 44% and 93% slower built with LLVM
+  24 than with the 6.4.4 compiler; its fp16 instance is level. Effect: fp32
+  forward convolutions at 8x8, 9% over the 17 `conv_check16` shapes
+  (`migration/results/a5.md` section 6). Compare the kernel's code between
+  the two compilers first.
+- A4: the shim was timed on five GEMM shapes only; time the shapes the
+  workloads use before the swap.
+
+`docs/STACK.md`, `docs/FINDINGS.md`,
 `README.md` and the agent instructions rewritten for the new stack. Delete
 `migration/`. Rollback tags, image swap, merge and push: the owner's
 decisions.
