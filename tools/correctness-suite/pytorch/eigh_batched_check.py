@@ -12,9 +12,11 @@ bad = 0; worst = 0.0; badidx = {}
 for i in range(calls):
     w, v = torch.linalg.eigh(a)
     r = (a@v - v*w.unsqueeze(-2)).abs().amax(dim=(-1,-2)).cpu()
+    # "not <=" so that a NaN residual counts as bad.
+    off = ~(r <= 2e-4)
     for j in range(B):
-        if r[j] > 2e-4:
+        if off[j]:
             badidx[j] = badidx.get(j,0)+1
-    if (r > 2e-4).any(): bad += 1
-    worst = max(worst, r.max().item())
+    if off.any(): bad += 1
+    worst = max(worst, r.max().item()) if not r.isnan().any() else float("nan")
 print(f"n={n} B={B} calls={calls} bad={bad} worst={worst:.3g} badidx={badidx}")

@@ -29,7 +29,8 @@ def case(dev, width, dtype, rows=4, nnz=12, seed=0):
     # The reference sums the fp16/fp32 inputs in float64; the device accumulates in fp32.
     tol = 2e-3 if dtype == torch.float16 else 1e-5
     err = (gv.double() - rv).abs().max().item()
-    wrong = int(((gv.double() - rv).abs() > tol * (1 + rv.abs())).sum())
+    # A NaN compares False against any bound, so count what is not within it.
+    wrong = int((~((gv.double() - rv).abs() <= tol * (1 + rv.abs()))).sum())
     return wrong == 0, f"max err {err:.2e}, {wrong} wrong of {rv.numel()}"
 
 
