@@ -96,7 +96,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A3 | Compiler: four AMDGPU fixes on LLVM 24, comgr | done 2026-11-30: all gate items pass in `rocm10.2-a3` (516ac68a22bb); libLLVM and comgr are built in TheRock's manylinux image; `TensorTopK` compiles for gfx803 with the 10.2 compiler; a defect in M0 handling across calls is open (D10) | `migration/results/a3.md` |
 | A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | done 2026-11-30: all gate items pass in `rocm10.2-a4` (cfe615bbad16); D6 retired (no small-GEMM patch); rocSOLVER wave-size fix for GFX8 (gecon); with the cache fix off probe_rocblas stops at case 61 on 10.2, not 225 | `migration/results/a4.md` |
 | A5 | MIOpen | done 2026-11-30: all gate items pass in `rocm10.2-a5` (5820c54dfc92); five patches (Winograd F2x3 re-ported, grouped fused direct conv gated, product reduction, batch-norm variant 1 with a new backward defect, MIOpenDriver batch-norm reference); the two patches that disabled Winograd solvers are not needed; weight-gradient speed level with the baseline; one shim fp32 kernel is slower with LLVM 24 (A10) | `migration/results/a5.md` |
-| A6 | PyTorch 2.15, torchvision, torchaudio | gate review 2026-12-01: all gate items pass in `rocm10.2-a6` (3ce0e8f6b7b5) and the A1-A5 regression holds; C10_WARP_SIZE 64 for gfx8 (D7 global variant, no per-site patches) and int8 GEMMs on rocBLAS; no library rebuilt for D3; fp32 conv +12% (A5 shim kernel), int8 GEMM half the 2.8 rate | `migration/results/a6.md` |
+| A6 | PyTorch 2.15, torchvision, torchaudio | done 2026-12-01: all gate items pass in `rocm10.2-a6` (3ce0e8f6b7b5) and the A1-A5 regression holds; C10_WARP_SIZE 64 for gfx8 (D7 global variant, no per-site patches) and int8 GEMMs on rocBLAS; no library rebuilt for D3; fp32 conv +12% (A5 shim kernel), int8 GEMM half the 2.8 rate | `migration/results/a6.md` |
 | A7 | Base image complete, ComfyUI image, LoRA training | not started | |
 | A8 | LLM image on the 10.2 base | not started | |
 | A9 | Optional: MIGraphX and ONNX Runtime | not started | |
@@ -442,6 +442,14 @@ Speed pass on what the gates reported:
   the two compilers first.
 - A4: the shim was timed on five GEMM shapes only; time the shapes the
   workloads use before the swap.
+- A6: `torch._int_mm` at 2048x2048x2048 runs at 2.0 TOPS against 4.05 on
+  the 6.4.4 stack (`migration/results/a6.md`). Not a primary workload;
+  trace the cause before the swap.
+- A6: every torch process loads two LLVM OpenMP runtimes (Ubuntu's
+  `libomp.so.5` for torch, ROCm's `libomp.so` for hipBLASLt's host
+  library). No gate item showed an effect; decide whether one can go.
+- A6: rocFFT 10.2 ships no gfx803 kernels and compiles them at first use;
+  persist its kernel cache in the images' volumes or rebuild it (D3).
 
 `docs/STACK.md`, `docs/FINDINGS.md`,
 `README.md` and the agent instructions rewritten for the new stack. Delete
