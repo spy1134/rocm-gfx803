@@ -195,6 +195,7 @@ int main()
         {1, 16, 32, 32, 16, 3, 1}, // plain controls
         {2, 32, 24, 24, 64, 3, 1},
         {1, 64, 32, 32, 64, 5, 1},
+        {1, 64, 32, 32, 24, 1, 1}, // 1x1: the shape ROCm 6.4.4's Winograd fused kernel got wrong
     };
     int wrong = 0, plain_bad = 0, total = 0;
     for(const auto& s : shapes)
