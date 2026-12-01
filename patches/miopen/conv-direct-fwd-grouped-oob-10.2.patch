@@ -45,6 +45,10 @@ ConvHipDirectFwd alone, forced by MIOPEN_DEBUG_FIND_ONLY_SOLVER, is right on
 5 grouped shapes (2 to 240 groups) in tools/correctness-suite
 (shapes/ConvHipDirectFwd.txt), so its groups stay enabled.
 
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+fusion_grouped gives the same result: grouped plans not fused, plain 3x3 and
+5x5 plans fused and right.
+
 diff --git a/src/solver/conv_hip_dir2Dfwd_fused.cpp b/src/solver/conv_hip_dir2Dfwd_fused.cpp
 index 2df7313..2ab4291 100644
 --- a/src/solver/conv_hip_dir2Dfwd_fused.cpp

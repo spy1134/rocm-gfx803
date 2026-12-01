@@ -35,6 +35,9 @@ MIOpen built from this tree in rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
 The gtest files are not built by this repository; their two call sites were
 changed by hand and not compiled.
 
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+bn_drv.sh passes 30 of 30.
+
 diff --git a/driver/bn_driver.hpp b/driver/bn_driver.hpp
 index f76f161..c676a97 100644
 --- a/driver/bn_driver.hpp

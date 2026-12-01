@@ -63,6 +63,11 @@ A user find-db written by a MIOpen without this solver keeps returning its old
 choice for every convolution it has a record for; MIOpen 3.6 names its user
 database after its version, so a database of another version is not read.
 
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+with the solver forced (conv_drv.sh fp32|fp16 "1 2" ConvHipWinogradF2x3):
+34 of 34 runs verify in each type, fp32 error 2.2e-8 to 2.5e-7, fp16 1.3e-4
+to 3.9e-4; through Find, 51 of 51 in each type.
+
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 589d80c..b6a9864 100644
 --- a/src/CMakeLists.txt

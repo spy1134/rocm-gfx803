@@ -56,6 +56,9 @@ compiler and bind-mounted into rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
     without this patch : 5 fail (-s 0 at 65x65, 2x3x129x129, 65x66, 65x67)
     with this patch    : 30 of 30 pass
 
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch:
+bn_fwd_train 11 of 11, bn_bwd_sweep 90 of 90, bn_drv.sh 30 of 30.
+
 diff --git a/src/kernels/MIOpenBatchNormBwdSpatial.cpp b/src/kernels/MIOpenBatchNormBwdSpatial.cpp
 index 87d001f..0d69819 100644
 --- a/src/kernels/MIOpenBatchNormBwdSpatial.cpp
