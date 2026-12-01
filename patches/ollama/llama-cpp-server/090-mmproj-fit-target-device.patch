@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): reserve a
 multimodal projector's memory on the device it runs on when fitting the
 model.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 When llama-server fits a model to free VRAM (the default), it adds the
@@ -39,6 +37,16 @@ only with several GPUs; there a projector on such a skipped device gets no
 target, as before. Same model and 8k context on the RX 590: projector on the GPU,
 the margin becomes 1024 + 1149 MiB and 30 of 33 layers are offloaded;
 projector on the CPU, the margin stays 1024 MiB and all 33 are offloaded.
+
+Re-verified on an RX 590 with llama.cpp b12734 inside Ollama 0.40.19
+(image b2-ollama:b12734, 32e23e2b7e94, against the same build without
+it): Qwen3.5 4B with its 0.9 GB F16 projector on the GPU, Ollama's fit
+target 525 MiB. Without the patch the fit keeps 549 MiB free: the
+projector's 865 MiB on ROCm0 go to the registry index of the GPU, which is
+no device, and the 25 MiB it keeps in host memory go to index 0, the GPU.
+With the patch it keeps 1,389 MiB (525 + 865). Run directly from a build
+directory, where the HIP backend is registered before the CPU, both
+builds keep 1,888 MiB (1024 + 865), so the patch changes nothing there.
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index a9040260c..48a074e6c 100644
