@@ -12,6 +12,8 @@
 #   gfx803 kernels, added only when GGML_TBO_GCN4=eval (correctness) or GGML_TBO_GCN4=perf (the perf set of the
 #   patch headers); without that variable the binary runs the stock cases.
 #
+# Builds run at 8 jobs under nice 15, so they share the host with other work.
+#
 #   docker build -t b5-ollama:b12734 -f migration/b5/Dockerfile.b5 .
 ARG BASE_IMAGE=rocm-gfx803:rocm6.4.4
 ARG BUILDER_IMAGE=rocm/dev-ubuntu-24.04:6.4.4-complete@sha256:31418ac10a3769a71eaef330c07280d1d999d7074621339b8f93c484c35f6078
@@ -46,7 +48,7 @@ RUN cmake -S llama/server --preset cpu \
     && [ "$(grep -c 'common_tokenize(ctx, params.prompt, true, true);' $SRC/tools/perplexity/perplexity.cpp)" = 2 ] \
     && git -C $SRC apply /tmp/tbo-gcn4-cases.patch \
     && grep -q gcn4_fattn_extra_eval $SRC/tests/test-backend-ops.cpp \
-    && cmake --build build/llama-server-cpu --parallel "$(nproc)" \
+    && nice -n 15 cmake --build build/llama-server-cpu --parallel 8 \
     && cmake --install build/llama-server-cpu --component llama-server --strip
 
 COPY patches/ollama/llama-cpp/102-gfx803-fattn-decode.patch \
@@ -77,7 +79,7 @@ RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
          || { echo "144-gfx803-fattn-decode-d512.patch was not applied" >&2; exit 1; }; } \
     && { grep -q ggml_cuda_flash_attn_ext_gcn4_gemm_applies $HSRC/fattn.cu \
          || { echo "145-gfx803-fattn-prompt-d512-gemm.patch was not applied" >&2; exit 1; }; } \
-    && cmake --build build/llama-server-rocm_v7_2 --parallel "$(nproc)" \
+    && nice -n 15 cmake --build build/llama-server-rocm_v7_2 --parallel 8 \
     && cmake --install build/llama-server-rocm_v7_2 --component llama-server --strip
 
 RUN find dist/lib/ollama/rocm_v7_2 -mindepth 1 ! -name libggml-hip.so -exec rm -rf {} +

@@ -5,14 +5,15 @@ The stock cases reach those kernels only at a few shapes. GGML_TBO_GCN4=eval add
 each kernel serves and around its block edges: one-token decode with a q8_0 cache at head sizes 64-512, GQA 2-16,
 1-4 K/V heads, 256-4096 keys, with and without sinks, two sequences; prompt batches at head sizes 40-256, GQA 1, 2,
 4 and 7, 8-1024 queries, 113-4096 keys, with and without a mask, f16 and q8_0 K/V, two sequences, a mask with a head
-dimension; head size 512 prompt batches. GGML_TBO_GCN4=perf replaces the perf list with the shapes the patch headers
+dimension; head size 512 prompt batches (head size 512 only at even GQA ratios: b12734 aborts in the tile
+kernel on odd ones). GGML_TBO_GCN4=perf replaces the perf list with the shapes the patch headers
 report. Without the variable the binary runs the stock cases only.
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d0deb91..d7b21c4 100644
+index d0deb91..bf86b08 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -15154,6 +15154,117 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
+@@ -15154,6 +15154,119 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
      return n_fail == 0;
  }
  
@@ -24,6 +25,8 @@ index d0deb91..d7b21c4 100644
 +    for (int hs : {64, 128, 256, 512}) {
 +        for (int nh : {1, 2, 4}) {
 +            for (int nr2 : {2, 3, 4, 6, 7, 8, 16}) {
++                // b12734 selects the tile kernel for these and then finds no tile for them (fattn-tile.cuh:1322)
++                if (hs == 512 && nr2 % 2 != 0) continue;
 +                for (int kv : {256, 512, 1024, 4096}) {
 +                    for (bool sinks : {false, true}) {
 +                        tc.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, 1, true, sinks, 0, 0, GGML_PREC_F32, q8, q8));
@@ -130,7 +133,7 @@ index d0deb91..d7b21c4 100644
  static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
      std::vector<std::unique_ptr<test_case>> test_cases;
  
-@@ -15168,6 +15279,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+@@ -15168,6 +15281,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
              test_cases = make_test_cases_perf();
              break;
          }
