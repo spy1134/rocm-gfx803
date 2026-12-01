@@ -20,8 +20,10 @@ readelf -d "$resolved" | grep -q libhipblaslt && fail "$resolved links hipBLASLt
 missing=$(ldd "$resolved" | grep 'not found')
 [ -z "$missing" ] || fail "$resolved: $missing"
 driver=$(readlink -f /opt/rocm/bin/MIOpenDriver)
-ldd "$driver" | grep -q -F "$resolved" && echo "MIOpenDriver ($driver) loads $resolved" || fail "MIOpenDriver does not load $resolved"
-n=$(find / -xdev -type f -name 'MIOpenDriver' 2>/dev/null | wc -l)
+loaded=$(ldd "$driver" | awk '$1 == "libMIOpen.so.1" {print $3}')
+[ "$(readlink -f "$loaded")" = "$resolved" ] && echo "MIOpenDriver ($driver) loads $resolved" || fail "MIOpenDriver loads '$loaded'"
+# dpkg's alternatives database keeps a text file of the same name.
+n=$(find / -xdev -type f -name 'MIOpenDriver' ! -path '/var/lib/dpkg/alternatives/*' 2>/dev/null | wc -l)
 [ "$n" -eq 1 ] || fail "$n MIOpenDriver files"
 db=$(find / -xdev \( -name 'gfx803*' -o -name 'gfx80_*' \) -path '*miopen*' 2>/dev/null)
 [ -z "$db" ] && echo "no gfx803 MIOpen database in the image" || echo "gfx803 MIOpen database files: $db"

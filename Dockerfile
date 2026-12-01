@@ -19,13 +19,16 @@
 # rocSPARSE carry no gfx803 code in the base image and are built here for
 # gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
 # Tensile logic that generates wrong gfx803 assembly, rocSOLVER with its wave
-# size corrected for GFX8. The SGEMM shim (patches/sgemm-shim-batched/), which
+# size corrected for GFX8. MIOpen is rebuilt with patches/miopen/: a Winograd
+# solver for 3x3 convolutions on gfx8, and fixes for grouped fused direct
+# convolutions, the product reduction and the batch-norm training kernels.
+# The SGEMM shim (patches/sgemm-shim-batched/), which
 # takes rocBLAS's fp32 and fp16 GEMMs onto faster kernels, is preloaded. The
 # reasons are in the patch headers. Every other library is the base image's
 # own. gfx803 has no HIP image or texture objects with this runtime.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-a4 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-a5 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
@@ -335,6 +338,40 @@ RUN mkdir -p /shim-out \
             || { echo "FATAL: the shim does not export $sym" >&2; exit 1; }; \
     done
 
+# MIOpen and MIOpenDriver, from their own sparse checkout so that a MIOpen
+# patch rebuilds nothing else. The build links against the base image's
+# rocBLAS headers and SONAME; at run time the library loads the gfx803 rocBLAS
+# of the final stage. The stage starts from toolchain, not from the final
+# image, so that no build step runs with the preloaded SGEMM shim.
+FROM toolchain AS miopen-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build pkgconf bzip2 \
+        libsqlite3-dev libbz2-dev libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG ROCM_LIBRARIES_COMMIT=8faffed0f978198ccf6fcfbd57e8db6afc83f35f
+RUN git init -q /rocm-libraries \
+    && cd /rocm-libraries \
+    && git remote add origin https://github.com/ROCm/rocm-libraries.git \
+    && git sparse-checkout set projects/miopen \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm/check-codegen-10.2.sh /patches/llvm/check-codegen-10.2.sh
+COPY patches/miopen/build-miopen-10.2.sh \
+     patches/miopen/reduce-prod-wrong-identity-10.2.sh patches/miopen/reduce-prod-wrong-identity-10.2.patch \
+     patches/miopen/conv-direct-fwd-grouped-oob-10.2.sh patches/miopen/conv-direct-fwd-grouped-oob-10.2.patch \
+     patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.sh patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.patch \
+     patches/miopen/miopendriver-bn-reference-epsilon-10.2.sh patches/miopen/miopendriver-bn-reference-epsilon-10.2.patch \
+     patches/miopen/winograd-f2x3-hip-gfx803-10.2.sh patches/miopen/winograd-f2x3-hip-gfx803-10.2.patch \
+     /patches/miopen/
+RUN sh /patches/miopen/build-miopen-10.2.sh prepare
+RUN sh /patches/miopen/build-miopen-10.2.sh configure
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/miopen/build-miopen-10.2.sh build
+RUN sh /patches/miopen/build-miopen-10.2.sh stage
+
+FROM scratch AS miopen-export
+COPY --from=miopen-builder /miopen-out/ /
+
 FROM toolchain
 # The three libraries replace the stock files by name, as the runtime ones
 # above do; rocBLAS's Tensile files for gfx803 go into their own directory
@@ -372,6 +409,44 @@ RUN set -eu; \
     [ -f "$lib/rocblas/library/gfx803/TensileLibrary_lazy_gfx803.dat" ] \
         || { echo "FATAL: no gfx803 Tensile library in $lib/rocblas/library/gfx803" >&2; exit 1; }; \
     rm -rf /tmp/rebuilt-math /tmp/links-before /tmp/links-after /tmp/fatbin.bin
+# MIOpen replaces the stock library by name, with the same checks; the stock
+# MIOpenDriver goes as well, since its build matches the stock library. The
+# per-architecture Composable Kernel plugins (libMIOpenCKGroupedConv_gfx*)
+# stay: MIOpen loads one only for the GPU it runs on, and there is none for
+# gfx803.
+COPY --from=miopen-export / /tmp/rebuilt-miopen/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; so=libMIOpen.so.1; \
+    soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }; \
+    stock=$(readlink -f "$lib/$so"); \
+    new=/tmp/rebuilt-miopen/lib/${stock##*/}; \
+    [ -f "$new" ] || { echo "FATAL: no rebuilt ${stock##*/} for $so" >&2; exit 1; }; \
+    [ "$(soname "$new")" = "$so" ] || { echo "FATAL: ${new##*/} has SONAME $(soname "$new"), expected $so" >&2; exit 1; }; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    cp "$new" "$stock"; \
+    driver=$(readlink -f /opt/rocm/bin/MIOpenDriver); \
+    [ "$driver" = /opt/rocm/core-10.2/bin/MIOpenDriver ] || { echo "FATAL: MIOpenDriver resolves to $driver" >&2; exit 1; }; \
+    cp /tmp/rebuilt-miopen/bin/MIOpenDriver "$driver"; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    resolved=$(readlink -f "$lib/$so"); \
+    cmp "$resolved" "$new" || { echo "FATAL: $lib/$so resolves to $resolved, not the rebuilt file" >&2; exit 1; }; \
+    twins=$(find / -xdev -type f -name 'libMIOpen.so*' ! -path "$resolved" ! -path '/tmp/rebuilt-miopen/*' 2>/dev/null); \
+    [ -z "$twins" ] || { echo "FATAL: other files of the $so family: $twins" >&2; exit 1; }; \
+    n=$(find / -xdev -type f -name 'MIOpenDriver' ! -path '/tmp/rebuilt-miopen/*' ! -path '/var/lib/dpkg/alternatives/*' 2>/dev/null | wc -l); \
+    [ "$n" -eq 1 ] || { echo "FATAL: $n MIOpenDriver files in the image" >&2; exit 1; }; \
+    ldconfig -p | grep -q -F "$so (libc6,x86-64) => $lib/$so" || { echo "FATAL: no ldconfig entry $so in $lib" >&2; exit 1; }; \
+    for f in "$resolved" "$driver"; do \
+        missing=$(ldd "$f" | grep 'not found' || true); \
+        [ -z "$missing" ] || { echo "FATAL: $f: $missing" >&2; exit 1; }; \
+    done; \
+    loaded=$(ldd "$driver" | awk -v so="$so" '$1 == so {print $3}'); \
+    [ "$(readlink -f "$loaded")" = "$resolved" ] || { echo "FATAL: MIOpenDriver loads '$loaded', not $resolved" >&2; exit 1; }; \
+    for marker in miopenWinogradF2x3XformIn REDUCE_PROD_WRONG_IDENTITY_PATCH BN_SPATIAL_VARIANT1_UNALIGNED_HW; do \
+        grep -a -q -F "$marker" "$resolved" || { echo "FATAL: $resolved lacks $marker" >&2; exit 1; }; \
+    done; \
+    rm -rf /tmp/rebuilt-miopen /tmp/links-before /tmp/links-after
 # Last, so that the steps above run without it.
 COPY --from=shim-builder /shim-out/ /opt/rocm/core-10.2/lib/
 ENV LD_PRELOAD=/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so
