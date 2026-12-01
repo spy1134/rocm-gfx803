@@ -2,10 +2,11 @@
 """On-hardware smoke test for the gfx803 (Polaris) image.
 
 Run inside a container started with --device=/dev/kfd --device=/dev/dri
---group-add video. Exercises the three paths that only the base image's
-build-time import check (/Dockerfile, final stage) doesn't cover:
-MIGraphX EP inference, rocBLAS GEMM, MIOpen convolution -- each of which
-can import fine and still fail (or silently fall back) on real hardware.
+--group-add video. Exercises the paths that the base image's build-time
+checks (/Dockerfile, final stage) don't cover: rocBLAS GEMM, MIOpen
+convolution and, in an image that has ONNX Runtime, MIGraphX EP inference --
+each of which can import fine and still fail (or silently fall back) on real
+hardware.
 
 See README.gfx803.md#verifying-on-hardware.
 """
@@ -23,8 +24,17 @@ def fail(msg):
 
 
 def main():
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        step("onnxruntime: not installed in this image, MIGraphX EP not checked")
+    else:
+        check_migraphx_ep(ort)
+    check_torch()
+
+
+def check_migraphx_ep(ort):
     step("onnxruntime providers")
-    import onnxruntime as ort
 
     providers = ort.get_available_providers()
     print("available:", providers)
@@ -61,6 +71,8 @@ def main():
     if not np.array_equal(out, expected):
         fail(f"expected {expected}, got {out}")
 
+
+def check_torch():
     step("torch / rocm visibility")
     import torch
 
@@ -98,28 +110,63 @@ def main():
                  "/opt/rocm/lib/rocblas/library.")
 
     step("no WorkGroupMapping!=1 kernels in the rocBLAS library")
-    # Direct regression guard for the above: kernel names embed the parameters
-    # they were generated with, so a correctly patched library contains no
-    # ..._WGM8 symbol at all. Cheap, needs no GPU, and names the defect exactly.
+    # Direct regression guard for the above. Cheap, needs no GPU, and names
+    # the defect exactly. Older Tensile releases embed the parameters in the
+    # kernel names, so a correctly patched library contains no ..._WGM8 symbol
+    # at all; newer ones name kernels by hash and compress the code objects,
+    # and only the solution tables (.dat, msgpack) carry the mapping, one
+    # entry per solution. Both are read, and the tables must hold solutions:
+    # a check that finds nothing to read passes on any library.
+    import collections
     import glob
     import os
 
-    offenders = []
+    try:
+        import msgpack
+    except ImportError:
+        from pip._vendor import msgpack
+
+    # The gfx803 files sit either flat in the library directory or in a
+    # gfx803/ subdirectory of it, depending on the rocBLAS release.
     libdir = "/opt/rocm/lib/rocblas/library"
-    for path in glob.glob(os.path.join(libdir, "*gfx803*")):
-        if not os.path.isfile(path):
-            continue
+    files = sorted(p for p in glob.glob(os.path.join(libdir, "**", "*gfx803*"), recursive=True)
+                   if os.path.isfile(p))
+    if not files:
+        fail(f"no gfx803 files under {libdir}")
+    offenders = []
+    wgm = collections.Counter()
+
+    def walk(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("sizeMapping"), dict):
+                wgm[o["sizeMapping"].get("workGroupMapping")] += 1
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    for path in files:
         with open(path, "rb") as fh:
-            n = fh.read().count(b"_WGM8")
+            data = fh.read()
+        n = data.count(b"_WGM8")
         if n:
             offenders.append((os.path.basename(path), n))
+        if path.endswith(".dat"):
+            walk(msgpack.unpackb(data, strict_map_key=False))
     if offenders:
         for name, n in offenders[:5]:
             print(f"  {n:4d}  {name}")
         total = sum(n for _, n in offenders)
         fail(f"{total} WGM8 kernels across {len(offenders)} gfx803 library files -- "
              "these miscompute silently on this arch")
-    print(f"checked {len(glob.glob(os.path.join(libdir, '*gfx803*')))} gfx803 library files, no WGM8 kernels")
+    print(f"WorkGroupMapping over the gfx803 solution tables: {dict(wgm)}")
+    if not wgm:
+        fail("no solutions found in the gfx803 solution tables")
+    if set(wgm) != {1}:
+        fail(f"{sum(c for k, c in wgm.items() if k != 1)} gfx803 solutions with WorkGroupMapping != 1 -- "
+             "these miscompute silently on this arch")
+    print(f"checked {len(files)} gfx803 library files, no WGM8 kernels")
 
     step("MIOpen convolution (torch)")
     # gfx803 has no .kdb tuning DB here -- expect slow, not wrong or crashing.
