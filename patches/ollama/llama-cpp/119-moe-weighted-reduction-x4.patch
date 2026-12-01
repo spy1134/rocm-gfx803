@@ -39,8 +39,9 @@ llama-perplexity at full batches (Qwen3.6 35B-A3B, 2 x 2048 tokens; Gemma
 top-token agreement as the build without it; test-backend-ops 21,004 of
 21,004. Qwen3.6 35B-A3B prompts of 2k / 8k tokens through llama-server
 30.0 / 27.3 -> 30.5 / 27.7 tok/s with the rest of this set (one run each;
-this build lacks the prompt kernels the 2.6% was measured with). The
-per-call time under rocprof was not repeated.
+this build lacks the prompt kernels the 2.6% was measured with); rocprof
+of one 2048-token chunk at the default batch: 0.72 -> 0.23 ms per call
+(198 calls, 143 -> 45 ms), perplexity 5.2665 both ways.
 
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 index 11ec58497..28143982b 100644
