@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803,
 matmuls with fp16 weights that go to cuBLAS (hipBLAS) ask for fp32 compute
 instead of fp16. gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 ggml_cuda_mul_mat_cublas() runs a matmul with fp16 weights (the vision
@@ -55,6 +53,15 @@ AMDGPU_TARGETS=gfx803, then with and without the patch:
     llama-server -m <Qwen3.5 9B> --mmproj <its F16 projector> -c 16384
         -ngl 99 -fa on
         (send a 1080p image; the response's timings give the prompt time)
+
+Re-verified on an RX 590 with llama.cpp b12734 (image b2-ollama:b12734,
+32e23e2b7e94, the base image's shim preloaded): test-backend-ops test
+-b ROCm0 -o MUL_MAT -p type_a=f16, 384 of 384 pass before and after; the
+160 cases whose NMSE against the CPU exceeds 1e-6 without the patch (the
+fp16-accumulation path; geometric mean 6.9e-6, largest 9.7e-5) are at
+6.6e-8, largest 9.1e-8, with it, none worse; the other 223 stay below
+1e-6 (largest 7.6e-7 before, 3.5e-7 after). Each run draws its own random
+inputs, so single small cases move a little either way.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index c014bbe5b..878816d32 100644
