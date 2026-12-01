@@ -1,7 +1,9 @@
 """Torch ops built on rocPRIM (select, scan, radix/merge sort, unique, reduce-by-key) on the GPU against the CPU.
 
-Without patches/pytorch/gfx803-rocprim-private-namespace.patch most of these fail to launch on gfx803
-("invalid device function"); with it every case must launch and match.
+On ROCm 6.4.4, rocSPARSE exported rocPRIM kernels under the names PyTorch's copies have, without gfx803
+code, and most of these failed to launch on gfx803 ("invalid device function") unless PyTorch was built with
+patches/pytorch/gfx803-rocprim-private-namespace.patch. ROCm 10.2's rocPRIM gives its kernels hidden
+visibility, so no library exports them. Every case must launch and match.
 """
 import torch
 
