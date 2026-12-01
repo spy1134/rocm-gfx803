@@ -56,7 +56,7 @@ devlib() { echo "-v $B/libs/$1/libggml-hip.so:/opt/b1/bin/libggml-hip.so:ro"; }
 export GFX803_ARGS_STR="${GFX803_ARGS[*]}"
 export -f load1 quiet devlib
 # waitquiet [SECS]: wait (default up to 20 min) for the one-minute load average to drop to 4 before a speed step.
-waitquiet() { local t=0; while ! quiet && [ $t -lt "${1:-1200}" ]; do sleep 15; t=$((t+15)); done; }
+waitquiet() { local t=0; while ! quiet && [ $t -lt "${1:-${WAITQ:-1200}}" ]; do sleep 15; t=$((t+15)); done; }
 # tbo IMG DEVLIB ARGS...: test-backend-ops from the image with the dev library DEVLIB (empty = the image's own), load
 # average printed before and after.
 tbo() {

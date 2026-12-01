@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d0deb9109..5b4e77945 100644
+index d0deb9109..5adfea8dd 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -15154,6 +15154,62 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
+@@ -15154,6 +15154,75 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
      return n_fail == 0;
  }
  
@@ -60,12 +60,25 @@ index d0deb9109..5b4e77945 100644
 +        }
 +        tc.emplace_back(new test_mul_mat(t, f32, 8192, 2048, 2048, {1, 1}, {1, 1}));
 +    }
++    // 101: the tile kernel's grouped tiles (several query heads per K/V head), prompt batch 512 tokens deep
++    // 4096 and the small batches the gfx803 prompt kernels leave to the tile kernel; 128: one query head per
++    // K/V head, vision encoder style (16 heads, no mask, f16)
++    const ggml_type q8 = GGML_TYPE_Q8_0, f16 = GGML_TYPE_F16;
++    for (int hs : {128, 256}) {
++        for (int nb : {16, 32, 64, 512}) {
++            tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 4608, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, q8, q8));
++        }
++    }
++    for (int hs : {72, 128, 256}) {
++        tc.emplace_back(new test_flash_attn_ext(hs, hs, 16, {1, 1}, 1024, 1024, false, false, 0.0f, 0.0f, GGML_PREC_F32, f16, f16));
++        tc.emplace_back(new test_flash_attn_ext(hs, hs, 16, {1, 1}, 4096, 4096, false, false, 0.0f, 0.0f, GGML_PREC_F32, f16, f16));
++    }
 +}
 +
  static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
      std::vector<std::unique_ptr<test_case>> test_cases;
  
-@@ -15168,6 +15224,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+@@ -15168,6 +15237,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
              test_cases = make_test_cases_perf();
              break;
          }
