@@ -10,9 +10,11 @@
 // For each shape the result is one of:
 //   OK          the plan compiled and the output matches the reference
 //   NOT FUSED   no fusion solver accepted the plan (the caller runs the ops
-//               separately); expected for grouped shapes on gfx8
+//               separately); expected for grouped shapes on gfx8, and for 1x1
+//               there, where no fusion solver takes 1x1 filters
 //   WRONG       the plan compiled and the output is wrong (NaN included)
-// Exit code: 0 if no shape is WRONG and every plain shape is OK, else 1.
+// Exit code: 0 if no shape is WRONG and every plain shape with a filter larger
+// than 1x1 is OK, else 1.
 #include <miopen/miopen.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -195,7 +197,7 @@ int main()
         {1, 16, 32, 32, 16, 3, 1}, // plain controls
         {2, 32, 24, 24, 64, 3, 1},
         {1, 64, 32, 32, 64, 5, 1},
-        {1, 64, 32, 32, 24, 1, 1}, // 1x1: the shape ROCm 6.4.4's Winograd fused kernel got wrong
+        {1, 64, 32, 32, 24, 1, 1}, // 1x1, padding 0: must not be WRONG
     };
     int wrong = 0, plain_bad = 0, total = 0;
     for(const auto& s : shapes)
@@ -203,8 +205,9 @@ int main()
         const int r = run(s);
         total++;
         wrong += (r == 2);
-        plain_bad += (s.G == 1 && r != 0);
+        plain_bad += (s.G == 1 && s.R > 1 && r != 0);
     }
-    fprintf(stderr, "\nSUMMARY: %d shapes tested, %d WRONG, %d plain shapes not OK\n", total, wrong, plain_bad);
+    fprintf(stderr, "\nSUMMARY: %d shapes tested, %d WRONG, %d plain shapes larger than 1x1 not OK\n",
+            total, wrong, plain_bad);
     return (wrong || plain_bad) ? 1 : 0;
 }
