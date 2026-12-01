@@ -630,8 +630,26 @@ __device__ __forceinline__ void gfx803_sgemm_tile_p2_fast(int M, int N, int K,
         }
     };
 
+    // Through the guarded loads alone, pa and pb are written on several merged
+    // paths, and the compiler then waits for the A load to return before it
+    // issues the B load: every K step pays two memory latencies instead of
+    // one. A slice wholly inside A and B takes unguarded loads, which go out
+    // back to back. Small-m GEMMs (m = 64 is 2 x 40 workgroups at n = 1280)
+    // run too few waves to hide the second latency. Each output sums the same
+    // products in the same order on both paths, so results do not change.
+    const bool interior = row0 + T <= M && col0 + T <= N;
     auto fetch = [&](int k0) {
         int gk_a = k0 + k_a;
+        if (interior && k0 + KT <= K) {
+            if constexpr (!TransA) {
+                gfx803_ld<E>::v2(&A[(size_t)gk_a * lda + gr_a], pa);
+            } else {
+                pa = make_float2(static_cast<float>(A[(size_t)(gr_a + 0) * lda + gk_a]),
+                                 static_cast<float>(A[(size_t)(gr_a + 1) * lda + gk_a]));
+            }
+            gfx803_ld<E>::v2(&B[(size_t)gc_b * ldb + k0 + k_b], pb);
+            return;
+        }
         if constexpr (!TransA) {
             if (gr_a + 1 < M && gk_a < K) {
                 gfx803_ld<E>::v2(&A[(size_t)gk_a * lda + gr_a], pa);
