@@ -102,7 +102,7 @@ Schaka/rocm-gfx803 at `8a28235` (their ROCm 10.1 line).
 | A9 | Optional: MIGraphX and ONNX Runtime | not started | |
 | A10 | Speed pass, docs, cleanup, swap | not started | |
 | B1 | Unpatched llama.cpp b12734 on the card (6.4.4 base) | done 2026-11-30 (21004/21004 operator tests; divergence level with the baseline; prompts at 5-22% of baseline speed until the patches return) | `migration/results/b1.md` on `llama-b12734` |
-| B2 | Correctness patches and clean carries | not started | |
+| B2 | Correctness patches and clean carries | done 2026-12-01: all gate items pass in `b2-ollama:b12734` (32e23e2b7e94); 138, 132 and eight carries re-verified on the card; Gemma 4 control-token outliers located: the model is ill-conditioned at the turn markers (the CPU disagrees with itself at another batch size as much as with the card), no backend defect, no patch; mat-vec at 2-4 columns slower with the carries (B6) | `migration/results/b2.md` on `llama-b12734` |
 | B3 | MoE: upstream expert cache against ours; scheduler patches | not started | |
 | B4 | Largest measured speedups | not started | |
 | B5 | Attention kernels | not started | |
