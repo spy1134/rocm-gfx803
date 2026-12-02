@@ -2,7 +2,7 @@
 # run-gate.sh: the B5 gate on the image built from Dockerfile.b5 (IMG=b5-ollama:b12734, its own libraries, no
 # mounts): the full test-backend-ops run, FLASH_ATTN_EXT with the stock binary, then KL divergence against B1's CPU
 # references with the settings of B1's run-kld.sh; kldq8 repeats the one-token runs with a q8_0 cache (IMG and
-# KTAG=b1 give the unpatched pair). Speed comparisons are separate (run-stage.sh, run-models.sh).
+# KTAG=b1 give the unpatched pair; KMODELS picks some of q35 gemma q38; DESKFIT=1 as in kld.sh). Speed comparisons are separate (run-stage.sh, run-models.sh).
 # Every step goes through gpu-step.sh; the driver stops when the card is refused (75) or a GPU message shows (76).
 export IMG=${IMG:-b5-ollama:b12734}
 . $LLAMA_B5_TREE/migration/b5/lib.sh
@@ -27,9 +27,9 @@ fi
 # The same KL divergence with the q8_0 cache the images run with (llama-perplexity defaults to f16, which never
 # reaches the q8_0 decode kernels): one-token batches, so every scored token runs the decode path.
 if [ "$only" = all ] || [ "$only" = kldq8 ]; then
-  t=${KTAG:-image}
-  step kldq8-q35-ub1-$t 3600 "$H/kld.sh" q8-q35-ub1-$t $Q35 $T/kld-text.txt 2 q35-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
-  step kldq8-gemma-ub1-$t 3600 env FITT=2200 "$H/kld.sh" q8-gemma-ub1-$t $GEMMA $T/chat-text.txt 6 gemma-chat -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
-  step kldq8-q38-ub1-$t 5400 "$H/kld.sh" q8-q38-ub1-$t $Q38 $T/kld-text.txt 2 q38-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  t=${KTAG:-image} m=" ${KMODELS:-q35 gemma q38} "
+  [[ $m = *" q35 "* ]] && step kldq8-q35-ub1-$t 3600 "$H/kld.sh" q8-q35-ub1-$t $Q35 $T/kld-text.txt 2 q35-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  [[ $m = *" gemma "* ]] && step kldq8-gemma-ub1-$t 3600 env FITT=2200 "$H/kld.sh" q8-gemma-ub1-$t $GEMMA $T/chat-text.txt 6 gemma-chat -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  [[ $m = *" q38 "* ]] && step kldq8-q38-ub1-$t 5400 "$H/kld.sh" q8-q38-ub1-$t $Q38 $T/kld-text.txt 2 q38-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
 fi
 echo "GATE $only DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"

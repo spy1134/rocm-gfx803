@@ -4,11 +4,13 @@
 #   gemma, q35  llama-server with Ollama 0.40.19's arguments for the baseline's tags (as in B1) and llmbench.py:
 #               full = greedy set + 2k and 8k prompts twice; long = one 2k and two 8k prompts (speed only)
 #   vis         Qwen3.5 4B + its vision projector (head size 64 in the encoder), a 1920x1080 image twice
+# TAGSUF is appended to the step and log names, for a second series of the same runs.
 . $LLAMA_B5_TREE/migration/b5/lib.sh
 . $LLAMA_B5_TREE/migration/b5/bench-lib.sh
 STG=$1 what=$2 set=${3:-long}
 case $STG in b1|image) ;; *) export LIBHIP=$B/libs/$STG/libggml-hip.so ;; esac
 tag=$STG; [ "$IMG" != b1-ollama:b12734 ] && tag=$STG-$(echo "$IMG" | cut -d: -f1)
+tag=$tag${TAGSUF:-}
 export LB_SET=$set
 case $what in
   gemma) speed_step "bench-gemma-$set-$tag" 5400 bash -c 'bench "$@"' _ "gemma-$set-$tag" 256 $GEMMA $GEMMA_ARGS ;;

@@ -34,6 +34,19 @@ vram() { awk '{printf "%d", $1/1048576}' /sys/class/drm/card1/device/mem_info_vr
 desktop() {  # which desktop session holds the card
   if pgrep -x plasmashell >/dev/null; then echo KDE; elif pgrep -x labwc >/dev/null; then echo labwc; else echo none; fi
 }
+# vram_watch CONTAINER: runs in the background while CONTAINER lives; prints the peak whole-card VRAM when it ends and
+# kills the container if the card goes above VRAM_LIMIT MiB (default 8050), before the desktop's framebuffers fail.
+vram_watch() {
+  local c=$1 peak=0 v lim=${VRAM_LIMIT:-8050} i
+  for i in $(seq 60); do docker ps -q -f "name=^$c\$" | grep -q . && break; sleep 1; done
+  while docker ps -q -f "name=^$c\$" | grep -q .; do
+    v=$(vram); [ "$v" -gt "$peak" ] && peak=$v
+    if [ "$v" -gt "$lim" ]; then echo "vram_watch: $v MiB > $lim, killing $c"; docker kill "$c" >/dev/null; break; fi
+    sleep 1
+  done
+  echo "vram_watch: peak $peak MiB ($c)"
+}
+export -f vram desktop vram_watch
 FAILS=0
 step() {
   local name=$1 secs=$2; shift 2
@@ -66,17 +79,17 @@ tbo() {  # test-backend-ops in the runtime image; first arg may be "x" for the d
 export -f tbo
 load1() { cut -d' ' -f1 /proc/loadavg; }
 quiet() { awk -v l="$(load1)" 'BEGIN { exit !(l <= 4.0) }'; }
-# speed_step NAME SECS CMD...: as step, for a speed measurement. Waits up to 30 minutes for a 1-minute load average
-# of at most 4 before it queues for the card; after that it runs anyway. Inside the lock it records the load at the
+# speed_step NAME SECS CMD...: as step, for a speed measurement. Waits up to QUIET_WAIT seconds (default 30 minutes)
+# for a 1-minute load average of at most 4 before it queues for the card; after that it runs anyway. Inside the lock it records the load at the
 # start and the end of the run: the log's last line says "quiet" when both were at most 4, else "CONTENDED".
 speed_step() {
   local name=$1 secs=$2; shift 2
   [ -e "$OUT/$name.done" ] && return 0
-  local t_end=$(( $(date +%s) + 1800 ))
+  local t_end=$(( $(date +%s) + ${QUIET_WAIT:-1800} ))
   while ! quiet && [ "$(date +%s)" -lt $t_end ]; do sleep 20; done
   step "$name" "$secs" bash -c '
     s=$(cut -d" " -f1 /proc/loadavg); "$@"; rc=$?; e=$(cut -d" " -f1 /proc/loadavg)
     if awk -v s="$s" -v e="$e" "BEGIN { exit !(s <= 4.0 && e <= 4.0) }"; then q=quiet; else q=CONTENDED; fi
-    echo "speed load1 start $s end $e: $q"; exit $rc' _ "$@"
+    echo "speed load1 start $s end $e: $q, desktop session $(desktop)"; exit $rc' _ "$@"
 }
 export -f load1 quiet
