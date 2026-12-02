@@ -1,13 +1,15 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): a callable function
 that writes M0 gives the caller's M0 back on GFX6-GFX8
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in an image built with this patch.
-tools/a3-compiler/m0call.hip on the RX 590 (gfx803), built with the hipcc of
-rocm-gfx803:rocm10.2-a3 and a libLLVM.so carrying patches 0001-0005 in place
-of the image's: 0 of 64 lanes wrong. Built with the stock 10.2 compiler
-(rocm-gfx803:rocm10.2-a2) all 64 lanes are wrong: the LDS load after the call
-returns 0. With 0001-0004 alone the kernel and the callee are instruction for
-instruction the stock ones.
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-12-01, in rocm-gfx803:rocm10.2-r1
+(sha256:c84c9ef0659ac8380d340de2919bac451cb79be5e94c314fc7698ddf91989e9e)
+and its toolchain stage rocm-gfx803:rocm10.2-r1-toolchain (1b1be1ab3386):
+tools/a3-compiler/m0call.hip, built with the image's hipcc, 0 of 64 lanes
+wrong. Built with the stock 10.2 compiler (rocm-gfx803:rocm10.2-a2) all 64
+lanes are wrong: the LDS load after the call returns 0. With 0001-0004 alone
+the kernel and the callee are instruction for instruction the stock ones.
+The other gfx8 reproducers of tools/a3-compiler and the PyTorch, rocBLAS,
+rocSOLVER and MIOpen checks give the results they gave without this patch.
 
 Generic (gfx6-gfx8; gfx803 is where it was found). The stock ROCm 10.2
 compiler and the ROCm 6.4.4 one emit the same code; llvm-project main was
