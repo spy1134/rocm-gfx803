@@ -1,0 +1,10 @@
+rocminfo 60 rocminfo | grep -E "Name: +gfx|KERNEL_DISPATCH"
+comgr-route 300 bash /r/tools/a5-miopen/comgr_route.sh /t/bin
+suite 3600 sh /r/tools/correctness-suite/run_all.sh /t/suite-bin /out/suite
+bn-drv 1800 bash /r/tools/a5-miopen/bn_drv.sh
+fusion 600 /t/bin/fusion_grouped
+bn-fwd 600 /t/bin/bn_fwd_train
+conv-fp32 7200 bash /r/tools/a5-miopen/conv_drv.sh fp32 "1 2 4"
+f2x3-fp32 7200 bash /r/tools/a5-miopen/conv_drv.sh fp32 "1 2" ConvHipWinogradF2x3
+conv-fp16 7200 bash /r/tools/a5-miopen/conv_drv.sh fp16 "1 2 4"
+f2x3-fp16 7200 bash /r/tools/a5-miopen/conv_drv.sh fp16 "1 2" ConvHipWinogradF2x3

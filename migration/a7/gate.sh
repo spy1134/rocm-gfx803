@@ -24,6 +24,8 @@ shift $(( $# >= 2 ? 2 : 1 ))
 ONLY=" $* "
 BASE=$R/workspace/baseline-6.4.4/comfy
 LOAD_MAX=${LOAD_MAX:-4}
+# The SDXL step runs ComfyUI as a named container; a gate driver of another phase passes its own name.
+CN=${COMFY_NAME:-a7-comfy}
 . $R/container-args.sh; gfx803_gpu_args
 M=$R/ComfyUI/models
 TB=$OUT/tools
@@ -113,10 +115,10 @@ step sd15_step 1800 heavy timed bash -c sd15
 # and a fresh MIOpen database in OUT/sdxl, output in OUT/sdxl/out; whole-card VRAM sampled every 0.5 s. The first of
 # three runs fills the MIOpen database; runs 1 and 2 are the measurement.
 sdxl() {
-  docker rm -f a7-comfy >/dev/null 2>&1
+  docker rm -f "$CN" >/dev/null 2>&1
   local D=$OUT/sdxl; rm -rf "$D"; mkdir -p "$D/out" "$D/miopen/db" "$D/miopen/cache" "$D/user" "$D/input"
   local cmd; cmd=$(docker inspect -f '{{index .Config.Cmd 2}}' "$IMG")
-  docker run -d --label gfx803-a7 --name a7-comfy "${GFX803_ARGS[@]}" -e HOME=/tmp \
+  docker run -d --label gfx803-a7 --name "$CN" "${GFX803_ARGS[@]}" -e HOME=/tmp \
     -e MIOPEN_USER_DB_PATH=/mio/db -e MIOPEN_CUSTOM_CACHE_DIR=/mio/cache -v "$D/miopen:/mio" \
     -v "$M:/opt/ComfyUI/models:ro" -v "$D/out:/out" -v "$D/user:/opt/ComfyUI/user" -v "$D/input:/opt/ComfyUI/input" \
     -v "$TB/ComfyUI-gfx803-attention:/opt/ComfyUI/custom_nodes/ComfyUI-gfx803-attention:ro" \
@@ -124,9 +126,9 @@ sdxl() {
     sh -c "${cmd/--listen 0.0.0.0/--listen 0.0.0.0 --port 8189 --output-directory /out}" > /dev/null || return 1
   echo "command: ${cmd/--listen 0.0.0.0/--listen 0.0.0.0 --port 8189 --output-directory /out}"
   for i in $(seq 180); do curl -sf 127.0.0.1:8189/system_stats >/dev/null && break
-    docker ps -q -f name=^a7-comfy$ | grep -q . || { echo "ComfyUI exited"; docker logs a7-comfy 2>&1 | tail -20; return 1; }; sleep 2; done
-  curl -sf 127.0.0.1:8189/system_stats >/dev/null || { docker logs a7-comfy 2>&1 | tail -20; return 1; }
-  docker logs a7-comfy 2>&1 | grep -E 'gfx803|IMPORT FAILED|Import times|DynamicVRAM|Dynamic vram' | head -12
+    docker ps -q -f name="^$CN\$" | grep -q . || { echo "ComfyUI exited"; docker logs "$CN" 2>&1 | tail -20; return 1; }; sleep 2; done
+  curl -sf 127.0.0.1:8189/system_stats >/dev/null || { docker logs "$CN" 2>&1 | tail -20; return 1; }
+  docker logs "$CN" 2>&1 | grep -E 'gfx803|IMPORT FAILED|Import times|DynamicVRAM|Dynamic vram' | head -12
   local v0; v0=$(awk '{printf "%d", $1/1048576}' /sys/class/drm/card1/device/mem_info_vram_used); echo "VRAM before the first run: $v0 MiB"
   ( peak=0; while :; do v=$(cat /sys/class/drm/card1/device/mem_info_vram_used); [ "$v" -gt "$peak" ] && peak=$v && echo $peak > "$D/peak"; sleep 0.5; done ) & local mon=$!
   python3 $PH0/sdxl.py sdxl 3; local rc=$?
@@ -134,16 +136,16 @@ sdxl() {
   echo "peak whole-card VRAM: $(( $(cat "$D/peak") / 1048576 )) MiB (desktop and idle use included: $v0 MiB before)"
   # ComfyUI holds a custom node's printed lines until the process exits; SIGINT ends it the way Ctrl-C does, so
   # the node's report of what it hooked reaches the log.
-  docker kill -s INT a7-comfy >/dev/null; timeout 60 docker wait a7-comfy >/dev/null
-  docker logs a7-comfy > "$D/comfy.log" 2>&1
+  docker kill -s INT "$CN" >/dev/null; timeout 60 docker wait "$CN" >/dev/null
+  docker logs "$CN" > "$D/comfy.log" 2>&1
   tr '\r' '\n' < "$D/comfy.log" | grep -E '20/20 \[|Prompt executed' | awk '!seen[$0]++' | sed 's/^/  sampler: /'
   grep -a -E '^\[(ComfyUI-)?gfx803_?[a-z-]*\]' "$D/comfy.log"
-  docker rm -f a7-comfy >/dev/null
+  docker rm -f "$CN" >/dev/null
   grep -aq 'Hooked ComfyUI attention_split' "$D/comfy.log" || { echo "the gfx803 attention node did not hook ComfyUI"; return 1; }
   return $rc
 }
 PH0=$(cd "$H/../phase0" && pwd)
-export -f sdxl; export PH0 H
+export -f sdxl; export PH0 H CN
 step sdxl 3600 heavy timed bash -c "$(declare -p GFX803_ARGS); sdxl"
 step sdxl_compare 600 none untimed docker run --rm -v "$OUT/sdxl/out:/n:ro" -v "$BASE/sdxl/out:/b:ro" -v "$H:/a7:ro" \
   --entrypoint python3 "$IMG" -u /a7/sdxl_compare.py /n /b

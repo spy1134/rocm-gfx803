@@ -1,0 +1,9 @@
+a1r1-rocminfo 60 sh /spike/spike.sh rocminfo
+a1r1-hsavadd1 120 sh /spike/spike.sh hsavadd /out/bin 1
+a1r1-hsavadd100 120 sh /spike/spike.sh hsavadd /out/bin 100
+a1r1-hsavadd10000 600 sh /spike/spike.sh hsavadd /out/bin 10000
+a1r1-probe 180 sh /spike/spike.sh probe /out/bin
+a1r1-vadd1 120 sh /spike/spike.sh vadd /out/bin 1
+a1r1-vadd100 120 sh /spike/spike.sh vadd /out/bin 100
+a1r1-vadd10000 600 sh /spike/spike.sh vadd /out/bin 10000
+a1r1-notex 120 sh /spike/spike.sh notex /out/bin

@@ -1,0 +1,7 @@
+kernarg 120 /out/bin/kernarg
+flatlds 120 /out/bin/flatlds
+dynlds 120 /out/bin/dynlds
+clamp 120 /out/bin/clamp
+rtclaunch 120 /out/bin/rtclaunch
+mergesort 600 /out/bin/mergesort
+m0call 120 /out/bin/m0call

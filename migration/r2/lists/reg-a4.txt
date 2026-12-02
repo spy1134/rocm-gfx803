@@ -1,0 +1,10 @@
+probe-on 300 /venv/bin/python -u /tcs/probe_rocblas.py --max-n 64 --reps 6
+probe-off 300 CLR_GFX8_TC_INVALIDATE=0 /venv/bin/python -u /tcs/probe_rocblas.py --max-n 64 --reps 6
+gemm-shim 900 GFX803_SGEMM_SHIM_VERBOSE=1000 /venv/bin/python -u /t/gemm.py check
+gemm-noshim 900 GFX803_SGEMM_SHIM_DISABLE=1 /venv/bin/python -u /t/gemm.py check
+linalg 1800 /venv/bin/python -u /t/solver.py linalg
+eigh-33x4 900 /venv/bin/python -u /t/solver.py eigh 33 4 300
+eigh-31x8 900 /venv/bin/python -u /t/solver.py eigh 31 8 40
+eigh-34x8 900 /venv/bin/python -u /t/solver.py eigh 34 8 40
+gecon 300 /venv/bin/python -u /t/solver.py gecon
+csrsort 600 /b/csrsort_check
