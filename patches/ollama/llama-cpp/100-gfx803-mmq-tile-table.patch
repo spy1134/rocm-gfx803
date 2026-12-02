@@ -1,14 +1,13 @@
 llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): give gfx803 its
 own MMQ tile table, without the tile widths that spill registers on it.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 On gfx803, prompt processing with a K-quant model runs at about a tenth of
-the speed the matmul kernels can reach, and slower than the CPU. Qwen2.5-Coder
-7B Q4_K_M on an RX 590: llama-bench pp512 15.2 tok/s (a Ryzen 7 2700X does
-about 26), while token generation is a normal 30 tok/s.
+the speed the matmul kernels can reach. Qwen2.5-Coder 7B Q4_K_M on an RX
+590 (llama.cpp b11232): llama-bench pp512 15.2 tok/s, slower than a Ryzen 7
+2700X (about 26), while token generation is a normal 30 tok/s. Qwen3.8 27B
+UD-Q4_K_M with part of the model on the CPU (b12734): pp512 13.9 tok/s.
 
 Almost all of that time is the quantized matmul (MMQ) at large batch sizes.
 test-backend-ops perf, MUL_MAT q4_K x f32, m=4096 k=14336, n=512: 0.17
@@ -48,6 +47,17 @@ spills other MMQ tiles, e.g. IQ4_XS at J=64) needs the sweep repeated before
 this table is reused: test-backend-ops perf as above with the widest tile
 capped at each J in turn.
 
+The sweep ran at one depth, k = 14336. At k = 2048 the widths removed for
+Q5_K and Q6_K are the faster ones: test-backend-ops perf MUL_MAT 8192 x 2048
+with 2048 columns, without -> with this patch alone, Q5_K 43.5 -> 84.4 ms
+and Q6_K 42.2 -> 88.2 ms (Q4_K 409.6 -> 29.9 ms), while at k = 14336 the
+same trims gain 3-8% (Q5_K at 512 columns 32.7 -> 30.1 ms, Q6_K at 752
+columns 42.0 -> 39.9 ms). Why J=64 wins at the short depth is not known.
+With patch 106 in the set, dense matmuls from 128 columns on run as fp32
+GEMMs and never reach this table; MMQ still serves dense batches below 128
+columns, weights whose fp32 copy would exceed 106's 512 MiB cap, and expert
+matmuls of the types 118 and 148 do not take (Q5_K and Q2_K among them).
+
 WHAT
 ----
 mmq-config-gcn4.cuh is the GCN table with the Q2_K tiles wider than 8, the
@@ -57,14 +67,24 @@ device code (GCN4, defined for __gfx803__ in vendors/hip.h). The J selection
 loop skips widths a table does not define, so it stops at the widest
 remaining one. gfx900 and gfx906 still use the GCN table.
 
-Result, same model and card, llama-bench, flash attention on: pp512 15.2 ->
-156.7 tok/s, tg64 29.9 -> 29.9 tok/s; pp2048 with ubatch 1024 runs at 129.7.
+Measured on an RX 590 with llama.cpp b12734, development build of this patch
+on the B2 set (libggml-hip.so md5 ffb022c6ffad) in image b2-ollama:b12734
+(32e23e2b7e94), without -> with the patch: test-backend-ops perf MUL_MAT
+q4_K 4096 x 14336 at 512 columns 355.4 -> 22.9 ms (0.17 -> 2.62 TFLOPS), at
+128 columns 87.2 -> 6.3 ms. llama-bench, flash attention, q8_0 KV cache, no
+desktop session: Qwen3.8 27B UD-Q4_K_M, -fitt 1024 (part of the model on the
+CPU), 512-token batches, pp512 13.9 -> 41.4 tok/s (3.0x), pp2048 13.5 ->
+38.4 (2.8x); with every patch of the B4 set 56.1 / 50.4. Qwen3.6 35B-A3B
+Q4_K_M with every expert in system RAM (-ncmoe 99), whose expert matmuls run
+MMQ when 118 is absent: pp2048 in one batch 29.7 -> 207.7 tok/s (the first
+figure at host load 4-10). In the full set, where 106 and 118 take those
+matmuls, the patch adds nothing measurable on Qwen3.6 35B-A3B (269.5 ->
+269.6) or Qwen3.5 4B Q5_K_M (pp512 413.6 -> 417.2). MUL_MAT 2804/2804 and
+MUL_MAT_ID 1160/1160 against the CPU backend with every patch of the set (80
+and 83 added cases), and the full test-backend-ops run 21004/21004 on image
+b4-ollama:b12734 (a7ad8e9d2ffd).
 
-Verified on an RX 590: test-backend-ops test -b ROCm0 passes MUL_MAT
-1301/1301 and MUL_MAT_ID 931/931 against the CPU backend, the same as
-without the patch. Through Ollama built with Dockerfile-Ollama, a
-1759-token prompt goes from 14.8 to 129.8 tok/s and greedy output is
-token-for-token identical to the unpatched build. To reproduce, build llama.cpp b11232 with GGML_HIP=ON and
+To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run, with and without the patch:
 
     test-backend-ops perf -b ROCm0 -o MUL_MAT -p "type_a=q4_K,type_b=f32,m=4096,n=512"
