@@ -1,8 +1,8 @@
 #!/bin/sh
-# Apply the gfx8 code generation patches, and the ockl signal patch that
-# libamd_comgr's embedded device libraries need, to a ROCm/llvm-project
-# therock-10.2 checkout, and make sure that each apply worked. The patch files
-# give the reason and the change.
+# Apply the gfx8 code generation patches, the GCN scheduler backport, and the
+# ockl signal patch that libamd_comgr's embedded device libraries need, to a
+# ROCm/llvm-project therock-10.2 checkout, and make sure that each apply
+# worked. The patch files give the reason and the change.
 #
 # Uses patch -p1: the checkout is sparse, and git apply reports success on a
 # sparse checkout without changing anything.
@@ -24,9 +24,10 @@ SIMFI="$T/SIMachineFunctionInfo.cpp"
 LOWERLDS="$T/AMDGPULowerModuleLDSPass.cpp"
 FOLD="$T/SIFoldOperands.cpp"
 TTI="$T/AMDGPUTargetTransformInfo.cpp"
+SCHED="$T/GCNSchedStrategy.cpp"
 HSAQS="$SRC/amd/device-libs/ockl/src/hsaqs.cl"
 
-for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$TTI" "$HSAQS"; do
+for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$TTI" "$SCHED" "$HSAQS"; do
     [ -f "$f" ] || { echo "FATAL: $f is missing; the sparse checkout lacks a directory the patches touch" >&2; exit 1; }
 done
 
@@ -41,6 +42,7 @@ apply "$SELF_DIR/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch"
 apply "$SELF_DIR/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch"
 apply "$SELF_DIR/0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch"
 apply "$SELF_DIR/0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch"
+apply "$SELF_DIR/0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch"
 
 [ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
     || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
@@ -59,4 +61,7 @@ grep -q 'restoreCallerM0(MF, \*MRI, TRI, TII);' "$FIXSGPR" \
     || { echo "FATAL: M0-preserved-across-calls patch did not apply to $FIXSGPR" >&2; exit 1; }
 grep -q 'ST->getGeneration() >= AMDGPUSubtarget::GFX9)' "$TTI" \
     || { echo "FATAL: no-i8-SLP patch did not apply to $TTI" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls and no-i8-SLP patches applied"
+grep -q 'return GCNSchedStage::shouldRevertScheduling(WavesAfter) ||' "$SCHED" \
+    && ! grep -q 'return !TargetOcc && mayCauseSpilling(WavesAfter);' "$SCHED" \
+    || { echo "FATAL: scheduler remat-revert patch did not apply to $SCHED" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP and scheduler remat-revert patches applied"

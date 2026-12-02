@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compile one small LLVM IR probe per gfx8 code generation patch for gfx803
-# and check the instructions each patch is about. Needs no GPU.
+# Compile one LLVM IR probe per code generation patch for gfx803 and check
+# the instructions each patch is about. Needs no GPU.
 #
 #   fixed: every probe must show the patched code (exit 1 otherwise)
 #   stock: every probe must show the bug; this proves a probe still reaches
@@ -13,6 +13,9 @@ set -eu
 
 CLANG="${1:?clang}"
 MODE="${2:?fixed or stock}"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REMAT="$SELF_DIR/check-codegen-10.2-remat.ll"
+[ -f "$REMAT" ] || { echo "FATAL: $REMAT is missing; it ships next to this script" >&2; exit 1; }
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -149,6 +152,8 @@ for p in kernarg flatlds dynlds clamp m0call; do
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
 done
 "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S -emit-llvm "$WORK/i8slp.ll" -o "$WORK/i8slp.opt.ll"
+# The remat probe is already optimized IR; only the code generator runs on it.
+"$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$REMAT" -o "$WORK/remat.s"
 
 fn() { sed -n "/^$1:/,/^\.Lfunc_end/p" "$2"; }
 
@@ -216,9 +221,17 @@ else
     r6=unknown
 fi
 
+# 0007: no re-scheduled region is kept when it spills, so the kernel needs
+# no scratch; the stock scheduler leaves it at 256 VGPRs plus scratch.
+r7=$(awk '
+    /^; NumVgprs: / { v = $3 }
+    /^; ScratchSize: / { s = $3; n++ }
+    END { if (n != 1) print "unknown"; else if (s == 0) print "fixed"; else if (v == 256) print "stock"; else print "unknown" }
+' "$WORK/remat.s")
+
 status=0
 for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4" \
-            "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6"; do
+            "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6" "0007 sched-remat-revert-spilling-region $r7"; do
     set -- $pair
     echo "$1 $2: $3"
     [ "$3" = "$MODE" ] || status=1
@@ -227,4 +240,4 @@ if [ $status -ne 0 ]; then
     echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
     exit 1
 fi
-echo "OK: $CLANG shows the $MODE code on all six probes"
+echo "OK: $CLANG shows the $MODE code on all seven probes"
