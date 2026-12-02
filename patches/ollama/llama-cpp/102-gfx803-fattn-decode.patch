@@ -42,6 +42,9 @@ that few registers stay live:
   - The four warps of a block each take 64 rows of a 256-row slice and are
     combined in shared memory at the end; blocks split the KV length and
     are combined by launch_fattn's usual flash_attn_combine_results.
+  - A query row whose keys are all masked ends with a sum of 0; the kernel
+    writes 0 for it, as the CPU backend does, instead of 0/0 (the same
+    defect patch 138 fixes in the combine and in the vec and tile kernels).
   - The row maxima and sums reduce over the wave with plain ds_bpermute
     shuffles. ggml's warp_reduce_max/sum go through HIP's *_sync shuffles,
     which wrap every shuffle in a loop that checks the lane mask; inside
@@ -80,6 +83,9 @@ AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
 Applies on its own; it does not touch the files of 100- and 101-.
 
+NOT YET RE-VERIFIED ON REAL HARDWARE: the guard for fully masked rows (the
+VERIFIED section below names the image before it).
+
 VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
 b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
 136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
@@ -107,10 +113,10 @@ The same kernel without its own reductions (ggml's warp_reduce_* on the
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 new file mode 100644
-index 0000000..78ea48f
+index 000000000..b0d02b929
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,366 @@
 +#include "common.cuh"
 +#include "fattn-common.cuh"
 +
@@ -396,7 +402,8 @@ index 0000000..78ea48f
 +            val     *= KQ_max_scale;
 +        }
 +        const int j_dst = (sequence*int(ne01.z)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
-+        dst_ptr[j_dst*D + i % D] = gridDim.y == 1 ? val/KQ_sum_c : val;
++        // A row whose keys are all masked ends with KQ_sum_c == 0 and val == 0; the CPU backend writes 0 for it.
++        dst_ptr[j_dst*D + i % D] = gridDim.y == 1 ? (KQ_sum_c > 0.0f ? val/KQ_sum_c : 0.0f) : val;
 +        if (gridDim.y != 1 && i % D == 0) {
 +            dst_meta_ptr[j_dst] = make_float2(KQ_max_c, KQ_sum_c);
 +        }
@@ -477,7 +484,7 @@ index 0000000..78ea48f
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index b37065c..4403f13 100644
+index b37065c31..4403f1359 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -3,6 +3,7 @@
