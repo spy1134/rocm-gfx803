@@ -4,8 +4,6 @@ padded rows first.
 gfx803-specific: engages only where patch 106 dequantizes into padded rows
 (GCN4).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Patch 106 runs quantized prompt matmuls as fp32 GEMMs on the base image's
@@ -30,18 +28,32 @@ rows of ne0 + 16 floats and cudaMemcpy2DAsync moves the result to dst
 stores them changes. Strides of 8 and 16 KiB (2048 and 4096 rows) gained
 nothing measurable from the padding and keep the direct store.
 
-Measured on an RX 590 (Qwen3.6 35B-A3B Q4_K_M, every expert in system RAM,
-llama-bench -ncmoe 99, 2048-token batches, HSA_ENABLE_SDMA=1
-ROC_CPU_WAIT_FOR_SIGNAL=1, with the base image's two-wavefront fp32 tile,
-two alternating rounds): pp2048 602.5 / 602.0 -> 615.8 / 615.3 tok/s
-(+2.2%). llama-perplexity at 2048-token batches gives per-chunk values
-equal to those of the build without the patch. Through Ollama (2,800-token
-prompt, one 2048-token batch and one of 752, together with the base
-image's fp32 two-wavefront tile, two rounds): prompts 516.8 / 515.8 ->
-518.8 / 518.5 tok/s, generation unchanged, greedy output identical on
-Qwen3.6 35B-A3B and Qwen3 8B. The 752-token batch gains nothing: the
-two-wavefront tile takes only column counts that are multiples of 128,
-and a batch that short spends most of its time on the expert copies.
+Measured on an RX 590 with llama.cpp b11232 (Qwen3.6 35B-A3B Q4_K_M, every
+expert in system RAM, llama-bench -ncmoe 99, 2048-token batches,
+HSA_ENABLE_SDMA=1 ROC_CPU_WAIT_FOR_SIGNAL=1, with the base image's
+two-wavefront fp32 tile, two alternating rounds): pp2048 602.5 / 602.0 ->
+615.8 / 615.3 tok/s (+2.2%). llama-perplexity at 2048-token batches gives
+per-chunk values equal to those of the build without the patch. Through
+Ollama (2,800-token prompt, one 2048-token batch and one of 752, together
+with the base image's fp32 two-wavefront tile, two rounds): prompts 516.8 /
+515.8 -> 518.8 / 518.5 tok/s, generation unchanged, greedy output identical
+on Qwen3.6 35B-A3B and Qwen3 8B. The 752-token batch gains nothing: the
+two-wavefront tile takes only column counts that are multiples of 128, and a
+batch that short spends most of its time on the expert copies.
+
+Re-verified on an RX 590 with llama.cpp b12734, development builds in image
+b2-ollama:b12734 (32e23e2b7e94), no desktop session, host load below 4.
+test-backend-ops perf MUL_MAT at 8192 x 2048 with 2048 columns, 106 alone
+-> 106 and this patch: q4_K 17.98 -> 15.44 ms, q5_K 18.00 -> 15.43, q6_K
+18.25 -> 15.49, q8_0 17.95 -> 15.63 (-13 to -15%); 4096-row outputs
+unchanged. Qwen3.6 35B-A3B Q4_K_M, -ncmoe 99, llama-bench, every patch of
+the B4 set but 137, without -> with this patch (libggml-hip.so md5
+fb3981e1acb8 -> 73e5eb7369e2): pp2048 in one batch 265.7 -> 269.5 tok/s
+(+1.4%, three repetitions, +- 0.5-0.9), pp512 175.0 -> 175.6. Logits of
+two 2048-token chunks of the same model in one batch each are byte-identical
+with and without the patch (1.0 GB compared). MUL_MAT 2804/2804 against the
+CPU backend and the full test-backend-ops run 21004/21004 on image
+b4-ollama:b12734 (a7ad8e9d2ffd).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index d94378955..a5ff424ef 100644
