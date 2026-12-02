@@ -25,8 +25,15 @@ tile kernels, which divide by the row sum themselves when they do not split
 write 0 there too. The gfx803 decode kernel of patch 102 carries the same
 guard in its own final write.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE: the vector and tile kernel guards. The
-figures below are for the combine alone.
+VERIFIED ON REAL HARDWARE (RX 590) with the vector and tile kernel guards, in
+image m1-ollama:b12734 (1a93724a006e: llama.cpp b12734 with every patch of
+the B2-B5 set): test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT with every
+7th query row fully masked, the stock cases plus the cases added for the
+gfx803 attention kernels, passes 6421/6421. The same test binary with the
+library of b4-ollama:b12734 (the combine fix alone, no guards in the
+kernels) passes 6175/6421: the 246 failures are NaN where the CPU writes 0.
+
+The figures below are for the combine alone, before the kernel guards.
 
 Verified on an RX 590 with llama.cpp b12734 (image b2-ollama:b12734,
 32e23e2b7e94): test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT with every

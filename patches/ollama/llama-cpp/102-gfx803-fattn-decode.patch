@@ -83,8 +83,12 @@ AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
 Applies on its own; it does not touch the files of 100- and 101-.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE: the guard for fully masked rows (the
-VERIFIED section below names the image before it).
+The guard for fully masked rows is verified in image m1-ollama:b12734
+(1a93724a006e, every patch of the B2-B5 set): test-backend-ops with every 7th
+query row of each mask fully masked passes all 6421 FLASH_ATTN_EXT cases,
+among them the one-token q8_0 cases this kernel takes. The register use of
+every instance is unchanged by it (65-191 VGPRs, no spills; D=256 at
+ncols2 = 8 is the one above 128).
 
 VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
 b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
