@@ -2,8 +2,6 @@ llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): run gfx803's
 32- and 64-column flash-attention tiles of head size 128 at occupancy 1.
 gfx803-specific: engages only for GCN4 (device code).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Prompt-sized batches of the flash-attention tile kernel (fattn-tile.cuh) at
@@ -37,6 +35,16 @@ for the 32- and 64-column tiles of head size 128. Device code selects it for
 GCN4 (defined for __gfx803__ in vendors/hip.h). The host keeps reading the
 AMD table: the occupancy is the only field that differs, and only
 __launch_bounds__ in device code reads it.
+
+Verified on an RX 590 with llama.cpp b12734, development build with every
+patch of this set (libggml-hip.so md5 20cf490cd4a5) in image
+b2-ollama:b12734 (32e23e2b7e94): the op times above repeat with that
+library (4 K/V heads, GQA 4, head size 128: 2.31 / 4.18 / 7.99 / 61.3 ms at
+16 / 32 / 64 / 512 queries, against 3.16 / 5.63 / 10.64 / 80.6 without
+101 and 128), test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT passes
+4370/4370 against the CPU backend with 101 and 128, and the full
+test-backend-ops run passes 21004/21004 on image b4-ollama:b12734
+(a7ad8e9d2ffd).
 
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
 index 177b2f065..a6936f6a9 100644

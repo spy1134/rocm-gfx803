@@ -3,8 +3,6 @@ grouped fp32 GEMM also takes MoE experts in Q5_0 and Q8_0, which Gemma 4
 26B-A4B uses for its down projections.
 gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4), as 118.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Gemma 4 26B-A4B Q4_K_M (128 experts, 8 per token, expert ffn 704, hidden
@@ -70,6 +68,25 @@ Q8_0), so mmq shares its rounding; the shift is a tenth of the 0.36 by
 which the CPU's own repacked and plain code paths differ on this model.
 Greedy chat answers over a 2,000-token passage differ in wording from
 mmq's and state the same facts.
+
+Re-verified on an RX 590 with llama.cpp b12734, development build on top of
+the B2 set, 106, 127, 137 and 118 (libggml-hip.so md5 eb6160c6465c) in image
+b2-ollama:b12734 (32e23e2b7e94). b12734's mmq is faster at this shape than
+b11232's, so the gain at 512 tokens is smaller. test-backend-ops perf at
+Gemma 4's down shape, without -> with the patch: Q5_0 11.67 -> 5.28 ms at
+512 tokens and 32.82 -> 13.46 ms at 2048, Q8_0 11.72 -> 5.14 ms and 36.88 ->
+13.28 ms; the Q4_K gate/up call unchanged (10.35 / 10.50 ms). MUL_MAT_ID
+passes 1160/1160 against the CPU backend with every patch of this set (83
+added cases, among them Gemma 4's down shape at 300-2048 tokens in Q5_0 and
+Q8_0) and the full test-backend-ops run 21004/21004 on image
+b4-ollama:b12734 (a7ad8e9d2ffd). Gemma 4 26B-A4B with every expert in system
+RAM (llama-bench -ncmoe 99, pp2048 in 512-token batches): 87.6 -> 93.2 tok/s
+(+6.5%, with other jobs loading the host; every expert crosses PCIe per
+batch, so the GEMM is a small share there). Against CPU logits on the
+plain-text stream (6 chunks of 2048 tokens, every patch of this set): KLD
+0.012253 +- 0.0018, the same as the old stack with this patch, against
+0.011192 +- 0.0010 for the build without this set (B2's patches only, where
+mmq rounds the activations to 8 bits as the CPU does).
 
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 index 404db0300..3c2df0727 100644

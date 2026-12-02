@@ -5,8 +5,6 @@ per head size.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
 (device code).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 Image prompts are slow on gfx803. With Qwen3.5 9B and its vision projector,
@@ -81,6 +79,12 @@ head sizes 40-96 (2.5e-5 - 3.1e-5) and lower for 112, 128 and 256 (2.5e-5 -
 
 Verified on an RX 590: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
 passes against the CPU backend (3982/3982, 1913 of them with ncols2 == 1).
+On b12734 with every patch of this set (libggml-hip.so md5 20cf490cd4a5),
+the op times above repeat (head size 72 at 1024 x 1024 12.5 ms, head size
+128 8.0 ms and 126 ms at 4096 x 4096, head size 256 51.7 ms and 834 ms),
+FLASH_ATTN_EXT passes 4370/4370 and the full test-backend-ops run 21004/21004
+on image b4-ollama:b12734 (a7ad8e9d2ffd). The image prompts and the
+Qwen2.5-Coder 7B depth figures above are b11232's and were not repeated.
 To reproduce the slowdown, run test-backend-ops perf -o FLASH_ATTN_EXT with
 a case of head size 72, 16 heads, one query head per K/V head, 4096 queries
 and keys, f16 K/V and no mask, with and without the patch.
