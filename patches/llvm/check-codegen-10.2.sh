@@ -15,7 +15,10 @@ CLANG="${1:?clang}"
 MODE="${2:?fixed or stock}"
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REMAT="$SELF_DIR/check-codegen-10.2-remat.ll"
-[ -f "$REMAT" ] || { echo "FATAL: $REMAT is missing; it ships next to this script" >&2; exit 1; }
+FATTN="$SELF_DIR/check-codegen-10.2-fattn.ll"
+for f in "$REMAT" "$FATTN"; do
+    [ -f "$f" ] || { echo "FATAL: $f is missing; it ships next to this script" >&2; exit 1; }
+done
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -148,12 +151,60 @@ define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %q, ptr addrs
 }
 LL
 
+# Four 16-bit values truncated from i32 and read as half, each scaled and
+# summed: a horizontal reduction the SLP vectorizer may build out of
+# <4 x i16> casts. The loads are strided so that only the casts can be
+# vectorized, not the loads.
+cat > "$WORK/h16slp.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %q, ptr addrspace(1) %out) {
+  %pa1 = getelementptr i32, ptr addrspace(1) %p, i64 5
+  %pa2 = getelementptr i32, ptr addrspace(1) %p, i64 10
+  %pa3 = getelementptr i32, ptr addrspace(1) %p, i64 15
+  %qb1 = getelementptr float, ptr addrspace(1) %q, i64 5
+  %qb2 = getelementptr float, ptr addrspace(1) %q, i64 10
+  %qb3 = getelementptr float, ptr addrspace(1) %q, i64 15
+  %a0 = load i32, ptr addrspace(1) %p, align 4
+  %a1 = load i32, ptr addrspace(1) %pa1, align 4
+  %a2 = load i32, ptr addrspace(1) %pa2, align 4
+  %a3 = load i32, ptr addrspace(1) %pa3, align 4
+  %b0 = load float, ptr addrspace(1) %q, align 4
+  %b1 = load float, ptr addrspace(1) %qb1, align 4
+  %b2 = load float, ptr addrspace(1) %qb2, align 4
+  %b3 = load float, ptr addrspace(1) %qb3, align 4
+  %t0 = trunc i32 %a0 to i16
+  %t1 = trunc i32 %a1 to i16
+  %t2 = trunc i32 %a2 to i16
+  %t3 = trunc i32 %a3 to i16
+  %h0 = bitcast i16 %t0 to half
+  %h1 = bitcast i16 %t1 to half
+  %h2 = bitcast i16 %t2 to half
+  %h3 = bitcast i16 %t3 to half
+  %f0 = fpext half %h0 to float
+  %f1 = fpext half %h1 to float
+  %f2 = fpext half %h2 to float
+  %f3 = fpext half %h3 to float
+  %m0 = fmul fast float %f0, %b0
+  %m1 = fmul fast float %f1, %b1
+  %m2 = fmul fast float %f2, %b2
+  %m3 = fmul fast float %f3, %b3
+  %s1 = fadd fast float %m0, %m1
+  %s2 = fadd fast float %s1, %m2
+  %s3 = fadd fast float %s2, %m3
+  store float %s3, ptr addrspace(1) %out, align 4
+  ret void
+}
+LL
+
 for p in kernarg flatlds dynlds clamp m0call; do
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
 done
 "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S -emit-llvm "$WORK/i8slp.ll" -o "$WORK/i8slp.opt.ll"
-# The remat probe is already optimized IR; only the code generator runs on it.
+"$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S -emit-llvm "$WORK/h16slp.ll" -o "$WORK/h16slp.opt.ll"
+# The remat and fattn probes are already optimized IR; only the code
+# generator runs on them.
 "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$REMAT" -o "$WORK/remat.s"
+"$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$FATTN" -o "$WORK/fattn.s"
 
 fn() { sed -n "/^$1:/,/^\.Lfunc_end/p" "$2"; }
 
@@ -229,9 +280,29 @@ r7=$(awk '
     END { if (n != 1) print "unknown"; else if (s == 0) print "fixed"; else if (v == 256) print "stock"; else print "unknown" }
 ' "$WORK/remat.s")
 
+# 0008: where both orders of the main-loop region exceed the 128 VGPRs, the
+# scheduler keeps the one that spills less: 1,654 scratch loads and stores
+# with the patch, 3,991 without. The bounds leave room for small changes in
+# unrelated code generation.
+r8=$(awk '
+    /^; NumVgprs: / { v = $3 }
+    /^[ \t]+buffer_(load|store)_dword/ { n++ }
+    END { if (v != 128) print "unknown"; else if (n > 0 && n < 2500) print "fixed"; else if (n > 3500) print "stock"; else print "unknown" }
+' "$WORK/fattn.s")
+
+# 0009: the four truncations stay scalar on gfx8.
+if grep -q -E '= trunc <[0-9]+ x i32> .* to <[0-9]+ x i16>' "$WORK/h16slp.opt.ll"; then
+    r9=stock
+elif [ "$(grep -c -E '= trunc i32 .* to i16' "$WORK/h16slp.opt.ll")" -eq 4 ]; then
+    r9=fixed
+else
+    r9=unknown
+fi
+
 status=0
 for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4" \
-            "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6" "0007 sched-remat-revert-spilling-region $r7"; do
+            "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6" "0007 sched-remat-revert-spilling-region $r7" \
+            "0008 sched-revert-by-summed-excess $r8" "0009 gfx8-half-cast-cost $r9"; do
     set -- $pair
     echo "$1 $2: $3"
     [ "$3" = "$MODE" ] || status=1
@@ -240,4 +311,4 @@ if [ $status -ne 0 ]; then
     echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
     exit 1
 fi
-echo "OK: $CLANG shows the $MODE code on all seven probes"
+echo "OK: $CLANG shows the $MODE code on all nine probes"

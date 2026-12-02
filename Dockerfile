@@ -17,9 +17,11 @@
 # land in LDS, for dynamic LDS reached through wider types, for saturating
 # adds with a literal, and for called functions that return with their own
 # M0, because its SLP vectorizer groups i8 arithmetic that gfx8 has to split
-# again, at twice the registers, and because its scheduler keeps a
-# re-scheduled region that no longer fits the register file, which then
-# spills (the upstream fix, backported). rocBLAS (with its Tensile kernels),
+# again, at twice the registers, and prices 16-bit casts in a way that makes
+# it build vectors gfx8 has to unpack; and because its scheduler keeps a
+# re-scheduled region that no longer fits the register file (the upstream
+# fix, backported) or, where both orders exceed it, the order with the lower
+# peak rather than the one that spills less. rocBLAS (with its Tensile kernels),
 # rocSOLVER and rocSPARSE carry no gfx803 code in the base image and are built here for
 # gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
 # Tensile kernel writer that generates wrong gfx803 assembly, rocSOLVER with its wave
@@ -247,7 +249,7 @@ RUN set -eu; \
 # code generator. The probes compile with the image's own clang and comgr and
 # must show the patched code.
 COPY --from=llvm-export / /tmp/rebuilt-llvm/
-COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-comgr-10.2.sh /tmp/llvm-checks/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll patches/llvm/check-comgr-10.2.sh /tmp/llvm-checks/
 RUN set -eu; \
     lib=/opt/rocm/core-10.2/lib; \
     for f in llvm/lib/libLLVM.so.24.0git llvm/lib/libLLVMAMDGPUCodeGen.a libamd_comgr.so.3.5.0; do \
@@ -296,7 +298,7 @@ RUN git init -q /rocm-libraries \
     && git sparse-checkout set projects/rocblas projects/rocsolver projects/rocsparse shared/tensile \
     && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
     && git checkout -q FETCH_HEAD
-COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll /patches/llvm/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
 
 # Tensile's virtual environment installs its Python packages from PyPI at
 # configure time.
@@ -365,7 +367,7 @@ RUN git init -q /rocm-libraries \
     && git sparse-checkout set projects/miopen \
     && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
     && git checkout -q FETCH_HEAD
-COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll /patches/llvm/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
 COPY patches/miopen/build-miopen-10.2.sh \
      patches/miopen/reduce-prod-wrong-identity-10.2.sh patches/miopen/reduce-prod-wrong-identity-10.2.patch \
      patches/miopen/conv-direct-fwd-grouped-oob-10.2.sh patches/miopen/conv-direct-fwd-grouped-oob-10.2.patch \
@@ -412,7 +414,7 @@ RUN set -e; for r in "pytorch $PYTORCH_COMMIT" "vision $VISION_COMMIT" "audio $A
         git -C "/$1" submodule update -q --init --recursive --depth 1 --jobs 8; \
     done
 RUN /opt/uv/bin/uv pip install -p /build-venv/bin/python -r /pytorch/requirements-build.txt build==1.6.1 wheel==0.48.0
-COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll /patches/llvm/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
 COPY patches/pytorch/build-pytorch-2.15.sh \
      patches/pytorch/gfx803-c10-warp-size-64-2.15.sh patches/pytorch/gfx803-c10-warp-size-64-2.15.patch \
      patches/pytorch/gfx803-int8-gemm-rocblas-2.15.sh patches/pytorch/gfx803-int8-gemm-rocblas-2.15.patch \
@@ -563,5 +565,5 @@ ENV PYTHONPATH=/opt/gfx803/python
 # launch on the card.
 ENV PYTORCH_ROCM_ARCH=gfx803
 COPY runtime/check-image.sh /opt/gfx803/
-COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-comgr-10.2.sh /opt/gfx803/checks/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll patches/llvm/check-comgr-10.2.sh /opt/gfx803/checks/
 RUN /opt/gfx803/check-image.sh

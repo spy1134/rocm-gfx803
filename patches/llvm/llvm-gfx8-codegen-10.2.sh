@@ -1,5 +1,5 @@
 #!/bin/sh
-# Apply the gfx8 code generation patches, the GCN scheduler backport, and the
+# Apply the gfx8 code generation patches, the GCN scheduler patches, and the
 # ockl signal patch that libamd_comgr's embedded device libraries need, to a
 # ROCm/llvm-project therock-10.2 checkout, and make sure that each apply
 # worked. The patch files give the reason and the change.
@@ -25,9 +25,10 @@ LOWERLDS="$T/AMDGPULowerModuleLDSPass.cpp"
 FOLD="$T/SIFoldOperands.cpp"
 TTI="$T/AMDGPUTargetTransformInfo.cpp"
 SCHED="$T/GCNSchedStrategy.cpp"
+SCHEDH="$T/GCNSchedStrategy.h"
 HSAQS="$SRC/amd/device-libs/ockl/src/hsaqs.cl"
 
-for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$TTI" "$SCHED" "$HSAQS"; do
+for f in "$ISEL" "$DAG" "$FIXSGPR" "$MFI" "$MFIH" "$SIMFI" "$LOWERLDS" "$FOLD" "$TTI" "$SCHED" "$SCHEDH" "$HSAQS"; do
     [ -f "$f" ] || { echo "FATAL: $f is missing; the sparse checkout lacks a directory the patches touch" >&2; exit 1; }
 done
 
@@ -43,6 +44,8 @@ apply "$SELF_DIR/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch"
 apply "$SELF_DIR/0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch"
 apply "$SELF_DIR/0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch"
 apply "$SELF_DIR/0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch"
+apply "$SELF_DIR/0008-amdgpu-sched-revert-by-summed-excess-10.2.patch"
+apply "$SELF_DIR/0009-amdgpu-gfx8-half-cast-cost-10.2.patch"
 
 [ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
     || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
@@ -64,4 +67,9 @@ grep -q 'ST->getGeneration() >= AMDGPUSubtarget::GFX9)' "$TTI" \
 grep -q 'return GCNSchedStage::shouldRevertScheduling(WavesAfter) ||' "$SCHED" \
     && ! grep -q 'return !TargetOcc && mayCauseSpilling(WavesAfter);' "$SCHED" \
     || { echo "FATAL: scheduler remat-revert patch did not apply to $SCHED" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP and scheduler remat-revert patches applied"
+grep -q '"amdgpu-sched-spill-area-revert"' "$SCHED" && grep -q 'VGPRExcessAfter > VGPRExcessBefore' "$SCHED" \
+    && grep -q 'uint64_t VGPRExcessBefore = 0;' "$SCHEDH" \
+    || { echo "FATAL: scheduler summed-excess patch did not apply" >&2; exit 1; }
+grep -q '"amdgpu-gfx8-half-cast-cost"' "$TTI" && grep -q 'GFX8HalfCastCost && !ST->hasVOP3PInsts()' "$TTI" \
+    || { echo "FATAL: gfx8 half-cast cost patch did not apply to $TTI" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP, scheduler remat-revert, scheduler summed-excess and gfx8 half-cast cost patches applied"
