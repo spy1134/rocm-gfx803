@@ -42,6 +42,12 @@ Running the wide tiles at occupancy 1 (256 VGPRs) instead removes the cliff
 but peaks lower (b11232: Q4_K 2.11 TFLOPS at J=24), so the table keeps
 occupancy 2 and drops the slow widths.
 
+The spills, and so the slow widths, depend on the compiler: these figures
+are for ROCm 6.4.4's clang 19. A different compiler (ROCm 10.2's LLVM 24
+spills other MMQ tiles, e.g. IQ4_XS at J=64) needs the sweep repeated before
+this table is reused: test-backend-ops perf as above with the widest tile
+capped at each J in turn.
+
 WHAT
 ----
 mmq-config-gcn4.cuh is the GCN table with the Q2_K tiles wider than 8, the
