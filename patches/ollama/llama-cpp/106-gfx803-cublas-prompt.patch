@@ -1,6 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): on gfx803, prompt
-batches of quantized matmuls run as fp32 GEMMs on the image's gfx803 SGEMM,
-with the weights dequantized into padded rows.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803,
+prompt batches of quantized matmuls run as fp32 GEMMs on the image's gfx803
+SGEMM, with the weights dequantized into padded rows.
 
 WHY
 ---
@@ -66,11 +66,20 @@ WHAT
    dequantizer and an fp32 copy of at most 512 MiB go to
    ggml_cuda_mul_mat_cublas before mmq is considered.
 
+Re-verified on an RX 590 with llama.cpp b12734, development build of this
+patch on top of the B2 set (libggml-hip.so md5 7a55fb0d6805) in image
+b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT 2804/2804 against
+the CPU backend, with 80 added cases at 127-2048 columns for ten quantized
+types (and 8192-row outputs). llama-bench, flash attention on, q8_0 KV
+cache, without -> with the patch: Qwen3.6 35B-A3B Q4_K_M, every expert in
+system RAM (-ncmoe 99), pp512 46.1 -> 156.5 tok/s (its dense projections;
+the expert matmuls are 118's).
+
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
-index 0619f4760..7b80ef3e2 100644
+index 601c63232..af1a63dc1 100644
 --- a/ggml/src/ggml-cuda/convert.cu
 +++ b/ggml/src/ggml-cuda/convert.cu
-@@ -661,6 +661,88 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+@@ -673,6 +673,88 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
      }
  }
  
@@ -160,7 +169,7 @@ index 0619f4760..7b80ef3e2 100644
      switch (type) {
          case GGML_TYPE_F32:
 diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
-index f5d37c7b9..730aa0562 100644
+index fb2a1b3bc..26cc52840 100644
 --- a/ggml/src/ggml-cuda/convert.cuh
 +++ b/ggml/src/ggml-cuda/convert.cuh
 @@ -28,6 +28,12 @@ typedef to_t_nc_cuda_t<half> to_fp16_nc_cuda_t;
@@ -177,10 +186,10 @@ index f5d37c7b9..730aa0562 100644
  to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type);
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b50d05d5f..be3b1e5bd 100644
+index 878816d32..d94378955 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1439,8 +1439,31 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1947,8 +1947,31 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
      bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
  
@@ -212,7 +221,7 @@ index b50d05d5f..be3b1e5bd 100644
      } else {
          src0_alloc.alloc(ggml_nelements(src0));
  
-@@ -1489,6 +1512,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1997,6 +2020,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          src1_ptr = src1_alloc.get();
      }
  
@@ -228,19 +237,19 @@ index b50d05d5f..be3b1e5bd 100644
      ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
      char * dst_ptr;
      size_t nbd2 = dst->nb[2];
-@@ -1618,7 +1650,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
-     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+@@ -2137,7 +2169,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     const ggml_prec prec = ggml_prec_get_acc(dst);
      ggml_type compute_type = src0->type;
-     if (ggml_is_quantized(compute_type)) {
+     if (ggml_is_quantized(compute_type) || compute_type == GGML_TYPE_F8_E4M3) {
 -        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 +        // gfx803 has no packed fp16 math, and the fp16 path here accumulates
 +        // in fp16; fp32 runs on the gfx803 SGEMM that the image preloads.
 +        compute_type = fast_fp16_hardware_available(cc) && cc != GGML_CUDA_CC_GCN4 ? GGML_TYPE_F16 : GGML_TYPE_F32;
-     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
-         compute_type = GGML_TYPE_F32;
-     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-@@ -1815,6 +1849,17 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
-     return use_mul_mat_vec_q;
+         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+             compute_type = GGML_TYPE_BF16;
+         }
+@@ -2542,6 +2576,17 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
  }
  
 +// From this many src1 columns on, gfx803 runs quantized matmuls as fp32 GEMMs
@@ -257,8 +266,8 @@ index b50d05d5f..be3b1e5bd 100644
  static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_TENSOR_BINARY_OP_LOCALS
  
-@@ -1863,6 +1908,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
-         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+@@ -2596,6 +2641,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
          return;
      }
 +    if (cc == GGML_CUDA_CC_GCN4 && ne11 >= GCN4_CUBLAS_MIN_BATCH && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&

@@ -1,6 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-116): GATED_DELTA_NET with head size 128 runs prompt batches on a kernel
-that gives each state column to two lanes instead of a whole wave.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): GATED_DELTA_NET
+with head size 128 runs prompt batches on a kernel that gives each state
+column to two lanes instead of a whole wave.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
 
 WHY
@@ -47,15 +47,14 @@ quarter-rate instruction there), at 159-165 VGPRs and no scratch;
 __launch_bounds__(128, 1) allows that register count, which means one wave
 per SIMD, and the four waves of two blocks occupy a CU's four SIMDs.
 
-The kernel keeps every variant of the existing one: KDA, the snapshot
-slots of keep_rs_t, several sequences, the GQA head mapping, the fused
-snapshot store into the cache (ggml_cuda_try_gdn_cache_fusion), and 114's
-state_ids_t variant that reads the state from cache row ids[seq]. Reading
-and storing the same cache row is safe here as well: each lane reads all
-of its rows before it writes any, and no lane writes another lane's rows.
-Single tokens, head sizes 16, 32 and 64, and a state input, state output,
-snapshot-slot stride or cache-row stride that is not 16-byte aligned run
-the existing kernel.
+The kernel keeps the variants of the existing one that prompt batches use:
+KDA, the snapshot slots of keep_rs_t, several sequences, the GQA head
+mapping and the fused snapshot store into the cache
+(ggml_cuda_op_gated_delta_net_fused_cache). Calls that first replay the
+pending tokens of a speculative draft (the src_pend inputs) stay on the
+existing kernel, which alone implements the replay. Single tokens, head
+sizes 16, 32 and 64, and a state input, state output or snapshot-slot
+stride that is not 16-byte aligned run the existing kernel too.
 
 Numerics: the per-element expressions are those of the existing kernel;
 only the summation order of the 128-long dot products changes (64 rows in
@@ -73,11 +72,22 @@ mean KLD is 0.0037. The recurrence carries every rounding difference
 forward through the tokens; both GPU kernels sit about 0.01 KLD from the
 CPU, and this one stays within that spread.
 
+Re-verified on an RX 590 with llama.cpp b12734, development build on top of
+the B2 set, 106, 127, 137, 118 and 148 (libggml-hip.so md5 9e1378312c00) in
+image b2-ollama:b12734 (32e23e2b7e94). b12734's own kernel gives each column
+16 lanes (4 columns per wave), not a whole wave, and is already about four
+times faster than the kernel this patch was measured against, so the gain
+is smaller: llama-bench, Qwen3.6 35B-A3B Q4_K_M, -ncmoe 99, pp2048 in one
+2048-token batch 259.8 -> 268.6 tok/s (+3.4%), pp512 169.2 -> 173.4.
+test-backend-ops GATED_DELTA_NET 94/94 against the CPU backend (b12734's
+cases include head size 128 at 64-512 tokens, two sequences, GQA, KDA and
+snapshot slots).
+
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index dc17e36..e25733b 100644
+index 526030007..e4bff614d 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -175,6 +175,245 @@ gated_delta_net_cuda(const float * q,
+@@ -273,6 +273,236 @@ gated_delta_net_cuda(const float * q,
      }
  }
  
@@ -113,7 +123,7 @@ index dc17e36..e25733b 100644
 +// same LDS row and the state of one column is read and written as float4s.
 +// One block per CU at minimum: the 64 state rows plus a token's k and q take about 160 VGPRs; on AMD that is
 +// one wave per SIMD, and the four waves of two blocks still cover a CU's four SIMDs.
-+template <bool KDA, bool keep_rs_t, bool state_ids_t>
++template <bool KDA, bool keep_rs_t>
 +__global__ void __launch_bounds__(gdn_col::threads, 1)
 +gated_delta_net_col_cuda(const float * q,
 +                         const float * k,
@@ -139,9 +149,7 @@ index dc17e36..e25733b 100644
 +                         const uint3   rq3_magic,
 +                         float         scale,
 +                         int64_t       state_slot_stride,
-+                         int           K,
-+                         const int32_t * state_ids,
-+                         int64_t       state_ids_row_stride) {
++                         int           K) {
 +    using namespace gdn_col;
 +    constexpr int T  = chunk<KDA>;
 +    constexpr int NG = KDA ? T * S_v : T;
@@ -166,14 +174,7 @@ index dc17e36..e25733b 100644
 +    state += ((int64_t) sequence * H + h_idx) * S_v * S_v + col * S_v + 4 * half;
 +
 +    ggml_cuda_pdl_sync();
-+    const float * s_in;
-+    if constexpr (state_ids_t) {
-+        // read from the cache row that the fused snapshot store may overwrite in place: safe, each lane reads
-+        // all of its rows here before it writes any of them, and no lane writes another lane's rows
-+        s_in = curr_state + (int64_t) state_ids[sequence] * state_ids_row_stride;
-+    } else {
-+        s_in = curr_state + (int64_t) sequence * H * S_v * S_v;
-+    }
++    const float * s_in = curr_state + (int64_t) sequence * H * S_v * S_v;
 +    s_in += (int64_t) h_idx * S_v * S_v + col * S_v + 4 * half;
 +
 +    float s[rows_per_thread];
@@ -320,30 +321,32 @@ index dc17e36..e25733b 100644
 +    return ((uintptr_t) p & 15) == 0;
 +}
 +
- template <bool KDA, bool keep_rs_t, bool state_ids_t = false>
+ template <bool KDA, bool keep_rs_t, bool replay = false>
  static void launch_gated_delta_net(
          const float * q_d, const float * k_d, const float * v_d,
-@@ -188,6 +427,23 @@ static void launch_gated_delta_net(
-         float scale, int64_t state_slot_stride, int K, cudaStream_t stream,
-         const int32_t * state_ids = nullptr, int64_t state_ids_row_stride = 0) {
+@@ -285,6 +515,25 @@ static void launch_gated_delta_net(
+         int64_t neqk1, int64_t rq3,
+         float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
      //TODO: Add chunked kernel for even faster pre-fill
 +    // A single token has no batch to stage and either kernel moves the whole 64 KiB state of a head once; it
-+    // stays on the wave-per-column kernel, which keeps decode output bit-identical. The column kernel moves the
-+    // state as float4, so every state row start must be 16-byte aligned.
-+    const bool col_ok = n_tokens > 1 && S_v == gdn_col::S_v && gdn_col_aligned(s_d) && gdn_col_aligned(state_d) &&
-+        (!keep_rs_t || state_slot_stride % 4 == 0) && (!state_ids_t || state_ids_row_stride % 4 == 0);
-+    if (col_ok) {
-+        const dim3 grid_dims(H, n_seqs, gdn_col::S_v / gdn_col::cols_per_block);
-+        const dim3 block_dims(gdn_col::threads, 1, 1);
-+        ggml_cuda_kernel_launch(gated_delta_net_col_cuda<KDA, keep_rs_t, state_ids_t>,
-+            ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream),
-+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-+            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-+            sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale, state_slot_stride, K,
-+            state_ids, state_ids_row_stride);
-+        return;
++    // stays on gated_delta_net_cuda, which keeps decode output bit-identical. So do calls that replay the
++    // pending tokens of a speculative draft, which only gated_delta_net_cuda implements. The column kernel moves
++    // the state as float4, so every state row start must be 16-byte aligned.
++    if constexpr (!replay) {
++        const bool col_ok = n_tokens > 1 && S_v == gdn_col::S_v && gdn_col_aligned(s_d) && gdn_col_aligned(state_d) &&
++            (!keep_rs_t || state_slot_stride % 4 == 0);
++        if (col_ok) {
++            const dim3 grid_dims(H, n_seqs, gdn_col::S_v / gdn_col::cols_per_block);
++            const dim3 block_dims(gdn_col::threads, 1, 1);
++            ggml_cuda_kernel_launch(gated_delta_net_col_cuda<KDA, keep_rs_t>,
++                ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream),
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                sb1, sb2, sb3, init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale, state_slot_stride, K);
++            return;
++        }
 +    }
 +
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-     const int num_warps = 4;
-     dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
+     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
+     // SMs without a CTA, so small head counts keep the device filled

@@ -1,17 +1,26 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-136): on gfx803, a prompt matmul that patch 106 sends through the fp32
-SGEMM is computed over a token count rounded up to a multiple of 128, when
-that adds at most a sixteenth. The results are the same bits.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, a
+prompt matmul that patch 106 sends through the fp32 SGEMM is computed over a
+token count rounded up to a multiple of 128, when that adds at most a
+sixteenth. The results are the same bits.
 gfx803-specific: engages only on 106's GCN4 path.
 
 WHY
 ---
-The base image's SGEMM shim runs its fastest fp32 tile (64x128, two
-wavefronts) only on whole 128-column tiles, and a column count that is not
-a multiple of 64 goes to an older tile. In a prompt matmul the columns are
-the batch's tokens, so every batch but the full ones misses it: Ollama runs
-a 2,800-token prompt as a 2,048- and a 752-token batch, and the 752 tokens
-of Qwen3 8B ran at 256 tok/s against 2,048-token batches at their full rate.
+The base image's SGEMM shim runs its two-wavefront fp32 tile (64x128) only
+on whole 128-column tiles, and a column count that is not a multiple of 64
+goes to an older tile. In a prompt matmul the columns are the batch's
+tokens, so every batch but the full ones misses it: Ollama runs a
+2,800-token prompt as a 2,048- and a 752-token batch, and the 752 tokens of
+Qwen3 8B ran at 256 tok/s against 2,048-token batches at their full rate.
+
+The 64x128 tile is not faster at every shape. With 4096 output rows and
+k = 12288 or more it runs slower than the older tile, unpadded as well
+(test-backend-ops perf, q4_K 4096 x 14336: 768 columns 29.0 ms against 752
+columns 23.4 ms; 1024 columns 40.2 ms against 1000 columns 30.7 ms), and
+there this patch makes the padded batch slower (table below). That loss
+belongs to the shim's choice of tile, which takes the 64x128 tile at those
+shapes for full batches too (4096 x 14336 at 2048 columns: 83.0 ms, 2.9
+TFLOPS, where the older tile runs 752-1000 columns at 3.8 TFLOPS).
 
 WHAT
 ----
@@ -24,8 +33,8 @@ only when that adds at most 1/16 of its columns (752 -> 768, 1,000 ->
 shim's tiles accumulate each output in the same order, so the real columns
 are the same bits.
 
-Result on an RX 590 (llama-bench, one batch of the given size, q8_0 KV
-cache, flash attention, tok/s):
+Result on an RX 590 with llama.cpp b11232 (llama-bench, one batch of the
+given size, q8_0 KV cache, flash attention, tok/s):
 
                           752 tokens         1000 tokens
     Qwen3 8B Q4_K_M    256.1 -> 267.3     245.4 -> 262.3
@@ -33,14 +42,37 @@ cache, flash attention, tok/s):
     2048-token batches unchanged (no padding); Qwen3.6 35B-A3B's tail batch
     unchanged within noise (its prompt time is in the expert GEMM, 118)
 
-Logits over 752-token batches (llama-perplexity -c 752 -b 752 -ub 752,
-Qwen3.5 9B) are byte-identical with and without the patch.
-test-backend-ops test -b ROCm0 -o MUL_MAT passes (1301/1301).
+Re-verified on an RX 590 with llama.cpp b12734, development builds of the
+B4 set without and with this patch (libggml-hip.so md5 73e5eb7369e2 /
+20cf490cd4a5) in image b2-ollama:b12734 (32e23e2b7e94), no desktop
+session, host load below 4. llama-bench as above, tok/s:
+
+                          752 tokens         1000 tokens    2048 tokens
+    Qwen3.5 4B Q5_K_M  363.5 -> 383.6     346.9 -> 355.9  327.7 -> 330.4
+    Qwen3.6 35B-A3B    199.9 -> 199.5     (-ncmoe 99)     269.5 -> 269.6
+
+test-backend-ops perf MUL_MAT, q4_K, ms per call without -> with the patch,
+mean of two alternating rounds (q5_K and q6_K: the same ratios within 0.03):
+
+    weight (rows x k)     752 columns        1000 columns
+    2560 x 2560          2.81 ->  2.72       3.62 ->  3.36
+    4096 x 4096          6.81 ->  6.28       9.00 ->  8.22
+    9216 x 2560          9.57 ->  8.84      12.37 -> 11.72
+    12288 x 4096        19.61 -> 18.26      25.85 -> 24.37
+    2560 x 9216          9.75 ->  9.76      12.67 -> 12.69
+    4096 x 12288        20.11 -> 19.73      26.37 -> 28.00
+    4096 x 14336        23.36 -> 29.32      30.68 -> 40.65
+
+Logits of 752- and 1000-token batches (llama-perplexity -c = -b = -ub, four
+chunks, Qwen3.5 4B) are byte-identical with and without the patch. MUL_MAT
+2804/2804 against the CPU backend and the full test-backend-ops run
+21004/21004 on image b4-ollama:b12734 (a7ad8e9d2ffd).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a5ff424ef..cc2da9371 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1512,11 +1512,23 @@
+@@ -2020,11 +2020,23 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          src1_ptr = src1_alloc.get();
      }
  
@@ -65,7 +97,7 @@ diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
          src1_ptr = src1_pad.get();
          s11 = ld;
      }
-@@ -1583,12 +1595,12 @@
+@@ -2091,12 +2103,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // apart. The product goes to padded columns and a 2D copy (0.65 ms) moves
      // it to dst.
      if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 && gcn4_to_fp32_ld != nullptr && ne11 > 1 &&

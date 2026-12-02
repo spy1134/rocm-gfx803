@@ -1,7 +1,7 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-117): MoE expert matmuls of prompt batches with Q4_K and Q6_K weights run
-as a grouped fp32 GEMM that dequantizes the weights on their way into
-shared memory, instead of mmq.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): MoE expert
+matmuls of prompt batches with Q4_K and Q6_K weights run as a grouped fp32
+GEMM that dequantizes the weights on their way into shared memory, instead
+of mmq.
 gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4).
 
 WHY
@@ -28,16 +28,17 @@ the same host test patch 100 uses for its gfx803 tile table.
 WHAT
 ----
 New mmid-f32.cuh; ggml_cuda_mul_mat_q tries ggml_cuda_mmid_f32 first for
-calls with expert ids.
-1. mm_ids_helper sorts the token slots by expert as before (forward map).
-   A one-block kernel turns its expert bounds into a tile list on the
-   device: one entry per expert and run of up to 64 tokens. The GEMM is
-   launched for the largest tile count the call can have, (slots +
-   experts*63)/64 times ne01/128 blocks, and blocks past the real count
-   exit at once. No host synchronization, so HIP graphs still capture the
-   call. Blocks go out by expert, then token tile, then row tile, so
-   concurrent blocks share an expert's weights and a token tile's
-   activations in L2.
+calls with expert ids and no fused gate (b12734 fuses the gate into mmq
+only on NVIDIA).
+1. mm_ids_helper sorts the token slots by expert as before (forward map)
+   and, with a tile width of 64, writes the tile list on the device: one
+   ggml_cuda_mm_id_tile_spec per expert and run of up to 64 tokens from
+   the start of the expert's slice, in (slots + 63)/64 + experts entries
+   of which the unused ones are empty. The GEMM is launched for all
+   entries times ne01/128 blocks, and the blocks of empty entries exit at
+   once. No host synchronization, so HIP graphs still capture the call.
+   Blocks go out by tile entry, then row tile, so concurrent blocks share
+   an expert's weights and a token tile's activations in L2.
 2. mmid_f32_gemm: a block of 4 waves computes 128 weight rows x 64 tokens
    of one expert, 32 K values per stage (one Q4_K sub-block, one Q6_K pair
    of 16-value scales). Two threads per row dequantize its 32 values
@@ -96,11 +97,24 @@ CPU-computed logits (llama-perplexity, 8 chunks of 512 tokens in
 patch and 0.01070 +- 0.00051 with mmq, PPL 13.350 and 13.384 (CPU
 13.355), same top token 95.64% and 95.29%.
 
+Re-verified on an RX 590 with llama.cpp b12734, development build on top of
+the B2 set, 106, 127 and 137 (libggml-hip.so md5 f469599cfad4) in image
+b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT_ID 1160/1160
+against the CPU backend, with 83 added cases (Qwen3.6 35B-A3B's and Gemma 4
+26B-A4B's expert shapes at 300-2048 tokens, last tiles of 1-64 tokens,
+broadcast activations) for Q4_K, Q6_K, Q5_0 and Q8_0. llama-bench, Qwen3.6
+35B-A3B Q4_K_M, -ncmoe 99, without -> with the patch: pp2048 in one
+2048-token batch 53.0 -> 259.8 tok/s, pp512 156.5 -> 169.2. Against CPU
+logits with every B4 patch (llama-perplexity, 2 chunks of 2048 tokens,
+512-token batches): mean KLD 0.005015, same top token 96.58% (without the
+B4 patches: 0.004888, 96.48%).
+
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 new file mode 100644
+index 000000000..404db0300
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmid-f32.cuh
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,381 @@
 +#pragma once
 +
 +// Grouped fp32 GEMM for MUL_MAT_ID prompt batches with Q4_K or Q6_K experts on
@@ -117,41 +131,6 @@ new file mode 100644
 +// filled wave of 16 tokens, so the dequantization, done once per tile, is
 +// spread over too few multiply-adds to beat mmq.
 +#define MMID_F32_MIN_AVG_TOKENS 16
-+
-+// One entry per (expert, run of up to bn tokens): x = expert, y = first row of
-+// the expert's slice in ids_src1/ids_dst, z = token count.
-+static __global__ void mmid_f32_tile_list(const int32_t * __restrict__ expert_bounds, const int n_experts, const int bn,
-+                                          int4 * __restrict__ tiles, int * __restrict__ n_tiles) {
-+    __shared__ int scan[256];
-+    int base = 0;
-+    for (int e0 = 0; e0 < n_experts; e0 += 256) {
-+        const int e = e0 + threadIdx.x;
-+        int b0 = 0;
-+        int n  = 0;
-+        if (e < n_experts) {
-+            b0 = expert_bounds[e];
-+            n  = expert_bounds[e + 1] - b0;
-+        }
-+        const int cnt = (n + bn - 1) / bn;
-+        scan[threadIdx.x] = cnt;
-+        __syncthreads();
-+        for (int off = 1; off < 256; off <<= 1) {
-+            const int v = threadIdx.x >= off ? scan[threadIdx.x - off] : 0;
-+            __syncthreads();
-+            scan[threadIdx.x] += v;
-+            __syncthreads();
-+        }
-+        const int start = base + scan[threadIdx.x] - cnt;
-+        for (int t = 0; t < cnt; ++t) {
-+            tiles[start + t] = make_int4(e, b0 + t*bn, min(bn, n - t*bn), 0);
-+        }
-+        base += scan[255];
-+        __syncthreads();
-+    }
-+    if (threadIdx.x == 0) {
-+        *n_tiles = base;
-+    }
-+}
 +
 +static __device__ __forceinline__ float mmid_f32_half(const uint32_t bits) {
 +    return (float) __builtin_bit_cast(_Float16, (uint16_t) bits);
@@ -290,7 +269,7 @@ new file mode 100644
 +        const char * __restrict__ x, const int64_t nb01, const int64_t nb02,
 +        const char * __restrict__ y, const int64_t nb11,
 +        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
-+        const int4 * __restrict__ tiles, const int * __restrict__ n_tiles,
++        const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
 +        float * __restrict__ dst, const int64_t s1, const int K, const int m_tiles) {
 +    constexpr int NW  = MMID_F32_NW;
 +    constexpr int BM  = MMID_F32_BM;
@@ -304,20 +283,20 @@ new file mode 100644
 +
 +    const int nt = blockIdx.x / m_tiles;
 +    const int mt = blockIdx.x - nt*m_tiles;
-+    if (nt >= *n_tiles) {
++    const ggml_cuda_mm_id_tile_spec tile = tiles[nt];
++    const int nj = tile.col_high - tile.col_low;
++    if (nj <= 0) {
 +        return;
 +    }
-+    const int4 tile = tiles[nt];
-+    const int  nj   = tile.z;
 +
 +    const int tid  = threadIdx.x;
 +    const int row  = tid % BM;
 +    const int part = tid / BM;
 +    const int tok  = tid % BN;
 +    const int kg   = tid / BN;
-+    const char * xr = x + tile.x*nb02 + (int64_t) (mt*BM + row)*nb01;
++    const char * xr = x + tile.expert*nb02 + (int64_t) (mt*BM + row)*nb01;
 +    // Columns past nj read a valid row; their outputs are never stored.
-+    const float * yr = (const float *) (y + (int64_t) ids_src1[tile.y + min(tok, nj - 1)]*nb11) + 8*kg;
++    const float * yr = (const float *) (y + (int64_t) ids_src1[tile.col_low + min(tok, nj - 1)]*nb11) + 8*kg;
 +
 +    const int ngroups = nj <= 16 ? 1 : nj <= 32 ? 2 : 4;
 +    const int ns      = NW/ngroups;
@@ -442,7 +421,7 @@ new file mode 100644
 +    for (int j = 0; j < 4; ++j) {
 +        const int t = 16*tg + 4*tc + j;
 +        if (t < nj) {
-+            float * d = dst + (int64_t) ids_dst[tile.y + t]*s1 + mt*BM;
++            float * d = dst + (int64_t) ids_dst[tile.col_low + t]*s1 + mt*BM;
 +            *(float4 *) (d +      4*tr) = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
 +            *(float4 *) (d + 64 + 4*tr) = make_float4(acc[4][j], acc[5][j], acc[6][j], acc[7][j]);
 +        }
@@ -482,28 +461,25 @@ new file mode 100644
 +
 +    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
 +    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
-+    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
 +
-+    const int     bn        = 16*MMID_F32_NW;
-+    const int64_t max_tiles = (ne_get_rows + ne02*(bn - 1))/bn;
-+    ggml_cuda_pool_alloc<int4> tiles(ctx.pool(), max_tiles);
-+    ggml_cuda_pool_alloc<int>  n_tiles(ctx.pool(), 1);
++    // mm_ids_helper cuts each expert's slice into runs of bn tokens from its
++    // start and writes one tile_spec per run, plus empty entries, ntj in all.
++    const int     bn  = 16*MMID_F32_NW;
++    const int64_t ntj = (ne_get_rows + bn - 1)/bn + ne02;
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
 +
 +    {
 +        const int si1  = ids->nb[1] / ggml_element_size(ids);
 +        const int sis1 = nb12 / nb11;
-+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-+            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ false, stream);
++        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tiles.get(),
++            ne02, ne12, n_expert_used, ne11, bn, si1, sis1, /*write_inverse =*/ false, stream);
 +        CUDA_CHECK(cudaGetLastError());
 +    }
 +
-+    mmid_f32_tile_list<<<1, 256, 0, stream>>>(expert_bounds.get(), ne02, bn, tiles.get(), n_tiles.get());
-+    CUDA_CHECK(cudaGetLastError());
-+
-+    // The tile count exists only on the device; launching for the largest
-+    // possible count, with surplus blocks exiting at once, avoids a host sync.
++    // The tile count exists only on the device; launching for every entry,
++    // with the blocks of empty ones exiting at once, avoids a host sync.
 +    const int     m_tiles  = ne01 / MMID_F32_BM;
-+    const int64_t n_blocks = max_tiles*m_tiles;
++    const int64_t n_blocks = ntj*m_tiles;
 +    GGML_ASSERT(n_blocks < INT_MAX);
 +
 +    const char * x = (const char *) src0->data;
@@ -512,15 +488,16 @@ new file mode 100644
 +    const int64_t s1 = nb1 / sizeof(float);
 +    if (src0->type == GGML_TYPE_Q4_K) {
 +        mmid_f32_gemm<GGML_TYPE_Q4_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
-+            ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
++            ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles);
 +    } else {
 +        mmid_f32_gemm<GGML_TYPE_Q6_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
-+            ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
++            ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles);
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +    return true;
 +}
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index c9bcbc2aa..d5ab0f73a 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -2,6 +2,7 @@
@@ -531,11 +508,11 @@ diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
  
  #include <cstdint>
  
-@@ -228,6 +229,10 @@
+@@ -311,6 +312,10 @@ void ggml_cuda_mul_mat_q(
          return;
      }
  
-+    if (ggml_cuda_mmid_f32(ctx, src0, src1, ids, dst)) {
++    if (!fusion && ggml_cuda_mmid_f32(ctx, src0, src1, ids, dst)) {
 +        return;
 +    }
 +
