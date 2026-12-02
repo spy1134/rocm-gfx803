@@ -30,6 +30,12 @@ Nothing is computed differently: the same copies and kernels run in the
 same order on the device stream.
 
 NOT YET RE-VERIFIED ON REAL HARDWARE
+
+Measured on b12734 (RX 590, image b3-ollama:b12734 f193b22cb8e8, patch 140's
+list cache with CPU share 1, llama-server, six greedy prompts, one run each):
+generation 24.42 against 24.33 tok/s without the event (Gemma 4 26B-A4B),
+26.79 against 26.75 (Qwen3.6 35B-A3B), the same text with and without. The
+gain measured on b11232 (+5-8%) does not show here.
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp

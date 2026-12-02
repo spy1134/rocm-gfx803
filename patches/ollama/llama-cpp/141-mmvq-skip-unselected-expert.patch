@@ -22,7 +22,17 @@ the same test. The shared-expert row of the fused shared-expert launch
 MUL_MAT_ID paths are unchanged; patch 140 sends ids of -1 to the device
 only in one-token batches, which take mul_mat_vec_q for quantized experts.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED ON REAL HARDWARE (RX 590, image b3-ollama:b12734 f193b22cb8e8,
+llama.cpp b12734):
+- test-backend-ops -o MUL_MAT_ID -b ROCm0 with the cases that carry ids of
+  -1 enabled on ROCm0 (up to 4 tokens, every MUL_MAT_ID of the case
+  quantized) and 48 added cases at the expert shapes of Gemma 4 26B-A4B and
+  Qwen3.6 35B-A3B (128 experts, 8 used, 1-4 tokens; q4_0, q4_K, q5_0, q5_K,
+  q6_K, q8_0): 1178/1178 passed, 101 of them with ids of -1, no GPU
+  message. Without this patch the same cases give NaN rows where an id is
+  -1, and a VM fault (read from TC6) when the memory before the expert
+  tensor is unmapped.
+- test-backend-ops, every op: 21004/21004.
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu

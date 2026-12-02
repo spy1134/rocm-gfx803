@@ -62,7 +62,29 @@ The CPU and the GPU quantize an expert's input differently (q8_K, q8_1),
 so a cached expert's output differs slightly from the CPU's, as it does for
 experts in resident layers.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED ON REAL HARDWARE (RX 590, image b3-ollama:b12734 f193b22cb8e8,
+llama.cpp b12734, no desktop session):
+- llama-perplexity at -ub 1 (every token a one-token decode) against CPU
+  logits, list cache sized by the fit: Gemma 4 26B-A4B mean KLD 0.010896 ±
+  0.001111 (b11232 with its hot experts: 0.010364 ± 0.001011; b12734 with
+  the fit's whole layers: 0.011815 ± 0.001338), Qwen3.6 35B-A3B 0.005204 ±
+  0.000186 (0.005694 ± 0.000270; 0.005053 ± 0.000170).
+- llama-server, Ollama's arguments for each model, cache sized by the fit
+  with 768 MiB of headroom, six greedy prompts of 256 tokens, two 2k and two
+  8k prompts, two server starts: generation 25.13 tok/s against 20.66 with
+  the fit's whole layers (Gemma 4, 4,116 MiB cache), 27.08 against 24.60
+  (Qwen3.6 35B, 4,894 MiB); after 8k prompts 19.5 against 16.0 and 26.3
+  against 22.9; prompt reading unchanged. Texts identical between the two
+  starts, coherent. At 512 MiB of headroom the card reached 8,167-8,175 MiB
+  of 8,192 during long prompts: the fit does not count the HIP runtime's
+  own memory and the kernels' scratch.
+- The same one-token setting without the fixed tables (upstream's plan per
+  lookup, the list loaded): 22.33 against 22.56 tok/s (Gemma 4) and 24.83
+  against 25.90 (Qwen3.6 35B) at the same cache size, and 5.4 GB uploaded per
+  Gemma 4 run in 9-32-token batches, evicting listed experts.
+The full-batch path (experts copied, cached ones taken from the cache) gave
+the fit's logits to the last digit in a development build of the same cache
+code; it was not repeated with this image.
 diff --git a/common/arg.cpp b/common/arg.cpp
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
