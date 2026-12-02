@@ -13,8 +13,7 @@ the GPU and its other experts on the CPU, and passes the GPU the ids of the
 experts it does not hold as -1; without this patch those blocks read memory
 before the expert tensor and write garbage rows into a sum that needs zeros.
 llama.cpp's own MoE cache avoids -1 on the device by pointing misses at
-all-zero slots, which costs a full matrix-vector product per miss on zero
-weights.
+all-zero slots, so the device multiplies zero weights for every miss.
 
 With this patch a block whose expert is -1 writes its rows as zeros and
 returns before it reads any weights. mul_mat_vec_q_moe (2 to 8 tokens) gets
