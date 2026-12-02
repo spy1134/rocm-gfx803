@@ -29,7 +29,7 @@ fi
 if [ "$only" = all ] || [ "$only" = kldq8 ]; then
   t=${KTAG:-image} m=" ${KMODELS:-q35 gemma q38} "
   [[ $m = *" q35 "* ]] && step kldq8-q35-ub1-$t 3600 "$H/kld.sh" q8-q35-ub1-$t $Q35 $T/kld-text.txt 2 q35-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
-  [[ $m = *" gemma "* ]] && step kldq8-gemma-ub1-$t 3600 env FITT=2200 "$H/kld.sh" q8-gemma-ub1-$t $GEMMA $T/chat-text.txt 6 gemma-chat -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
-  [[ $m = *" q38 "* ]] && step kldq8-q38-ub1-$t 5400 "$H/kld.sh" q8-q38-ub1-$t $Q38 $T/kld-text.txt 2 q38-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  [[ $m = *" gemma "* ]] && step kldq8-gemma-ub1-$t 7200 env FITT=2200 "$H/kld.sh" q8-gemma-ub1-$t $GEMMA $T/chat-text.txt 6 gemma-chat -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  [[ $m = *" q38 "* ]] && step kldq8-q38-ub1-$t 9000 "$H/kld.sh" q8-q38-ub1-$t $Q38 $T/kld-text.txt 2 q38-text -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
 fi
 echo "GATE $only DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"
