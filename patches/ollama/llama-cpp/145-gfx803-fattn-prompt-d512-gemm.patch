@@ -97,6 +97,11 @@ queries, ms per layer, unpatched -> patched:
     K/V length        2048          8192          16384
                   165.1 -> 17.0  646.7 -> 61.5  1275 -> 130
 
+Gemma 4 26B-A4B through llama-server with Ollama 0.40.19's arguments for the
+64k tag, no desktop session, prompt tok/s at ~2,000 / ~8,000 tokens: 25.1 /
+23.3 unpatched -> 28.5 / 28.5 with every B5 patch. Prompt reading on b12734 is
+still bound by the quantized matrix multiplication that patch 100 speeds up.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644
 index 0000000..bfbcb3b

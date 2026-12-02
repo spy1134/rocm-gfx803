@@ -124,7 +124,7 @@ On b12734, test-backend-ops perf, f16 K/V, ms per call, unpatched -> patched:
     head size 80, GQA 4:  213.9 -> 13.2
 
 Qwen3.5 4B + its vision projector (head size 64 in the encoder),
-llama-server, a 1920x1080 image (2065 prompt tokens): prompt 35.7 -> 12.8 s,
+llama-server, a 1920x1080 image (2065 prompt tokens): prompt 35.8 -> 12.7 s,
 the same description of the picture.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
