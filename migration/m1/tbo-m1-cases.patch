@@ -1,0 +1,196 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d0deb9109..9a50b4b8b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -212,6 +212,16 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
+         }
+     }
+ 
++    // TBO_MASKED_ROWS=N (measurement only): every N-th query row has all of its keys masked
++    if (const char * e = getenv("TBO_MASKED_ROWS")) {
++        const int64_t n = atoi(e);
++        for (int64_t r = 0; n > 0 && r < (int64_t) ne1*ne2*ne3; r += n) {
++            for (int64_t i0 = 0; i0 < ne0; i0++) {
++                data_f32[r*ne0 + i0] = -INFINITY;
++            }
++        }
++    }
++
+     ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), ne0*ne1*ne2*ne3);
+ 
+     ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+@@ -1229,6 +1239,22 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf)
+     if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0) {
+         return false;
+     }
++    // B3 measurement only, not for a patch: the quantized matrix-vector kernels (up to 4 tokens) skip ids of -1
++    if (getenv("B3_SKIP_IDS_MMVQ") != nullptr) {
++        bool all_mmvq = true;
++        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
++            const ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_ADD_ID) {
++                all_mmvq = false;
++            }
++            if (node->op == GGML_OP_MUL_MAT_ID && (!ggml_is_quantized(node->src[0]->type) || node->src[2]->ne[1] > 4)) {
++                all_mmvq = false;
++            }
++        }
++        if (all_mmvq) {
++            return false;
++        }
++    }
+     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+         const ggml_tensor * node = ggml_graph_node(gf, i);
+         if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
+@@ -12847,6 +12873,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // B3 measurement only, not for a patch: skipped ids at the expert shapes of Gemma 4 and Qwen3.6 35B, 1-4 tokens
++    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
++        const int64_t k = (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0) ? 704 : 512;
++        for (int n : {1, 2, 3, 4}) {
++            for (bool broadcast : {false, true}) {
++                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 128, 8, broadcast, 72, n, k, 0, false, true));
++            }
++        }
++    }
++
+     // Both experts receive every token
+     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
+         for (int n : {64, 65}) {
+@@ -15154,6 +15190,119 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
+     return n_fail == 0;
+ }
+ 
++// Extra FLASH_ATTN_EXT cases for the gfx803 attention kernels (migration phase B5, dev builds only).
++// GGML_TBO_GCN4=eval adds correctness cases to the normal list; GGML_TBO_GCN4=perf replaces the perf list.
++static void gcn4_fattn_extra_eval(std::vector<std::unique_ptr<test_case>> & tc) {
++    const ggml_type q8 = GGML_TYPE_Q8_0, f16 = GGML_TYPE_F16;
++    // one-token decode with a q8_0 cache (102, 144)
++    for (int hs : {64, 128, 256, 512}) {
++        for (int nh : {1, 2, 4}) {
++            for (int nr2 : {2, 3, 4, 6, 7, 8, 16}) {
++                // b12734 selects the tile kernel for these and then finds no tile for them (fattn-tile.cuh:1322)
++                if (hs == 512 && nr2 % 2 != 0) continue;
++                for (int kv : {256, 512, 1024, 4096}) {
++                    for (bool sinks : {false, true}) {
++                        tc.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, 1, true, sinks, 0, 0, GGML_PREC_F32, q8, q8));
++                    }
++                }
++                tc.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 2}, 512, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++            }
++        }
++    }
++    // prompt batches (129, 130, 131, 136)
++    for (int hs : {40, 64, 72, 80, 96, 128, 256}) {
++        for (int nr2 : {1, 2, 4, 7}) {
++            for (int kv : {113, 512, 1000}) {
++                for (int nb : {8, 24, 47, 64, 97, 129, 512}) {
++                    for (bool mask : {true, false}) {
++                        tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, mask, false, 0, 0, GGML_PREC_F32, f16, f16));
++                    }
++                }
++            }
++            tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, 4096, 64,  true, false, 0, 0, GGML_PREC_F32, q8, q8));
++            tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++        }
++        for (int nr2 : {1, 4}) {
++            for (int nb : {64, 129}) {
++                tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 2}, 512, nb, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++                tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 2}, 113, nb, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++            }
++            tc.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++        }
++    }
++    // a mask with a head dimension (ne32 = 2), broadcast over the query heads and sequences
++    for (int hs : {64, 128, 256}) {
++        for (int nr2 : {1, 3, 4}) {
++            tc.emplace_back(new test_flash_attn_ext_mask_bcast(hs, hs, 4, {nr2, 2}, 512, 129, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++        }
++    }
++    // head size 512 prompt batches (145)
++    for (int nr2 : {2, 8}) {
++        for (int kv : {256, 1024, 4096}) {
++            for (int nb : {2, 33, 512}) {
++                for (ggml_type t : {f16, q8}) {
++                    tc.emplace_back(new test_flash_attn_ext(512, 512, 2, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t));
++                }
++            }
++        }
++        tc.emplace_back(new test_flash_attn_ext(512, 512, 2, {nr2, 2}, 1024, 64, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    }
++}
++
++static void gcn4_fattn_extra_perf(std::vector<std::unique_ptr<test_case>> & tc) {
++    const ggml_type q8 = GGML_TYPE_Q8_0, f16 = GGML_TYPE_F16;
++    // 102: decode, Qwen3 shape (8 K/V heads x 4) and Qwen2.5 shape (4 x 7), head size 128
++    for (int kv : {256, 1024, 4096, 8192}) {
++        tc.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++        tc.emplace_back(new test_flash_attn_ext(128, 128, 4, {7, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    }
++    // 102 at the shapes of the baseline models: Qwen3.6 35B / Qwen3.8 27B (head 256, 2 x 8 and 4 x 6), Gemma 4 sliding (8 x 2)
++    for (int kv : {1024, 8192, 32768}) {
++        tc.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++        tc.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    }
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 8, {2, 1}, 1536, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    // 144: decode at head size 512, Gemma 4 global (2 x 8)
++    for (int kv : {512, 2048, 8192, 32768}) {
++        tc.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    }
++    // 129: vision encoder shapes, 16 heads, no mask; 8 K/V heads with mask
++    for (int hs : {40, 64, 72, 80}) {
++        tc.emplace_back(new test_flash_attn_ext(hs, hs, 16, {1, 1}, 1024, 1024, false, false, 0, 0, GGML_PREC_F32, f16, f16));
++        tc.emplace_back(new test_flash_attn_ext(hs, hs, 16, {1, 1}, 8160, 8160, false, false, 0, 0, GGML_PREC_F32, f16, f16));
++    }
++    tc.emplace_back(new test_flash_attn_ext(64, 64, 8, {1, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(72, 72, 8, {1, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(80, 80, 8, {4, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    // 130: head size 128, Qwen3 8B (8 x 4) and Coder 7B (4 x 7)
++    for (int kv : {4096, 16384}) {
++        for (int nb : {512, 2048}) {
++            if (kv == 4096 && nb == 2048) continue;
++            tc.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++            tc.emplace_back(new test_flash_attn_ext(128, 128, 4, {7, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++        }
++    }
++    // 131: head size 256, Qwen3.6 35B (2 x 8) and Qwen3.5 9B (4 x 4); 136: head-order cases
++    for (int kv : {512, 4096, 16384}) {
++        tc.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    }
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 16384, 2048, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 16384, 512, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 16384, 2048, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    tc.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 512, 2048, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096, 4096, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 10000, 512, true, false, 0, 0, GGML_PREC_F32, f16, f16));
++    // Gemma 4 sliding layers in a prompt batch (8 x 2, head 256, q8_0)
++    tc.emplace_back(new test_flash_attn_ext(256, 256, 8, {2, 1}, 1536, 512, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    // 145: prompt at head size 512, Gemma 4 global (2 x 8, q8_0)
++    for (int kv : {2048, 8192, 16384}) {
++        tc.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, q8, q8));
++    }
++}
++
+ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
+@@ -15168,6 +15317,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+             test_cases = make_test_cases_perf();
+             break;
+         }
++        const char * gcn4 = getenv("GGML_TBO_GCN4");
++        if (gcn4 && std::string(gcn4) == "eval" && mode != MODE_PERF) {
++            gcn4_fattn_extra_eval(test_cases);
++        }
++        if (gcn4 && std::string(gcn4) == "perf" && mode == MODE_PERF) {
++            test_cases.clear();
++            gcn4_fattn_extra_perf(test_cases);
++        }
+     } else {
+         test_cases = make_test_cases_from_file(test_file_path);
+     }
