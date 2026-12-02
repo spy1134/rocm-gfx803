@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 # ComfyUI and sd-scripts (SD1.5 LoRA training) on the rocm-gfx803 base image.
 # Build the base first, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-r1 -f Dockerfile .
-#   docker build -t rocm-gfx803-comfyui:rocm10.2-r1 -f Dockerfile-ComfyUI --build-context tools=tools .
+#   docker build -t rocm-gfx803:rocm10.2-r2 -f Dockerfile .
+#   docker build -t rocm-gfx803-comfyui:rocm10.2-r2 -f Dockerfile-ComfyUI --build-context tools=tools .
 # Python packages go into the base image's /opt/venv under its pip
 # constraints, so a requirement that would replace the gfx803 torch,
 # torchvision or torchaudio fails the build instead.
-FROM rocm-gfx803:rocm10.2-r1
+FROM rocm-gfx803:rocm10.2-r2
 
 # None of these projects has release branches to pin to, so each is pinned to the
 # exact commit this image was last built and verified with on gfx803. Override a
