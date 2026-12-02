@@ -204,7 +204,19 @@ done
 # The remat and fattn probes are already optimized IR; only the code
 # generator runs on them.
 "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$REMAT" -o "$WORK/remat.s"
-"$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$FATTN" -o "$WORK/fattn.s"
+# 0008 is opt-in: the probe is compiled with its option on, and without the
+# option, which must give the code of the option switched off. A compiler
+# without the patch rejects the option.
+fattn_cc() { "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O3 -Xclang -disable-llvm-optzns -Wno-override-module -S "$FATTN" "$@"; }
+fattn_cc -o "$WORK/fattn.s"
+if fattn_cc -mllvm -amdgpu-sched-spill-area-revert=1 -o "$WORK/fattn-on.s" 2> "$WORK/fattn-on.err"; then
+    fattn_cc -mllvm -amdgpu-sched-spill-area-revert=0 -o "$WORK/fattn-off.s"
+elif grep -q -- 'Unknown command line argument .-amdgpu-sched-spill-area-revert=1' "$WORK/fattn-on.err"; then
+    rm -f "$WORK/fattn-on.s"
+else
+    cat "$WORK/fattn-on.err" >&2
+    exit 1
+fi
 
 fn() { sed -n "/^$1:/,/^\.Lfunc_end/p" "$2"; }
 
@@ -281,14 +293,26 @@ r7=$(awk '
 ' "$WORK/remat.s")
 
 # 0008: where both orders of the main-loop region exceed the 128 VGPRs, the
-# scheduler keeps the one that spills less: 1,654 scratch loads and stores
-# with the patch, 3,991 without. The bounds leave room for small changes in
-# unrelated code generation.
-r8=$(awk '
-    /^; NumVgprs: / { v = $3 }
-    /^[ \t]+buffer_(load|store)_dword/ { n++ }
-    END { if (v != 128) print "unknown"; else if (n > 0 && n < 2500) print "fixed"; else if (n > 3500) print "stock"; else print "unknown" }
-' "$WORK/fattn.s")
+# option makes the scheduler keep the one that spills less: 1,654 scratch
+# loads and stores with the patch, 3,991 without. The bounds leave room for
+# small changes in unrelated code generation. "default-on" is a compiler whose
+# code without the option is not the code with the option off.
+spills() {
+    awk '
+        /^; NumVgprs: / { v = $3 }
+        /^[ \t]+buffer_(load|store)_dword/ { n++ }
+        END { if (v != 128) print "unknown"; else if (n > 0 && n < 2500) print "fixed"; else if (n > 3500) print "stock"; else print "unknown" }
+    ' "$1"
+}
+if [ ! -f "$WORK/fattn-on.s" ]; then
+    r8=$(spills "$WORK/fattn.s")
+elif ! cmp -s "$WORK/fattn.s" "$WORK/fattn-off.s"; then
+    r8=default-on
+elif [ "$(spills "$WORK/fattn-on.s")" = fixed ] && [ "$(spills "$WORK/fattn-off.s")" = stock ]; then
+    r8=fixed
+else
+    r8=unknown
+fi
 
 # 0009: the four truncations stay scalar on gfx8.
 if grep -q -E '= trunc <[0-9]+ x i32> .* to <[0-9]+ x i16>' "$WORK/h16slp.opt.ll"; then

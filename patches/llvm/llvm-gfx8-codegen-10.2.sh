@@ -70,6 +70,10 @@ grep -q 'return GCNSchedStage::shouldRevertScheduling(WavesAfter) ||' "$SCHED" \
 grep -q '"amdgpu-sched-spill-area-revert"' "$SCHED" && grep -q 'VGPRExcessAfter > VGPRExcessBefore' "$SCHED" \
     && grep -q 'uint64_t VGPRExcessBefore = 0;' "$SCHEDH" \
     || { echo "FATAL: scheduler summed-excess patch did not apply" >&2; exit 1; }
+# The rule is opt-in: on by default it makes Tensile's, rocSOLVER's and ATen's
+# kernels spill more (see the patch header).
+grep -A 4 '"amdgpu-sched-spill-area-revert"' "$SCHED" | grep -q 'cl::init(false)' \
+    || { echo "FATAL: -amdgpu-sched-spill-area-revert is not off by default in $SCHED" >&2; exit 1; }
 grep -q '"amdgpu-gfx8-half-cast-cost"' "$TTI" && grep -q 'GFX8HalfCastCost && !ST->hasVOP3PInsts()' "$TTI" \
     || { echo "FATAL: gfx8 half-cast cost patch did not apply to $TTI" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP, scheduler remat-revert, scheduler summed-excess and gfx8 half-cast cost patches applied"
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP, scheduler remat-revert, scheduler summed-excess (opt-in) and gfx8 half-cast cost patches applied"
