@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 144; needs the base image's gfx803 SGEMM shim, since stock rocBLAS fp32
 GEMMs are wrong on gfx803): prompt attention at head size 512 as two fp32
 GEMMs with an exact softmax.
@@ -40,10 +40,11 @@ a 32k context 1036 -> 1068 MiB.
 
 ggml_cuda_flash_attn_ext() takes this path in the tile branch, after 144's
 decode kernel, for gfx803, head size 512, two or more query tokens, f32 Q, an
-f16 mask or none, no sinks, no ALiBi and no logit softcap, and K/V types with
+f16 mask without a head dimension or none, K/V read in order (no kv_rows
+list), no sinks, no ALiBi and no logit softcap, and K/V types with
 an fp32 converter. Every other case keeps its kernel.
 
-Result on an RX 590, 512-token batch, one layer (q8_0 K/V, GQA 8):
+Result on an RX 590 on b11232, 512-token batch, one layer (q8_0 K/V, GQA 8):
 
     K/V length        2048     8192    16384
     tile kernel        214      851     1711 ms
@@ -61,7 +62,7 @@ llama-server, q8_0 KV cache, prompt tok/s:
 
 Generation is unchanged (one query token takes 144's kernel).
 
-VERIFIED ON REAL HARDWARE (RX 590), in the image built with this patch:
+Measured on b11232, in the image built with this patch:
 - test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT: all 622 q8_0 cases pass.
 - test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT -p hsk=512: 178/178
   pass against the CPU backend, among them 49 multi-token cases on this
@@ -80,46 +81,33 @@ VERIFIED ON REAL HARDWARE (RX 590), in the image built with this patch:
   prompts, 300 greedy tokens against the image before 144: the same text
   for all eight, generation 40.21 / 40.13 tok/s, prompts 314-320 tok/s in
   both. No GPU fault.
-diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 4336227..b09f356 100644
---- a/ggml/src/ggml-cuda/fattn.cu
-+++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -4,6 +4,7 @@
- #include "fattn-tile.cuh"
- #include "fattn-vec.cuh"
- #include "fattn-gcn4-decode.cuh"
-+#include "fattn-gcn4-gemm.cuh"
- #include "fattn-gcn4-prompt.cuh"
- #include "fattn.cuh"
- 
-@@ -733,6 +734,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
- 
-     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
- 
-+    if (kernel == BEST_FATTN_KERNEL_TILE && ggml_cuda_flash_attn_ext_gcn4_gemm_applies(device, dst)) {
-+        return GGML_PAD(ggml_nbytes(dst), 128) + fattn_gcn4_gemm_get_layout(dst).size;
-+    }
-+
-     bool need_f16_K = false;
-     bool need_f16_V = false;
- 
-@@ -768,6 +773,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
-             if (ggml_cuda_flash_attn_ext_gcn4_decode(ctx, dst)) {
-                 break;
-             }
-+            if (ggml_cuda_flash_attn_ext_gcn4_gemm_applies(ctx.device, dst)) {
-+                ggml_cuda_flash_attn_ext_gcn4_gemm(ctx, dst);
-+                break;
-+            }
-             if (!ggml_cuda_flash_attn_ext_gcn4_prompt(ctx, dst)) {
-                 ggml_cuda_flash_attn_ext_tile(ctx, dst);
-             }
+
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, 2 K/V heads x 8 query heads, q8_0, 512
+queries, ms per layer, unpatched -> patched:
+
+    K/V length        2048          8192          16384
+                  165.1 -> 17.0  646.7 -> 61.5  1275 -> 130
+
+Gemma 4 26B-A4B through llama-server with Ollama 0.40.19's arguments for the
+64k tag, no desktop session, prompt tok/s at ~2,000 / ~8,000 tokens: 25.1 /
+23.3 unpatched -> 28.5 / 28.5 with every B5 patch. Prompt reading on b12734 is
+still bound by the quantized matrix multiplication that patch 100 speeds up.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644
-index 0000000..e6ff2f2
+index 0000000..bfbcb3b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,214 @@
 +#include "common.cuh"
 +#include "convert.cuh"
 +
@@ -249,7 +237,8 @@ index 0000000..e6ff2f2
 +    if (Q->ne[2] % K->ne[2] != 0 || K->ne[2] != V->ne[2] || K->ne[3] != V->ne[3] || Q->ne[3] % K->ne[3] != 0) {
 +        return false;
 +    }
-+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1)) {
++    // K/V rows are read in order, and one mask row serves every query head.
++    if (dst->src[5] || (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1))) {
 +        return false;
 +    }
 +    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
@@ -333,3 +322,37 @@ index 0000000..e6ff2f2
 +        }
 +    }
 +}
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 64aa57c..01e6b63 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn-gcn4-decode.cuh"
++#include "fattn-gcn4-gemm.cuh"
+ #include "fattn-gcn4-prompt.cuh"
+ #include "fattn.cuh"
+ 
+@@ -800,6 +801,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+ 
++    if (kernel == BEST_FATTN_KERNEL_TILE && ggml_cuda_flash_attn_ext_gcn4_gemm_applies(device, dst)) {
++        return GGML_PAD(ggml_nbytes(dst), 128) + fattn_gcn4_gemm_get_layout(dst).size;
++    }
++
+     bool need_f16_K = false;
+     bool need_f16_V = false;
+ 
+@@ -835,6 +840,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             if (ggml_cuda_flash_attn_ext_gcn4_decode(ctx, dst)) {
+                 break;
+             }
++            if (ggml_cuda_flash_attn_ext_gcn4_gemm_applies(ctx.device, dst)) {
++                ggml_cuda_flash_attn_ext_gcn4_gemm(ctx, dst);
++                break;
++            }
+             if (!ggml_cuda_flash_attn_ext_gcn4_prompt(ctx, dst)) {
+                 ggml_cuda_flash_attn_ext_tile(ctx, dst);
+             }

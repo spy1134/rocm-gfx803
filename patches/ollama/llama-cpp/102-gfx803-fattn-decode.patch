@@ -1,27 +1,28 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): a gfx803 kernel
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a gfx803 kernel
 for token generation with a q8_0 KV cache and grouped-query attention.
 
 WHY
 ---
 On gfx803, token generation with a q8_0 KV cache slows down as the context
 grows, much more than the extra K/V traffic explains. Qwen3 8B Q4_K_M on an
-RX 590, llama-bench tg64: 27.9 tok/s on an empty context, 23.7 tok/s 4096
-tokens deep, 20.9 tok/s 8192 deep. With an f16 KV cache, twice the bytes, it
-runs 24.0 tok/s 8192 deep.
+RX 590 (b11232), llama-bench tg64: 27.9 tok/s on an empty context, 23.7 tok/s
+4096 tokens deep, 20.9 tok/s 8192 deep. With an f16 KV cache, twice the
+bytes, it ran 24.0 tok/s 8192 deep.
 
 Generation (one query token) with a quantized KV cache runs the vec kernel
-(fattn-vec.cuh). On gfx803 its q8_0 instance needs 229 VGPRs, so a SIMD holds
-one of its waves and nothing hides the latency of its K/V loads. At 8192
-tokens one layer of Qwen3 takes 286 us (test-backend-ops perf, 8 K/V heads x
-4 query heads, head size 128), which moves K/V at about 60 GB/s of the card's
-256 GB/s. Time follows the number of query heads, not the bytes: Qwen2.5-
-Coder's shape (4 K/V heads x 7 query heads, half the K/V bytes) takes 280 us.
-The vec kernel reads each K/V head once per query head of its group.
+(fattn-vec.cuh). On gfx803 its q8_0 instances need more than 128 VGPRs (b12734:
+176 at head size 128, 222 at 256), so a SIMD holds one of its waves and nothing
+hides the latency of its K/V loads. At 8192 tokens one layer of Qwen3 took
+286 us (test-backend-ops perf, 8 K/V heads x 4 query heads, head size 128),
+which moves K/V at about 60 GB/s of the card's 256 GB/s. Time follows the
+number of query heads, not the bytes: Qwen2.5-Coder's shape (4 K/V heads x 7
+query heads, half the K/V bytes) took 280 us. The vec kernel reads each K/V
+head once per query head of its group.
 
 The vec kernel does not fit gfx803 with less: capping it at 128 VGPRs spills
 157 VGPRs and runs 6x slower. Letting each block serve the 4 query heads of
-a group (sharing every K/V load) spills too, 26 VGPRs at 4 heads and 85 at 8,
-and runs slower than the original.
+a group (sharing every K/V load) spills too, and runs slower than the
+original.
 
 WHAT
 ----
@@ -41,57 +42,75 @@ that few registers stay live:
   - The four warps of a block each take 64 rows of a 256-row slice and are
     combined in shared memory at the end; blocks split the KV length and
     are combined by launch_fattn's usual flash_attn_combine_results.
+  - The row maxima and sums reduce over the wave with plain ds_bpermute
+    shuffles. ggml's warp_reduce_max/sum go through HIP's *_sync shuffles,
+    which wrap every shuffle in a loop that checks the lane mask; inside
+    this kernel's unrolled K/V loop that made the compiler keep far more
+    values live: 256 VGPRs plus 65 spilled at head size 128 with 2 heads per
+    block, 2,023 spilled at head size 256 with 8.
 
-The D=128 kernels use 66 / 86 / 104 VGPRs at ncols2 = 2 / 4 / 8, with no
-spills. Wider groups read K/V fewer times but give fewer, longer blocks, so
-the host picks ncols2 = 8 from 128 blocks, 4 from 32 blocks, else 2 (block
-counts measured on the RX 590, 36 CUs). Per layer, test-backend-ops perf:
-
-    K/V length            256    1024    4096    8192
-    Qwen3 shape, vec      27.2   57.6    169     287 us
-    Qwen3 shape, new      22.9   40.0    92.6    148 us
-    Qwen2.5 shape, vec    27.3   58.7    139     280 us
-    Qwen2.5 shape, new    22.9   37.1    77.1    137 us
+The D=128 kernels use 65 / 85 / 104 VGPRs at ncols2 = 2 / 4 / 8, with no
+spills (D=64: 59 / 69 / 92; D=256: 71 / 125 / 191). Wider groups read K/V
+fewer times but give fewer, longer blocks, so the host picks ncols2 = 8 from
+128 blocks, 4 from 32 blocks, else 2 (block counts measured on the RX 590,
+36 CUs).
 
 ggml_cuda_flash_attn_ext() tries the new kernel first wherever the kernel
 selection picks the vec kernel. It applies only on gfx803 (cc ==
 GGML_CUDA_CC_GCN4) for one query token, q8_0 K and V of head size 64, 128 or
-256, GQA ratio 2 or more, a mask, no ALiBi and no logit softcap, a KV length
-that is a multiple of 256, and dword-aligned K rows; everything else goes to
-the vec kernel as before. Its device code is compiled for GCN4 only.
+256, GQA ratio 2 or more, a mask without a head dimension, K/V read in order
+(no kv_rows list), no ALiBi and no logit softcap, a KV length that is a
+multiple of 256, and dword-aligned K rows; everything else goes to the vec
+kernel as before. Its device code is compiled for GCN4 only.
 
-Result on an RX 590, llama-bench, flash attention on, q8_0 KV cache, tg64 at
-depth 0 / 4096 / 8192 tokens:
+Result on an RX 590 (b11232), llama-bench, flash attention on, q8_0 KV cache,
+tg64 at depth 0 / 4096 / 8192 tokens:
 
     Qwen3 8B Q4_K_M           27.9 / 23.7 / 20.9  ->  28.1 / 26.0 / 24.4 tok/s
     Qwen2.5-Coder 7B Q4_K_M   30.1 / 27.1 / 24.8  ->  30.3 / 28.8 / 27.2 tok/s
 
 Prompt processing is unchanged.
 
-Verified on an RX 590: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
-passes against the CPU backend for q8_0 (364 stock cases), q4_0 and f16 K/V,
-plus 120 added grouped-query decode cases per type: head sizes 64, 128 and
-256, GQA ratios 2, 3, 4, 6, 7, 8, 12 and 16, 4 K/V heads, KV length 512 and
-1024, with and without sinks, and 2 K/V heads x 3 sequences. Through Ollama
-(q8_0 KV cache, a 5.2k-token prompt, greedy, 128 tokens), the logprobs of
-the tokens before the first near-tie stay within 0.04 (Qwen3 8B) and 0.05
-(Qwen2.5-Coder 7B) of a CPU run, as with the vec kernel (0.04, 0.03), and
-generation runs 22.3 -> 24.4 tok/s (Qwen3) and 25.6 -> 27.3 tok/s
-(Qwen2.5-Coder). To reproduce,
-build llama.cpp b11232 with GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run
-with and without the patch:
+To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
+AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
+    test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
     llama-bench -m <Qwen3 8B Q4_K_M> -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 \
         -p 0 -n 64 -d 0,4096,8192
 
 Applies on its own; it does not touch the files of 100- and 101-.
 
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, one query token, q8_0 K/V, us per layer,
+unpatched -> patched:
+
+    K/V length              256        1024        4096        8192
+    Qwen3 (8 x 4, D 128)    25 -> 20    53 -> 40   166 -> 94   287 -> 151
+    Qwen2.5 (4 x 7, D 128)  25 -> 20    62 -> 35   139 -> 78   240 -> 138
+
+    K/V length                         1024       8192        32768
+    Qwen3.6 35B-A3B (2 x 8, D 256)    56 -> 41   275 -> 116   954 -> 650
+    Qwen3.8 27B (4 x 6, D 256)        78 -> 49   387 -> 363  1409 -> 1182
+    Gemma 4 sliding layers (8 x 2, D 256, 1536 keys): 89 -> 73
+
+The same kernel without its own reductions (ggml's warp_reduce_* on the
+*_sync shuffles) spills and takes 1112 us at the Qwen3 shape and 8192 keys,
+4x the vec kernel.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 new file mode 100644
-index 0000000..12c2b01
+index 0000000..78ea48f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,365 @@
 +#include "common.cuh"
 +#include "fattn-common.cuh"
 +
@@ -116,6 +135,32 @@ index 0000000..12c2b01
 +
 +static_assert(fattn_gcn4_rows == FATTN_KQ_STRIDE, "the KV length must be a multiple of the rows per iteration");
 +
++#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
++// Butterfly reductions over the 64 lanes of a wave as plain ds_bpermute shuffles. ggml's warp_reduce_* go through
++// the HIP *_sync shuffles, which wrap every shuffle in a loop that checks the lane mask; inside this kernel's
++// unrolled K/V loop that made the compiler keep far more values live, and at head size 128 with 2 heads per block
++// it spilled 65 VGPRs at the 256 limit instead of using 65 registers.
++static __device__ __forceinline__ float fattn_gcn4_shfl_xor(const float v, const int mask) {
++    return __int_as_float(__builtin_amdgcn_ds_bpermute(4*(__lane_id() ^ mask), __float_as_int(v)));
++}
++
++static __device__ __forceinline__ float fattn_gcn4_wave_max(float v) {
++#pragma unroll
++    for (int mask = fattn_gcn4_warp_size/2; mask > 0; mask >>= 1) {
++        v = fmaxf(v, fattn_gcn4_shfl_xor(v, mask));
++    }
++    return v;
++}
++
++static __device__ __forceinline__ float fattn_gcn4_wave_sum(float v) {
++#pragma unroll
++    for (int mask = fattn_gcn4_warp_size/2; mask > 0; mask >>= 1) {
++        v += fattn_gcn4_shfl_xor(v, mask);
++    }
++    return v;
++}
++#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
++
 +template <int D, int ncols2> // D == head size, ncols2 == query heads per block
 +__launch_bounds__(fattn_gcn4_nwarps*fattn_gcn4_warp_size, 1)
 +static __global__ void flash_attn_gcn4_decode_q8_0(
@@ -125,6 +170,7 @@ index 0000000..12c2b01
 +        const char * mask_ptr,
 +        const char * sinks_ptr,
 +        const int  * KV_max_ptr,
++        const int  * KV_rows_ptr,
 +        float      * dst_ptr,
 +        float2     * dst_meta_ptr,
 +        const float scale,
@@ -139,7 +185,7 @@ index 0000000..12c2b01
 +                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
 +                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
 +    ggml_cuda_pdl_lc();
 +#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +    constexpr int nblocks_row = D/QK8_0;                // q8_0 blocks per K/V row
@@ -252,7 +298,7 @@ index 0000000..12c2b01
 +#pragma unroll
 +        for (int c = 0; c < ncols2; ++c) {
 +            KQ[c] += mask_k;
-+            const float KQ_max_new   = fmaxf(KQ_max[c], warp_reduce_max<fattn_gcn4_warp_size>(KQ[c]));
++            const float KQ_max_new   = fmaxf(KQ_max[c], fattn_gcn4_wave_max(KQ[c]));
 +            const float KQ_max_scale = expf(KQ_max[c] - KQ_max_new);
 +            KQ_max[c] = KQ_max_new;
 +            KQ[c]     = expf(KQ[c] - KQ_max_new);
@@ -306,7 +352,7 @@ index 0000000..12c2b01
 +        }
 +        const float KQ_max_scale = expf(KQ_max[c] - KQ_max_block);
 +        KQ_max[c] = KQ_max_block;
-+        KQ_sum[c] = warp_reduce_sum<fattn_gcn4_warp_size>(KQ_sum[c])*KQ_max_scale;
++        KQ_sum[c] = fattn_gcn4_wave_sum(KQ_sum[c])*KQ_max_scale;
 +#pragma unroll
 +        for (int e = 0; e < dims_lane; ++e) {
 +            VKQ[c][e] *= KQ_max_scale;
@@ -356,7 +402,7 @@ index 0000000..12c2b01
 +        }
 +    }
 +#else
-+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
++    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
 +              nb01, nb02, nb03,
@@ -409,8 +455,10 @@ index 0000000..12c2b01
 +    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
 +    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 +
++    // A block serves several query heads with one mask row, and K/V rows are read in order.
 +    const int gqa_ratio = Q->ne[2] / K->ne[2];
-+    if (Q->ne[1] != 1 || gqa_ratio < 2 || !mask || max_bias != 0.0f || logit_softcap != 0.0f) {
++    if (Q->ne[1] != 1 || gqa_ratio < 2 || !mask || mask->ne[2] != 1 || dst->src[5] ||
++            max_bias != 0.0f || logit_softcap != 0.0f) {
 +        return false;
 +    }
 +    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || K->ne[0] != V->ne[0] || K->ne[1] % fattn_gcn4_rows != 0) {
@@ -429,7 +477,7 @@ index 0000000..12c2b01
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index ad4d1df..9b2ef40 100644
+index b37065c..4403f13 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -3,6 +3,7 @@
@@ -439,8 +487,8 @@ index ad4d1df..9b2ef40 100644
 +#include "fattn-gcn4-decode.cuh"
  #include "fattn.cuh"
  
- #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-@@ -764,7 +765,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ #if !defined(GGML_USE_MUSA)
+@@ -831,7 +832,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              ggml_cuda_flash_attn_ext_tile(ctx, dst);
              break;
          case BEST_FATTN_KERNEL_VEC:

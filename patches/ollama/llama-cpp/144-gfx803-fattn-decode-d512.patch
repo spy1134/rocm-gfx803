@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 102 and 129): patch 102's decode kernel for head size 512, which Gemma 4
 uses in its full-attention layers.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
@@ -44,7 +44,7 @@ sharing each K/V row among more heads at every length:
 so head size 512 always runs 2 heads per block; head sizes 64-256 keep
 patch 102's choice.
 
-Result on an RX 590, Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M, experts in
+Result on an RX 590 on b11232, Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M, experts in
 system RAM, llama-server, q8_0 KV cache, greedy:
 
     eight ~2,000-token prompts, 300 tokens   18.53 -> 21.44 tok/s
@@ -53,7 +53,7 @@ system RAM, llama-server, q8_0 KV cache, greedy:
 
 Prompt processing is unchanged.
 
-VERIFIED ON REAL HARDWARE (RX 590):
+Measured on b11232:
 - test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT: all 604 q8_0 cases
   pass against the CPU backend, including 240 added one-token cases with
   q8_0 K/V: head sizes 256 and 512, 1, 2 and 4 K/V heads, GQA ratios 2, 3,
@@ -64,11 +64,35 @@ VERIFIED ON REAL HARDWARE (RX 590):
   2 chunks of 2048 tokens, which score positions past the 1024-token
   sliding window, 0.322 / 0.324 (82.3% / 82.4%). Two CPU code paths (with
   and without weight repacking) differ by 0.36 on this model.
+
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734 a one-token batch at head size 512 reaches the tile kernel only
+where the K/V length is a multiple of 256 and the mask has no head
+dimension; otherwise the kernel selection returns none and the node runs on
+the CPU. test-backend-ops perf, 2 K/V heads x 8 query heads, q8_0, us per
+layer, unpatched -> patched:
+
+    K/V length       512         2048          8192          32768
+                   480 -> 48   1018 -> 87   3102 -> 260   10724 -> 895
+
+Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M, llama-server with Ollama 0.40.19's
+arguments for the 64k tag (q8_0 cache, 1024-token batches, fit), no desktop
+session, generation tok/s after a ~2,000 / ~8,000-token prompt:
+18.39 / 15.76 -> 21.04 / 20.45 (library with 102-144, without 145).
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-index 12c2b01..cb3965d 100644
+index 78ea48f..aab8fee 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-@@ -283,19 +283,28 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context
+@@ -310,19 +310,28 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context
  
  template <int D>
  static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
@@ -109,7 +133,7 @@ index 12c2b01..cb3965d 100644
      }
  }
  
-@@ -331,6 +340,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+@@ -360,6 +369,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
          case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2< 64>(ctx, dst, gqa_ratio); return true;
          case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<128>(ctx, dst, gqa_ratio); return true;
          case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<256>(ctx, dst, gqa_ratio); return true;
@@ -118,10 +142,10 @@ index 12c2b01..cb3965d 100644
      }
  }
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 9eddea0..4336227 100644
+index 6f2d856..64aa57c 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -763,6 +763,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -830,6 +830,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:

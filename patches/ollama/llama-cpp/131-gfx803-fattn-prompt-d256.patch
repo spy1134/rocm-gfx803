@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 130): a gfx803 flash-attention kernel for prompt-sized batches at head size
 256.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
@@ -44,7 +44,7 @@ from 32 where it would serve four or eight. Conditions as in patch 129: no
 ALiBi, no logit softcap, no sinks, equal K and V head sizes, 16-byte aligned
 Q rows, any K/V type the tile kernel takes.
 
-Measured on an RX 590, test-backend-ops perf, f16 K/V, mask, 4 K/V heads,
+Measured on an RX 590 on b11232, test-backend-ops perf, f16 K/V, mask, 4 K/V heads,
 GQA 1/2/4/7/8, 4-2048 queries, 512-16384 keys (300 shapes): geometric mean
 0.36x the time of the tile kernel; from 64 query rows GQA 1 and 7 run 6-15x
 faster, GQA 2, 4 and 8 1.4-2.2x. At model shapes, ms per call:
@@ -60,7 +60,7 @@ faster, GQA 2, 4 and 8 1.4-2.2x. At model shapes, ms per call:
 
 q8_0 K/V runs within 3% of f16.
 
-Result on an RX 590, 13,513-token prompt, 16k context, q8_0 KV cache:
+Result on an RX 590 on b11232, 13,513-token prompt, 16k context, q8_0 KV cache:
 
     Qwen3.5 9B IQ4_XS, llama-server     65.7 -> 62.5 s
                                          (attention 6.16 -> 3.57 s, rocprof)
@@ -77,14 +77,14 @@ up to 4.8e-5 for the tile kernel (geometric mean 0.008x). Against the CPU
 with f16 K and V it is 1.07x the tile kernel's on geometric mean, because
 that reference accumulates the output in fp16 and rounds Q to fp16.
 
-Verified on an RX 590: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
+Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
 passes all 3982 cases against the CPU backend, plus 423 added cases at head
 size 256 (GQA 1, 2, 3, 4, 8, two sequences, 16-512 queries around the 32-
 and 48-row block edges, 113 / 512 / 1000 keys, with and without a mask, q8_0
 K/V at 4096 and 8192 keys, 16 heads at 1024 queries), 90 with f32 K/V, and
 patches 129's and 130's 2150 (one of those, head size 128 with a fully masked
 row and split K/V, fails with and without this patch). To reproduce, build
-llama.cpp b11232 with GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run with
+llama.cpp b12734 with GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run with
 and without the patch:
 
     test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
@@ -92,11 +92,34 @@ and without the patch:
         (send a 13,000-token prompt; the response's timings give the
         prompt time)
 
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
+b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
+136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
+4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
+the shapes these kernels serve (rocprof shows every instance running).
+Unpatched b12734 is measured against the same set in the same session;
+its tile kernel lacks patches 101 and 128, so the "before" figures of the
+prompt kernels are slower than the tile kernel those patches give.
+
+On b12734, test-backend-ops perf, mask, ms per call, unpatched -> patched
+(131's lone effect):
+
+                                   keys   queries   before   after
+    Qwen3.6 35B-A3B (2 x 8)          512    512       29.7     1.62
+                                    4096    512      222.9    10.5
+                                   16384    512      885.4    39.1
+                                   16384   2048     3542     231
+    Qwen3.5 9B (4 x 4)              4096    512      215.8    10.5
+                                   16384    512      854.9    39.1
+                                   16384   2048     3432     227
+    q8_0 K/V, 2 x 8, 4096 keys, 512 queries:  222.2 -> 10.9
+    Gemma 4 sliding layers (8 x 2, q8_0, 1536 keys, 512 queries): 82.6 -> 4.3
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-index e63917d..f5c6cf8 100644
+index b3e719d..697a106 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -756,6 +756,329 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
+@@ -758,6 +758,330 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
  #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
  }
  
@@ -138,6 +161,7 @@ index e63917d..f5c6cf8 100644
 +        const char * mask_ptr,
 +        const char * sinks_ptr,
 +        const int  * KV_max_ptr,
++        const int  * KV_rows_ptr,
 +        float      * dst_ptr,
 +        float2     * dst_meta_ptr,
 +        const float scale,
@@ -152,7 +176,7 @@ index e63917d..f5c6cf8 100644
 +                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
 +                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
++                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
 +    ggml_cuda_pdl_lc();
 +#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +    constexpr int nthreads = fattn_gcn4_prompt_nwarps*fattn_gcn4_prompt_warp_size;
@@ -193,7 +217,7 @@ index e63917d..f5c6cf8 100644
 +    const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
 +    const char * V = V_ptr + nb23*sequence + int64_t(nb22)*head_KV;
 +    const bool use_mask = mask_ptr != nullptr;
-+    const char * maskc = use_mask ? mask_ptr + nb33*(sequence % ne33) : nullptr;
++    const char * maskc = use_mask ? mask_ptr + nb33*(sequence % ne33) + nb32*(head % ne32) : nullptr;
 +
 +    ggml_cuda_pdl_sync();
 +
@@ -409,7 +433,7 @@ index e63917d..f5c6cf8 100644
 +        }
 +    }
 +#else
-+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
++    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
 +              nb01, nb02, nb03,
@@ -426,14 +450,14 @@ index e63917d..f5c6cf8 100644
  template <int D, int R>
  static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      launch_fattn<D, fattn_gcn4_prompt_nwarps*8*R, 1>(ctx, dst, flash_attn_gcn4_prompt_qreg<D, R>, fattn_gcn4_prompt_nwarps, 0,
-@@ -785,6 +1108,33 @@ static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg(ggml_backend_cuda_context
+@@ -787,6 +1111,33 @@ static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg(ggml_backend_cuda_context
      }
  }
  
 +template <int D, int R>
 +static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    launch_fattn<D, fattn_gcn4_prompt_nwarps*4*R, 1>(ctx, dst, flash_attn_gcn4_prompt_qreg16<D, R>, fattn_gcn4_prompt_nwarps, 0,
-+        16, true, true, false, false, fattn_gcn4_prompt_warp_size, false);
++        16, true, true, false, false, fattn_gcn4_prompt_warp_size, false, false);
 +}
 +
 +// A 48-row block (R = 3) takes about a tenth less time per query row than a 32-row block (R = 2).
@@ -460,7 +484,7 @@ index e63917d..f5c6cf8 100644
  template <int D>
  static void ggml_cuda_flash_attn_ext_gcn4_prompt_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      launch_fattn<D, fattn_gcn4_prompt_rows, 1>(ctx, dst, flash_attn_gcn4_prompt<D>, fattn_gcn4_prompt_nwarps, 0,
-@@ -812,7 +1162,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -814,7 +1165,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
      // kernel is faster, above all where it serves the query heads of one K/V head together.
      // Crossovers on an RX 590 (8 or 4 K/V heads, 1024-16384 keys): head sizes 40-80 at about 48
      // query rows per head the tile kernel serves; 96 and 128 at 24 query rows where it serves one
@@ -470,9 +494,9 @@ index e63917d..f5c6cf8 100644
 +    // for four or eight.
      const int gqa_ratio = Q->ne[2] / K->ne[2];
      int tile_heads = 1;
-     if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0) {
-@@ -821,7 +1173,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
-         }
+     if (mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
+@@ -827,7 +1180,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+         return false;
      }
      int min_rows = 48*tile_heads;
 -    if (K->ne[0] >= 96) {
@@ -482,7 +506,7 @@ index e63917d..f5c6cf8 100644
          min_rows = tile_heads == 1 ? 24 : K->ne[0] == 96 ? 8 : 64;
      }
      if (Q->ne[1] < min_rows || max_bias != 0.0f || logit_softcap != 0.0f || sinks || K->ne[0] != V->ne[0]) {
-@@ -839,6 +1193,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -845,6 +1200,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
          case  80: ggml_cuda_flash_attn_ext_gcn4_prompt_case<80>(ctx, dst);  return true;
          case  96: ggml_cuda_flash_attn_ext_gcn4_prompt_qreg<96>(ctx, dst);  return true;
          case 128: ggml_cuda_flash_attn_ext_gcn4_prompt_qreg<128>(ctx, dst); return true;
