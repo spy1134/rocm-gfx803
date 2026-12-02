@@ -11,7 +11,7 @@
 #              libggml-hip (the scratch build's test binary, whose measurement-only switch runs those cases on ROCm0)
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
-export IMG=${IMG:-b3-ollama:b12734} BIN=${BIN:-none}
+export IMG=${B3IMG:-b3-ollama:b12734} BIN=${BIN:-none}  # lib.sh defaults IMG to the B2 image: set it here, not as a default
 GB=${GB:-3524} QB=${QB:-4452}
 L="--moe-cache-cpu-share 1 --moe-cache-list $HOT"
 TR=""
