@@ -4,6 +4,7 @@
 # MUL_MAT_ID of the case is quantized and has at most 4 tokens (the matrix-vector kernels 141 changes), and it adds
 # skipped-id cases at the expert shapes of Gemma 4 and Qwen3.6 35B. Once with the B2 library (no 141: the -1 cases
 # would index before the weights, so they run only with 141), once with B3's.
+export IMG=b2-ollama:b12734  # the scratch build's binaries are mounted over the image's /opt/b1/bin
 . $LLAMA_TREE/migration/b3/lib.sh
 BIN=$B/bin
 tbo() {  # LABEL ENV...

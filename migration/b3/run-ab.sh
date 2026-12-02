@@ -8,6 +8,7 @@
 #           (LLAMA_MOE_CACHE_DYNAMIC=1, a measurement switch of the scratch build)
 #   fixed   -cmoe, the cache filled from the hot list, CPU share 1, fixed one-token lookups (no read-back, -1 skipped)
 # SHORT=1 (default here): the six greedy prompts only. Every run logs the HIP pool's new buffers (B3_POOL_TRACE, measurement only) for the VRAM trace.
+export IMG=b2-ollama:b12734  # the scratch build's binaries are mounted over the image's /opt/b1/bin
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
 export BIN=${BIN:-$B/bin-ab1}

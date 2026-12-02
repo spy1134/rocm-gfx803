@@ -2,6 +2,7 @@
 # run-vram.sh: where the VRAM beyond the fit's plan goes. One server per case with the HIP pool trace on (B3_POOL_TRACE,
 # a measurement-only log line per new pool buffer) and log verbosity 4 (the fit's plan, the buffer sizes); vram.py
 # samples the card's VRAM after load and after each request. No speed figures, so no load gate.
+export IMG=b2-ollama:b12734  # the scratch build's binaries are mounted over the image's /opt/b1/bin
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
 export BIN=${BIN:-$B/bin}

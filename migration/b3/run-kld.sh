@@ -3,6 +3,7 @@
 # reference for the -old step) with the B3 build: the list cache in its fixed mode, sized by the fit (FITT as the
 # baseline: Gemma 4 2200, Qwen3.6 35B 1400), at one-token batches (every token takes the fixed lookup) and at
 # full batches (the large-batch path, which copies cached experts from the cache).
+export IMG=b2-ollama:b12734  # the scratch build's binaries are mounted over the image's /opt/b1/bin
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
 export BIN=${BIN:-$B/bin}

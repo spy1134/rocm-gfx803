@@ -3,6 +3,7 @@
 # kernel trace (begin/end of every dispatch) over 128 generated tokens of llama-completion (Gemma 4 :64k arguments,
 # start-ollama.sh's fit margin, -no-cnv, greedy, --ignore-eos); profstat.py turns it into GPU busy time and gaps per
 # token. A profile, not a speed figure: the kernel times are the card's own, the gaps include the CPU splits.
+export IMG=b2-ollama:b12734  # the scratch build's binaries are mounted over the image's /opt/b1/bin
 . $LLAMA_TREE/migration/b3/lib.sh
 . $LLAMA_TREE/migration/b3/bench-lib.sh
 export BIN=${BIN:-$B/bin}

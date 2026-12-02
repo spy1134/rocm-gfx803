@@ -6,13 +6,24 @@
 R=$REPO
 H=$LLAMA_TREE/migration/b3
 B=$R/workspace/scratch/rocm10/b3
-IMG=${IMG:-b2-ollama:b12734}
+# Each driver names its image before sourcing this file: a default once ran a B3 test against B2's libraries.
+: "${IMG:?the driver must set IMG}"
 LOCK=$R/workspace/gpu.lock
 OUT=${OUT:-$B/out}
 SUM=$OUT/summary.txt
 mkdir -p "$OUT"
 export R H B IMG LOCK OUT
 
+imgid() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null | cut -c8-19; }
+# A session on seat0 other than the greeter owns the monitors (the same test as workspace/gpu-step.sh).
+desktop_up() { loginctl list-sessions --no-legend 2>/dev/null | awk '$2 != 940 && $3 != "greeter" && $4 == "seat0" {f=1} END {exit !f}'; }
+# VRAM the desktop holds: everything in use minus what ROCm processes hold (ROCm's free-memory figure misses it).
+desktop_mib() {
+  local rocm=0 f
+  for f in /sys/class/kfd/kfd/proc/*/vram_*; do [ -r "$f" ] && rocm=$(( rocm + $(cat "$f") )); done
+  echo $(( ($(cat /sys/class/drm/card1/device/mem_info_vram_used) - rocm) / 1048576 ))
+}
+export -f imgid desktop_up desktop_mib
 vram() { awk '{printf "%d", $1/1048576}' /sys/class/drm/card1/device/mem_info_vram_used; }
 faults() {
   journalctl -k --since "$1" --no-pager 2>/dev/null |

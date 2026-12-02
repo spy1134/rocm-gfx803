@@ -30,11 +30,29 @@ bench3() {
 export HOT
 export -f bench3
 
-qstep() {  # NAME SECS CMD...: step, retried while the bench reports contention (bench3 waits for the load inside)
+qstep() {  # NAME SECS CMD...: a speed step, retried while the bench reports contention
+  # It takes the card only when the one-minute load is at most 4 and no desktop session is up (SPEED_HEADLESS=0 drops
+  # the second condition): the waiting happens here, outside gpu-step.sh's lock, so other jobs keep their turns.
+  # The fixed cache budgets fill the card as far as the headless baseline did, and the baseline's speed figures are
+  # headless, so a desktop session that appears during the step ends the server at once and the run is discarded.
   local name=$1 i
   for i in $(seq 30); do
     [ -e "$OUT/$name.done" ] && return 0
+    until awk '{exit !($1 <= 4)}' /proc/loadavg && { [ "${SPEED_HEADLESS:-1}" = 0 ] || ! desktop_up; }; do sleep 60; done
+    rm -f "$OUT/$name.desktop"
+    if [ "${SPEED_HEADLESS:-1}" = 1 ]; then
+      ( while sleep 2; do
+          if desktop_up; then docker kill b3srv >/dev/null 2>&1; date +%T > "$OUT/$name.desktop"; break; fi
+        done ) & QW=$!
+      trap '[ -n "${QW:-}" ] && kill "$QW" 2>/dev/null' EXIT
+    fi
     step "$@"
+    [ -n "${QW:-}" ] && { kill "$QW" 2>/dev/null; wait "$QW" 2>/dev/null; QW=; }
+    if [ -e "$OUT/$name.desktop" ]; then
+      echo "$(date +%T) DISCARDED $name: a desktop session appeared at $(cat "$OUT/$name.desktop"), server killed" >> "$SUM"
+      mv "$OUT/$name.log" "$OUT/$name.desktop-$i.log"; rm -f "${OUT:?}/${name:?}.done" "$OUT/$name.desktop"
+      continue
+    fi
     if grep -q 'CONTENDED at end' "$OUT/$name.log"; then
       cp "$OUT/$name.log" "$OUT/$name.contended-$i.log"; rm -f "${OUT:?}/${name:?}.done"
     elif [ -e "$OUT/$name.done" ] || ! grep -q 'CONTENDED at start' "$OUT/$name.log"; then
