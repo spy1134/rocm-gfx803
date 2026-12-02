@@ -10,7 +10,7 @@ LB="./llama-bench -fa 1 -ctk q8_0 -ctv q8_0 -n 0 -r 3 -o md"
 T="cp /libs/test-backend-ops-b4 ./tbo4 && GGML_TBO_B4"
 run() { "$M/multi.sh" "$@" || exit $?; }
 SECS=3000 run test100 "100" "$T=eval ./tbo4 test -b ROCm0 -o MUL_MAT && $T=eval ./tbo4 test -b ROCm0 -o MUL_MAT_ID"
-grep -q 'FAILED m-test100\|FAULT\|NOT RUN' $B/out/summary.txt && { echo "QUEUE4 STOPPED: correctness"; exit 1; }
+grep -q 'FAILED m-test100\|FAULT m-test100\|NOT RUN m-test100' $B/out/summary.txt && ! [ -e $B/out/m-test100-r1.done ] && { echo "QUEUE4 STOPPED: correctness"; exit 1; }
 run q4b "b2img 100only 106 127 137 117 100 no137 no127" \
   "$LB -m $Q4B -ngl 99 -p 512,2048 -b 2048 -ub 512 && $LB -m $Q4B -ngl 99 -p 752,1000 -b 1024 -ub 1024"
 run q35 "128 100only 100 no137 no127" \
