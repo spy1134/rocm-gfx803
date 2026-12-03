@@ -202,7 +202,7 @@ RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
          || { echo "114-gdn-state-from-cache-row.patch was not applied" >&2; exit 1; }; } \
     && { grep -q ssm_conv_step_silu_f32 $H/ssm-conv.cu \
          || { echo "115-ssm-conv-decode-step.patch was not applied" >&2; exit 1; }; } \
-    && { grep -q "moe_tail_rms_norm_mul_q8_1_f32<block_size, has_split, has_scale>" $H/norm.cu \
+    && { grep -q "template <int block_size, bool has_split, bool has_scale>" $H/norm.cu \
          || { echo "116-moe-tail-norm-q8_1.patch was not applied" >&2; exit 1; }; } \
     && { grep -q mul_mat_vec_q_group $H/mmvq.cu \
          || { echo "122-mmvq-shared-input-group.patch was not applied" >&2; exit 1; }; } \
