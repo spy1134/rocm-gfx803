@@ -1,8 +1,8 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
 132): on gfx803, the xor butterflies in ggml's warp reductions, the MoE
 top-k and the q8_1 quantizers take their cross-lane steps from DPP row
-rotations and quad permutations instead of ds_bpermute, with one swizzle
-for the step that crosses DPP rows. The results are the same bits.
+rotations and quad permutations instead of ds_bpermute, with one swizzle for
+the step that crosses DPP rows. The results are the same bits.
 gfx803-specific: the new path is compiled only for GCN4 (__gfx803__).
 
 WHY
@@ -62,15 +62,30 @@ AMDGPU_TARGETS=gfx803, then with and without the patch:
     llama-bench -m <model> -ngl 99 -ncmoe 99 -lm none -fa 1 -ctk q8_0
         -ctv q8_0 -p 0 -n 256
 
+b12734
+------
+The butterfly helper and its call sites carry over; b12734 adds no new
+xor butterflies in these files. Compiled for gfx803 the change shifts the
+register allocation of the flash-attention tile kernels, which reduce
+through warp_reduce_*: 144 of them spill less and 65 more, among them the
+head-256 and head-512 tiles (flash_attn_tile<512, 512, 1, 4> 717 -> 1,160
+spill instructions, scratch 2,832 -> 3,192 bytes per lane;
+flash_attn_tile<256, 256, 4, 8> 607 -> 1,182, scratch 2,292 -> 2,192).
+Whether that costs time at Gemma 4's head sizes is unmeasured.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12734.
+
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 6ef475f0b..cf71148e5 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -451,6 +451,54 @@
-     }
- };
+@@ -448,6 +448,54 @@ static __device__ __forceinline__ T ggml_cuda_shfl_xor(T value, int lane_mask, i
+     return __shfl_xor_sync(mask, value, lane_mask, width);
+ }
  
 +// One step of an xor butterfly over groups of `group` lanes that runs from offset group/2 down to 1.
-+// On GCN __shfl_xor becomes ds_bpermute, which goes through the LDS unit and puts its latency on every
++// On GCN an xor shuffle becomes ds_bpermute, which goes through the LDS unit and puts its latency on every
 +// step of a reduction. When a step with offset 8 or less runs, the wider steps before it have given every
 +// lane the same value as the lanes whose index differs from it only in higher bits, so the lane `offset`
 +// places along a rotation of its 16-lane DPP row holds exactly what the xor partner holds, and the VALU
@@ -96,7 +111,7 @@ diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 +        return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false); // quad_perm:[1,0,3,2]
 +    }
 +#endif // defined(GGML_USE_HIP) && defined(GCN4)
-+    return __shfl_xor_sync(0xffffffff, x, offset, group);
++    return ggml_cuda_shfl_xor(x, offset, group);
 +}
 +
 +template <int group>
@@ -104,7 +119,7 @@ diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 +#if defined(GGML_USE_HIP) && defined(GCN4)
 +    return __int_as_float(ggml_cuda_butterfly_xor<group>(__float_as_int(x), offset));
 +#else
-+    return __shfl_xor_sync(0xffffffff, x, offset, group);
++    return ggml_cuda_shfl_xor(x, offset, group);
 +#endif // defined(GGML_USE_HIP) && defined(GCN4)
 +}
 +
@@ -113,141 +128,143 @@ diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 +#if defined(GGML_USE_HIP) && defined(GCN4)
 +    return __builtin_bit_cast(half2, ggml_cuda_butterfly_xor<group>(__builtin_bit_cast(int, x), offset));
 +#else
-+    return __shfl_xor_sync(0xffffffff, x, offset, group);
++    return ggml_cuda_shfl_xor(x, offset, group);
 +#endif // defined(GGML_USE_HIP) && defined(GCN4)
 +}
 +
- template<int width = WARP_SIZE>
- static __device__ __forceinline__ int warp_reduce_sum(int x) {
- #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-@@ -458,7 +506,7 @@
+ static __device__ __forceinline__ ggml_cuda_thread_mask_t ggml_cuda_ballot(int predicate, ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
+     return __ballot_sync(mask, predicate);
+ }
+@@ -519,7 +567,7 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
  #else
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
--        x += __shfl_xor_sync(0xffffffff, x, offset, width);
+-        x += ggml_cuda_shfl_xor(x, offset, width);
 +        x += ggml_cuda_butterfly_xor<width>(x, offset);
      }
      return x;
- #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-@@ -468,7 +516,7 @@
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+@@ -529,7 +577,7 @@ template<int width = WARP_SIZE>
  static __device__ __forceinline__ float warp_reduce_sum(float x) {
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
--        x += __shfl_xor_sync(0xffffffff, x, offset, width);
+-        x += ggml_cuda_shfl_xor(x, offset, width);
 +        x += ggml_cuda_butterfly_xor<width>(x, offset);
      }
      return x;
  }
-@@ -477,8 +525,8 @@
+@@ -538,8 +586,8 @@ template<int width = WARP_SIZE>
  static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
--        a.x += __shfl_xor_sync(0xffffffff, a.x, offset, width);
--        a.y += __shfl_xor_sync(0xffffffff, a.y, offset, width);
+-        a.x += ggml_cuda_shfl_xor(a.x, offset, width);
+-        a.y += ggml_cuda_shfl_xor(a.y, offset, width);
 +        a.x += ggml_cuda_butterfly_xor<width>(a.x, offset);
 +        a.y += ggml_cuda_butterfly_xor<width>(a.y, offset);
      }
      return a;
  }
-@@ -488,7 +536,7 @@
+@@ -549,7 +597,7 @@ static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
  #ifdef FP16_AVAILABLE
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
--        a = __hadd2(a, __shfl_xor_sync(0xffffffff, a, offset, width));
+-        a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width));
 +        a = __hadd2(a, ggml_cuda_butterfly_xor<width>(a, offset));
      }
      return a;
  
-@@ -505,7 +553,7 @@
+@@ -566,7 +614,7 @@ static __device__ __forceinline__ int warp_reduce_all(int x) {
      } else {
  #pragma unroll
          for (int offset = width/2; offset > 0; offset >>= 1) {
--            x = __shfl_xor_sync(0xffffffff, x, offset, width) && x;
+-            x = ggml_cuda_shfl_xor(x, offset, width) && x;
 +            x = ggml_cuda_butterfly_xor<width>(x, offset) && x;
          }
          return x;
      }
-@@ -518,7 +566,7 @@
+@@ -579,7 +627,7 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
      } else {
  #pragma unroll
          for (int offset = width/2; offset > 0; offset >>= 1) {
--            x = __shfl_xor_sync(0xffffffff, x, offset, width) || x;
+-            x = ggml_cuda_shfl_xor(x, offset, width) || x;
 +            x = ggml_cuda_butterfly_xor<width>(x, offset) || x;
          }
          return x;
      }
-@@ -528,7 +576,7 @@
+@@ -589,7 +637,7 @@ template<int width = WARP_SIZE>
  static __device__ __forceinline__ float warp_reduce_max(float x) {
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
--        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+-        x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
 +        x = fmaxf(x, ggml_cuda_butterfly_xor<width>(x, offset));
      }
      return x;
  }
-@@ -694,7 +742,7 @@
+@@ -755,7 +803,7 @@ template<int width = WARP_SIZE>
  static __device__ __forceinline__ half2 warp_reduce_max(half2 x) {
  #pragma unroll
     for (int offset = width/2; offset > 0; offset >>= 1) {
--       x = ggml_cuda_hmax2(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+-       x = ggml_cuda_hmax2(x, ggml_cuda_shfl_xor(x, offset, width));
 +       x = ggml_cuda_hmax2(x, ggml_cuda_butterfly_xor<width>(x, offset));
     }
     return x;
  }
-diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
---- a/ggml/src/ggml-cuda/topk-moe.cu
-+++ b/ggml/src/ggml-cuda/topk-moe.cu
-@@ -204,9 +204,9 @@
- 
- #pragma unroll
-             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
--                const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
--                const float val_s  = __shfl_xor_sync(0xFFFFFFFF, max_val_s, mask, WARP_SIZE);
--                const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
-+                const float val    = ggml_cuda_butterfly_xor<WARP_SIZE>(max_val, mask);
-+                const float val_s  = ggml_cuda_butterfly_xor<WARP_SIZE>(max_val_s, mask);
-+                const int   expert = ggml_cuda_butterfly_xor<WARP_SIZE>(max_expert, mask);
-                 if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                     max_val    = val;
-                     max_val_s  = val_s;
-@@ -229,8 +229,8 @@
- 
- #pragma unroll
-             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
--                const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
--                const int   expert = __shfl_xor_sync(0xFFFFFFFF, max_expert, mask, WARP_SIZE);
-+                const float val    = ggml_cuda_butterfly_xor<WARP_SIZE>(max_val, mask);
-+                const int   expert = ggml_cuda_butterfly_xor<WARP_SIZE>(max_expert, mask);
-                 if (val > max_val || (val == max_val && expert < max_expert)) {
-                     max_val    = val;
-                     max_expert = expert;
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 23936c305..6d12c2f92 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -390,7 +390,7 @@
+@@ -389,7 +389,7 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
          float amax = fabsf(xi);
  #pragma unroll
          for (int mask = 16; mask > 0; mask >>= 1) {
--            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, WARP_SIZE));
+-            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, WARP_SIZE));
 +            amax = fmaxf(amax, ggml_cuda_butterfly_xor<32>(amax, mask));
          }
  
          const uint8_t e = compute_e8m0_scale(amax);
-@@ -498,7 +498,7 @@
+@@ -497,7 +497,7 @@ static __global__ void quantize_mmq_q8_1(
      // Exchange max. abs. value between vals_per_scale/4 threads.
  #pragma unroll
      for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
--        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
 +        amax = fmaxf(amax, ggml_cuda_butterfly_xor<vals_per_scale/4>(amax, offset));
      }
  
-     float sum;
-@@ -508,7 +508,7 @@
+     const float d_inv = 127.0f / amax;
+@@ -515,7 +515,7 @@ static __global__ void quantize_mmq_q8_1(
          // Calculate sums across vals_per_sum/4 threads.
  #pragma unroll
          for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
--            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-+            sum += ggml_cuda_butterfly_xor<vals_per_sum/4>(sum, offset);
+-            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
++            sum_q += ggml_cuda_butterfly_xor<vals_per_sum/4>(sum_q, offset);
          }
-     }
  
+         sum = d * float(sum_q);
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index d6481baaf..e9f84ceec 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -282,9 +282,9 @@ __global__ void topk_moe_cuda(const float *         logits,
+ 
+ #pragma unroll
+             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+-                const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
+-                const float val_s  = ggml_cuda_shfl_xor(max_val_s, mask, warp_size);
+-                const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
++                const float val    = ggml_cuda_butterfly_xor<warp_size>(max_val, mask);
++                const float val_s  = ggml_cuda_butterfly_xor<warp_size>(max_val_s, mask);
++                const int   expert = ggml_cuda_butterfly_xor<warp_size>(max_expert, mask);
+                 if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                     max_val    = val;
+                     max_val_s  = val_s;
+@@ -307,8 +307,8 @@ __global__ void topk_moe_cuda(const float *         logits,
+ 
+ #pragma unroll
+             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+-                const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
+-                const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
++                const float val    = ggml_cuda_butterfly_xor<warp_size>(max_val, mask);
++                const int   expert = ggml_cuda_butterfly_xor<warp_size>(max_expert, mask);
+                 if (val > max_val || (val == max_val && expert < max_expert)) {
+                     max_val    = val;
+                     max_expert = expert;

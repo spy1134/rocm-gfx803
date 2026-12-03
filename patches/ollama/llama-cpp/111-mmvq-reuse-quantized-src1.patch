@@ -1,6 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): a
-matrix-vector product reuses the q8_1 copy of its input that the previous
-product of the same input made.
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+107): a matrix-vector product reuses the q8_1 copy of its input that the
+previous product of the same input made.
 
 WHY
 ---
@@ -37,11 +37,21 @@ the kept input's bytes (each node of a fused group is checked), and
 whenever a node runs on another stream. The q8_1 conversion does not
 depend on src0's type, so products of different weight types share it.
 
+b12734
+------
+b12734's evaluation loop runs fused groups through the same
+ggml_cuda_try_fuse path, so the kept buffer is dropped at the same points:
+at the start of every graph compute, before any node of a group whose
+output overlaps the kept input, and when a node runs on another stream.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12734.
+
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 343f471..362c781 100644
+index cb2a3fc44..99da1f2eb 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1656,6 +1656,35 @@ struct ggml_backend_cuda_context {
+@@ -1589,6 +1589,35 @@ struct ggml_backend_cuda_context {
      ggml_cuda_pool & pool() {
          return pool(device);
      }
@@ -78,10 +88,10 @@ index 343f471..362c781 100644
  
  struct ggml_cuda_mm_fusion_args_host {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index be3b1e5..390a371 100644
+index aad46dc2b..6ac818933 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4389,7 +4389,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -5575,7 +5575,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      continue;
                  }
  
@@ -93,7 +103,7 @@ index be3b1e5..390a371 100644
  
                  if (nodes_to_skip != 0) {
  #ifdef GGML_CUDA_DEBUG
-@@ -4486,6 +4490,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+@@ -5667,6 +5671,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
  
  static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -102,10 +112,10 @@ index be3b1e5..390a371 100644
      ggml_cuda_set_device(cuda_ctx->device);
  
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index bff8439..2dc82f8 100644
+index 0edc948ed..88b53b9ed 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1536,12 +1536,31 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1670,12 +1670,31 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -135,12 +145,12 @@ index bff8439..2dc82f8 100644
          const int64_t s11 = src1->nb[1] / ts_src1;
          const int64_t s12 = src1->nb[2] / ts_src1;
          const int64_t s13 = src1->nb[3] / ts_src1;
--        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-+        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-        quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++        quantize_row_q8_1_cuda(src1_d, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1567,7 +1586,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1701,7 +1720,7 @@ void ggml_cuda_mul_mat_vec_q(
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
      mul_mat_vec_q_switch_type(

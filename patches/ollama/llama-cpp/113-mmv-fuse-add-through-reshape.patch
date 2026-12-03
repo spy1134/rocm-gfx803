@@ -1,5 +1,5 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-100-112): a matrix-vector product also performs the ADD that reads it
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+112-112): a matrix-vector product also performs the ADD that reads it
 through a reshape, so the ADD is no longer a dispatch of its own.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
 
@@ -51,11 +51,18 @@ GGML_CUDA_DISABLE_FUSION=1 turns this off with the other fusions.
 Numerics are unchanged: both kernels add the bias to the fully reduced dot
 product, one rounding as in the separate ADD, with no new fma.
 
+b12734
+------
+The diff applies to b12734 as it is.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12734.
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 390a371..1b9b876 100644
+index 6ac818933..d0f0e4d83 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3489,6 +3489,91 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -4574,6 +4574,91 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
      return false;
  }
  
@@ -147,7 +154,7 @@ index 390a371..1b9b876 100644
  // try and fuse nodes and return the number of nodes to skip
  static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
  
-@@ -4194,6 +4279,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -5349,6 +5434,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  

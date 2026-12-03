@@ -83,11 +83,15 @@ test-backend-ops GATED_DELTA_NET 94/94 against the CPU backend (b12734's
 cases include head size 128 at 64-512 tokens, two sequences, GQA, KDA and
 snapshot slots).
 
+With 114 applied first, launch_gated_delta_net carries 114's state_ids_t
+template parameter; the prompt kernel never takes it, because 114 reads
+the state from the cache row only for one-token steps.
+
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 526030007..e4bff614d 100644
+index a3ae8b4d0..eea69b562 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -273,6 +273,236 @@ gated_delta_net_cuda(const float * q,
+@@ -284,6 +284,236 @@ gated_delta_net_cuda(const float * q,
      }
  }
  
@@ -321,10 +325,10 @@ index 526030007..e4bff614d 100644
 +    return ((uintptr_t) p & 15) == 0;
 +}
 +
- template <bool KDA, bool keep_rs_t, bool replay = false>
+ template <bool KDA, bool keep_rs_t, bool replay = false, bool state_ids_t = false>
  static void launch_gated_delta_net(
          const float * q_d, const float * k_d, const float * v_d,
-@@ -285,6 +515,25 @@ static void launch_gated_delta_net(
+@@ -296,6 +526,25 @@ static void launch_gated_delta_net(
          int64_t neqk1, int64_t rq3,
          float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
      //TODO: Add chunked kernel for even faster pre-fill
@@ -332,7 +336,7 @@ index 526030007..e4bff614d 100644
 +    // stays on gated_delta_net_cuda, which keeps decode output bit-identical. So do calls that replay the
 +    // pending tokens of a speculative draft, which only gated_delta_net_cuda implements. The column kernel moves
 +    // the state as float4, so every state row start must be 16-byte aligned.
-+    if constexpr (!replay) {
++    if constexpr (!replay && !state_ids_t) {
 +        const bool col_ok = n_tokens > 1 && S_v == gdn_col::S_v && gdn_col_aligned(s_d) && gdn_col_aligned(state_d) &&
 +            (!keep_rs_t || state_slot_stride % 4 == 0);
 +        if (col_ok) {

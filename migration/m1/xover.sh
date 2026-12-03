@@ -6,7 +6,7 @@
 # 128 and 256 (q8_0), GQA 1/2/4/8, 4 K/V heads, 4096 keys. Two rounds, alternating; a speed step: it starts only at
 # load <= 4 with no desktop session, and the load is checked again once the card lock is held.
 . $LLAMA_TREE/migration/m1/lib.sh
-D=$R/workspace/scratch/rocm10/m1/libs/m1dev
+D=${XLIB:-$R/workspace/scratch/rocm10/m1/libs/m1dev}  # XLIB: another dev build with the same two changes
 QC='t=0; while ! awk -v l="$(cut -d" " -f1 /proc/loadavg)" "BEGIN{exit !(l<=4.0)}"; do [ $t -ge 300 ] && { echo "load $(cut -d" " -f1-3 /proc/loadavg) above 4 with the lock held: not run"; exit 99; }; sleep 15; t=$((t+15)); done'
 run() {
   . $LLAMA_TREE/container-args.sh; gfx803_gpu_args

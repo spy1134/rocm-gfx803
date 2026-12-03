@@ -10,6 +10,7 @@
 #          fit sizing the cache (B3's auto runs: start-ollama.sh's margin + 256 MiB), Qwen3.8 27B plain and with the
 #          MTP drafter (n 1), each with the card's VRAM sampled for the peak. MTP runs at fit target 1024 (B1's, which
 #          ran out of pool memory on B4's image) and at 1536 (B4's working figure).
+# TAG (default m1) ends the KL output labels; IMG and OUT (m1/lib.sh) select the image and the output directory.
 # Every step goes through workspace/gpu-step.sh (b3/lib.sh's step); a step with a .done marker in OUT is skipped.
 . $LLAMA_TREE/migration/m1/lib.sh
 MODE=${1:?usage: gate.sh check|risky|speed}
@@ -21,17 +22,17 @@ check)
     GPU_HEAVY=0 step tbo-all-${g%%:*} 7200 bash -c 'tbo "$1" -- -b ROCm0 -o "$2"' _ all-${g%%:*} "${g#*:}"
   done
   export FIT_PLUS_DESKTOP=1
-  step kld-g-ub1-old 5400 env FITT=2200 BASE=gemma-chat REF=$OLDREF $K gemma-chat-gpu-ub1-old-m1 $GEMMA $T/chat-text.txt 6 gpu -b 2048 -ub 1 $L
-  step kld-g-ub1     5400 env FITT=2200 BASE=gemma-chat $K gemma-chat-gpu-ub1-m1 $GEMMA $T/chat-text.txt 6 gpu -b 2048 -ub 1 $L
-  step kld-g-def     3600 env FITT=2200 BASE=gemma-chat $K gemma-chat-gpu-m1 $GEMMA $T/chat-text.txt 6 gpu $L
-  step kld-q-ub1     3600 env BASE=q35-text $K q35-text-gpu-ub1-m1 $Q35 $T/kld-text.txt 2 gpu -b 2048 -ub 1 $L
-  step kld-q-def     3600 env BASE=q35-text $K q35-text-gpu-m1 $Q35 $T/kld-text.txt 2 gpu $L
-  step kld-q38-def   3600 env BASE=q38-text $K q38-text-gpu-m1 $Q38 $T/kld-text.txt 2 gpu
-  step kld-q38-ub2   5400 env BASE=q38-text $K q38-text-gpu-ub2-m1 $Q38 $T/kld-text.txt 2 gpu -ub 2
+  step kld-g-ub1-old 5400 env FITT=2200 BASE=gemma-chat REF=$OLDREF $K gemma-chat-gpu-ub1-old-${TAG:-m1} $GEMMA $T/chat-text.txt 6 gpu -b 2048 -ub 1 $L
+  step kld-g-ub1     5400 env FITT=2200 BASE=gemma-chat $K gemma-chat-gpu-ub1-${TAG:-m1} $GEMMA $T/chat-text.txt 6 gpu -b 2048 -ub 1 $L
+  step kld-g-def     3600 env FITT=2200 BASE=gemma-chat $K gemma-chat-gpu-${TAG:-m1} $GEMMA $T/chat-text.txt 6 gpu $L
+  step kld-q-ub1     3600 env BASE=q35-text $K q35-text-gpu-ub1-${TAG:-m1} $Q35 $T/kld-text.txt 2 gpu -b 2048 -ub 1 $L
+  step kld-q-def     3600 env BASE=q35-text $K q35-text-gpu-${TAG:-m1} $Q35 $T/kld-text.txt 2 gpu $L
+  step kld-q38-def   3600 env BASE=q38-text $K q38-text-gpu-${TAG:-m1} $Q38 $T/kld-text.txt 2 gpu
+  step kld-q38-ub2   5400 env BASE=q38-text $K q38-text-gpu-ub2-${TAG:-m1} $Q38 $T/kld-text.txt 2 gpu -ub 2
   # q8_0 cache in one-token batches: the gfx803 decode kernels (102, 144) take only a q8_0 cache.
-  step kld-q8-q-ub1   3600 env BASE=q35-text $K q8-q35-text-gpu-ub1-m1 $Q35 $T/kld-text.txt 2 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1 $L
-  step kld-q8-g-ub1   7200 env FITT=2200 BASE=gemma-chat $K q8-gemma-chat-gpu-ub1-m1 $GEMMA $T/chat-text.txt 6 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1 $L
-  step kld-q8-q38-ub1 9000 env BASE=q38-text $K q8-q38-text-gpu-ub1-m1 $Q38 $T/kld-text.txt 2 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
+  step kld-q8-q-ub1   3600 env BASE=q35-text $K q8-q35-text-gpu-ub1-${TAG:-m1} $Q35 $T/kld-text.txt 2 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1 $L
+  step kld-q8-g-ub1   7200 env FITT=2200 BASE=gemma-chat $K q8-gemma-chat-gpu-ub1-${TAG:-m1} $GEMMA $T/chat-text.txt 6 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1 $L
+  step kld-q8-q38-ub1 9000 env BASE=q38-text $K q8-q38-text-gpu-ub1-${TAG:-m1} $Q38 $T/kld-text.txt 2 gpu -ctk q8_0 -ctv q8_0 -b 2048 -ub 1
   ;;
 risky)
   desktop_up && { echo "$(date +%T) NOT RUN risky set: a desktop session is up" | tee -a "$SUM"; exit 75; }

@@ -35,11 +35,19 @@ moe_overlap; patch 146 does the same for Gemma 4's dense MLP.
 Nothing is computed differently: the same kernels run on the same inputs,
 in a different order on the stream.
 
+
+Off switch
+----------
+LLAMA_MOE_OVERLAP=0 leaves the shared expert or dense MLP where the model
+builds it, so the overlap can be measured with and without in one build.
+
 NOT YET RE-VERIFIED ON REAL HARDWARE
+
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 5fef4c421..05dc6f668 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2708,12 +2708,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2708,12 +2708,33 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -49,6 +57,14 @@ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 +        ggml_tensor * overlap;
 +    } bctx = { &build_experts, gf, moe_overlap };
 +    moe_overlap = nullptr;
++    // LLAMA_MOE_OVERLAP=0 leaves the shared expert or dense MLP where the model builds it, to measure the overlap
++    static const bool overlap_off = [] {
++        const char * e = getenv("LLAMA_MOE_OVERLAP");
++        return e != nullptr && atoi(e) == 0;
++    }();
++    if (overlap_off) {
++        bctx.overlap = nullptr;
++    }
 +
      ggml_tensor * experts = cache.slots == nullptr ?
          build_experts(cur, selected_experts, nullptr, true) :
@@ -68,6 +84,7 @@ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
      if (down_exps_b) {
          experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
 diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ff155f14d..3efba3e3e 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -1147,6 +1147,11 @@ struct llm_graph_context {
@@ -83,6 +100,7 @@ diff --git a/src/llama-graph.h b/src/llama-graph.h
  
      ggml_tensor * layer_inp_dev;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index c92b84d9d..8517464c4 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -468,23 +468,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
@@ -139,6 +157,7 @@ diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
          cb(cur, "ffn_out", il);
      } else {
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 208aa49d2..9ddcd164d 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -550,23 +550,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
