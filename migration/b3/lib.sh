@@ -16,7 +16,13 @@ export R H B IMG LOCK OUT
 
 imgid() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null | cut -c8-19; }
 # A session on seat0 other than the greeter owns the monitors (the same test as workspace/gpu-step.sh).
-desktop_up() { loginctl list-sessions --no-legend 2>/dev/null | awk '$2 != 940 && $3 != "greeter" && $4 == "seat0" {f=1} END {exit !f}'; }
+desktop_up() {
+  local s
+  for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '$2 != 940 && $3 != "greeter" && $4 == "seat0" {print $1}'); do
+    case $(loginctl show-session "$s" -p State --value 2>/dev/null) in active|online) return 0;; esac
+  done
+  return 1
+}
 # VRAM the desktop holds: everything in use minus what ROCm processes hold (ROCm's free-memory figure misses it).
 desktop_mib() {
   local rocm=0 f
