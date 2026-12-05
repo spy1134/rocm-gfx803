@@ -1,0 +1,274 @@
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+140 and 149): the scheduler copies a device split's results that the next
+(CPU) split reads as soon as the device has computed them, instead of after
+the whole device split. Not gfx803-specific code; measured on gfx803.
+
+WHY
+---
+With MoE experts in system RAM, a token alternates per layer between a
+device split (attention, the router, the experts the MoE cache holds, and
+patch 112's shared expert or patch 146's dense MLP) and a CPU split (the
+routed experts the cache does not hold). The CPU split reads two results
+of the device split: the expert input (the FFN norm) and the selected
+expert ids. ggml_backend_sched_prefetch_inputs copies a next split's inputs
+to host memory before the current split computes, so that the CPU can
+start while the device still works, but it skips every input the current
+split itself writes. Those inputs are copied only when the next split
+starts, after the device has finished the whole split.
+
+As long as the cache's slot lookup read a slot map in host memory, the
+lookup began a split of its own and the norm and ids belonged to the
+split before it, so the copies did go out early. With patch 140's fixed
+slot map on the device the lookup stays on the device, the norm, ids,
+cached experts and shared expert or dense MLP form one split, and the CPU
+experts start only after all of it: on an RX 590 the device then sits
+between its last kernel of a layer and the first kernel that reads the CPU
+experts' result for 406 us on average per layer in Gemma 4 26B-A4B's
+generation (31 such waits, 12.6 ms of a ~40 ms token), against 190 us
+(5.3 ms per token) on this repository's llama.cpp b11232 stack. In Qwen3.6
+35B-A3B the wait is 385 us per layer. rocprof shows the device-to-host
+copies of the norm and ids queued after the cached experts and the dense
+MLP or shared expert instead of after the router.
+
+WHAT
+----
+ggml_backend_sched_prefetch_inputs finds, for each input of the next split
+that the current split writes, the last node that writes it. The split is
+then computed as two graph views: a head that ends after the last such
+node (extended over the nodes right after it that consume its last nodes,
+so that a backend still fuses chains like the router's top-k and weight
+normalization within one graph), and a tail with the rest. Between the two
+ggml_backend_sched_prefetch_late issues the device-to-host copies of those
+inputs and records the prefetch event that the next split waits on, as for
+the inputs copied before the split. Inputs the split does not write are
+copied before it as before. When nothing would be left for the tail, or
+an eval callback is set (which computes the split node range by node
+range), the split runs as one graph and the next split copies its inputs.
+
+ggml_graph_view shares the use counts and visited set of the split's
+graph, so fusion decisions see the whole split. The CUDA/HIP backend's
+per-graph state (patch 111's quantized-input reuse, the deferred state
+rows) is reset per graph_compute and only matched within the graph passed.
+
+Nothing is computed differently: the same kernels run on the same inputs;
+the copies are queued earlier on the same stream.
+
+Off switch
+----------
+GGML_SCHED_EARLY_HOST_INPUTS=0 computes every split as one graph and
+copies the inputs it writes when the next split starts.
+
+Verified on an RX 590 (correctness only): llama-perplexity KL divergence
+with GGML_SCHED_EARLY_HOST_INPUTS=0 as the base and the default against
+it, Gemma 4 26B-A4B and Qwen3.6 35B-A3B with the list cache at a fixed
+budget (cached experts on the card, misses on the CPU), one-token decodes,
+and Qwen3.6 35B-A3B at 16-token batches. All three are bit-identical:
+mean KL divergence 0.000000, same top token 100%, equal perplexity (Gemma
+2.0857; 35B 3.9045, at 16-token batches 3.9141); the maximum of 0.000056
+is the rounding of the stored base log-probabilities. rocprof traces of
+llama-server show the device-to-host copies of the CPU experts' inputs
+right after the router (Gemma 4) or the selected-id lookup (35B), before
+the cached experts; without the patch they follow the whole split.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE for speed.
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 3246cd898..febd4528a 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1273,8 +1273,10 @@ struct ggml_backend_sched {
+     int                  host_read_backend_id; // backend whose event is pending, -1 if none
+     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
+     int n_prefetched;
++    int n_prefetched_early;  // prefetched[0, n_prefetched_early) are copied before the split computes, the rest after its head
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++    bool early_host_inputs; // GGML_SCHED_EARLY_HOST_INPUTS, see ggml_backend_sched_prefetch_inputs
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2225,23 +2227,35 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     return false;
+ }
+ 
+-// the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
+-// are copied before this split computes, so that the next split waits for these copies instead of this split
+-// e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
+-static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
++// the inputs of the next split that are computed on the backend of this split, and copied to host memory, are copied
++// as soon as they are computed, so that the next split waits for these copies instead of for this whole split
++// e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits; or, with MoE
++// experts in system memory, the CPU computes the experts the device does not hold while the device computes the ones
++// it holds (and the shared expert or dense MLP), which follow the expert input and the router in the same split
++// the inputs this split does not write are copied before it computes; when it writes some of them, it is computed in
++// two parts, and the copies go between them (see ggml_backend_sched_prefetch_late)
++// returns the number of nodes in the first part: the split's node count when it is computed in one part
++static int ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
+     sched->n_prefetched = 0;
++    sched->n_prefetched_early = 0;
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    const int n_nodes = split->graph.n_nodes;
+     if (split_id + 1 >= sched->n_splits) {
+-        return;
++        return n_nodes;
+     }
+-    struct ggml_backend_sched_split * split = &sched->splits[split_id];
+     struct ggml_backend_sched_split * next  = &sched->splits[split_id + 1];
+     const int backend_id = split->backend_id;
+     ggml_backend_t backend = sched->backends[backend_id];
+     if (backend->iface.get_tensor_async == NULL) {
+-        return;
++        return n_nodes;
+     }
+ 
+-    for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
++    // inputs this split writes: they are read after the last node that writes them
++    struct ggml_tensor * late[GGML_SCHED_MAX_SPLIT_INPUTS];
++    int n_late = 0;
++    int head_end = 0;
++
++    for (int i = 0; i < next->n_inputs && sched->n_prefetched + n_late < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
+         struct ggml_tensor * input = next->inputs[i];
+         if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
+             continue;
+@@ -2251,19 +2265,22 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+             continue;
+         }
+ 
+-        // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
++        // only results of earlier splits or of this one, the copy callback of this split runs later and can write
++        // other tensors (e.g. the MoE cache)
+         const struct ggml_tensor * base = input->view_src ? input->view_src : input;
+         if (base->buffer == NULL || ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+             continue;
+         }
+ 
+-        // not if this split computes or writes the input
+-        bool written = false;
+-        for (int j = 0; j < split->graph.n_nodes && !written; j++) {
++        int last_write = -1;
++        for (int j = 0; j < n_nodes; j++) {
+             const struct ggml_tensor * node = split->graph.nodes[j];
+-            written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
++            if (!ggml_is_view_op(node->op) && (node == base || node->view_src == base)) {
++                last_write = j;
++            }
+         }
+-        if (written) {
++        // with an eval callback the split is computed node range by node range, see compute_splits
++        if (last_write >= 0 && (!sched->early_host_inputs || sched->callback_eval)) {
+             continue;
+         }
+ 
+@@ -2272,18 +2289,70 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+             sched->prefetch_events[backend_id] = ggml_backend_event_new(backend->device);
+         }
+         if (sched->prefetch_events[backend_id] == NULL) {
+-            return;
++            return n_nodes;
+         }
+ 
++        if (last_write >= 0) {
++            late[n_late++] = input;
++            head_end = std::max(head_end, last_write + 1);
++            continue;
++        }
+         ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+         sched->prefetched[sched->n_prefetched++] = input;
+     }
++    sched->n_prefetched_early = sched->n_prefetched;
++
++    if (n_late > 0) {
++        // the nodes right after the head that consume its last nodes stay in it: a backend fuses such a chain (e.g. the
++        // MoE router's top-k, get_rows and weight normalization, or a norm and its weight) only within one graph
++        const int last = head_end - 1;
++        while (head_end < n_nodes) {
++            const struct ggml_tensor * t = split->graph.nodes[head_end];
++            bool consumes = false;
++            for (int k = 0; k < GGML_MAX_SRC && t->src[k] != NULL && !consumes; k++) {
++                const struct ggml_tensor * src = t->src[k]->view_src ? t->src[k]->view_src : t->src[k];
++                for (int j = last; j < head_end && !consumes; j++) {
++                    consumes = split->graph.nodes[j] == src || split->graph.nodes[j] == t->src[k];
++                }
++            }
++            if (!consumes) {
++                break;
++            }
++            head_end++;
++        }
++        // with nothing left after the head, the next split copies them when it starts
++        if (head_end < n_nodes) {
++            for (int i = 0; i < n_late; i++) {
++                sched->prefetched[sched->n_prefetched++] = late[i];
++            }
++        }
++    }
+ 
+     if (sched->n_prefetched > 0) {
+         sched->prefetch_split      = split_id + 1;
+         sched->prefetch_backend_id = backend_id;
+-        ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+     }
++    if (sched->n_prefetched == sched->n_prefetched_early) {
++        if (sched->n_prefetched > 0) {
++            ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
++        }
++        return n_nodes;
++    }
++    return head_end;
++}
++
++// after the first part of a split that is computed in two parts: copies the inputs of the next split that the first
++// part wrote; the event covers the copies made before the split as well
++static void ggml_backend_sched_prefetch_late(ggml_backend_sched_t sched) {
++    const int backend_id = sched->prefetch_backend_id;
++    ggml_backend_t backend = sched->backends[backend_id];
++    const struct ggml_backend_sched_split * next = &sched->splits[sched->prefetch_split];
++    for (int i = sched->n_prefetched_early; i < sched->n_prefetched; i++) {
++        struct ggml_tensor * input = sched->prefetched[i];
++        struct ggml_tensor * input_cpy = tensor_copy(input, next->backend_id, sched->cur_copy);
++        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
++    }
++    ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+ }
+ 
+ static void ggml_backend_sched_wait_host_read(ggml_backend_sched_t sched) {
+@@ -2349,7 +2418,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+-        ggml_backend_sched_prefetch_inputs(sched, split_id);
++        const int head_end = ggml_backend_sched_prefetch_inputs(sched, split_id);
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+@@ -2357,7 +2426,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
+-        if (!sched->callback_eval) {
++        if (head_end < split->graph.n_nodes) {
++            struct ggml_cgraph head = ggml_graph_view(&split->graph, 0, head_end);
++            struct ggml_cgraph tail = ggml_graph_view(&split->graph, head_end, split->graph.n_nodes);
++            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &head);
++            if (ec == GGML_STATUS_SUCCESS) {
++                ggml_backend_sched_prefetch_late(sched);
++                ec = ggml_backend_graph_compute_async(split_backend, &tail);
++            }
++            if (ec != GGML_STATUS_SUCCESS) {
++                ggml_backend_sched_wait_host_read(sched);
++                return ec;
++            }
++        } else if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 ggml_backend_sched_wait_host_read(sched);
+@@ -2430,6 +2511,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
+         for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
+             sched->host_read_tried[b] = v != NULL && v[0] == '0';
+         }
++        // GGML_SCHED_EARLY_HOST_INPUTS=0: inputs a split writes are copied when the next split starts, for measuring
++        const char * e = getenv("GGML_SCHED_EARLY_HOST_INPUTS");
++        sched->early_host_inputs = !(e != NULL && e[0] == '0');
+     }
+ 
+     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");

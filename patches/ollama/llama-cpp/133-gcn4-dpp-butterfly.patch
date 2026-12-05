@@ -34,7 +34,8 @@ WHAT
 common.cuh: ggml_cuda_butterfly_xor<group>(x, offset) for int, float and
 half2, used by warp_reduce_sum, warp_reduce_max, warp_reduce_all and
 warp_reduce_any. topk-moe.cu and quantize.cu use it in their own
-butterflies. The Hadamard transform in fwht keeps its shuffles: its
+butterflies; fattn-tile.cuh picks per tile kernel (see b12734 below).
+The Hadamard transform in fwht keeps its shuffles: its
 partners hold different values, so no rotation can stand in for them.
 
 Result on an RX 590 (Qwen3.6 35B-A3B Q4_K_M, experts in system RAM, q8_0
@@ -65,16 +66,27 @@ AMDGPU_TARGETS=gfx803, then with and without the patch:
 b12734
 ------
 The butterfly helper and its call sites carry over; b12734 adds no new
-xor butterflies in these files. Compiled for gfx803 the change shifts the
-register allocation of the flash-attention tile kernels, which reduce
-through warp_reduce_*: 144 of them spill less and 65 more, among them the
-head-256 and head-512 tiles (flash_attn_tile<512, 512, 1, 4> 717 -> 1,160
-spill instructions, scratch 2,832 -> 3,192 bytes per lane;
-flash_attn_tile<256, 256, 4, 8> 607 -> 1,182, scratch 2,292 -> 2,192).
-Whether that costs time at Gemma 4's head sizes is unmeasured.
+xor butterflies in these files. b12734's flash-attention tile kernels
+reduce their row maxima and sums through warp_reduce_*, and there the DPP
+steps change the register allocation: on an RX 590 the tiles that serve
+several query heads at head sizes 64-128 lose their spills and run 3-5x
+faster at head 64 and about 2x at head 128 for the 4-8-row batches that
+reach them, while the 32-column tiles at head 256 and the tiles of every
+larger head size spill about twice as much (flash_attn_tile<256, 256, 4,
+8> 607 -> 1,182 spill instructions, 1.6-1.9x slower;
+flash_attn_tile<512, 512, 1, 4> 717 -> 1,160). fattn-tile.cuh therefore
+reduces through flash_attn_tile_reduce_max/sum, which on gfx803 take the
+shuffle butterfly for those tiles (head size above 256, or 256 with 32 or
+more columns) and warp_reduce_* for the others. Every tile kernel then has
+the register allocation of the better of the two (the compiled tables
+match the shuffle build for the former and the DPP build for the latter
+kernel for kernel). Both butterflies give the same bits.
 
 The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12734.
+Verified with b12734 on an RX 590 (correctness only): test-backend-ops
+FLASH_ATTN_EXT 4370/4370 (stock cases) and 6421/6421 (the gfx803 kernel
+cases, also with fully masked rows).
+NOT YET RE-VERIFIED ON REAL HARDWARE for speed with b12734.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 index 6ef475f0b..cf71148e5 100644
@@ -209,6 +221,85 @@ index 6ef475f0b..cf71148e5 100644
     }
     return x;
  }
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index b58a47f9a..182ddb338 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -611,6 +611,47 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
+     ggml_cuda_unroll<5>{}(load);
+ }
+ 
++// The reductions of the tile kernels. On gfx803 the DPP butterfly of warp_reduce_* changes how these kernels are
++// register-allocated. Up to head size 256 it removes most spills of the tiles that serve several query heads (on an
++// RX 590 3-5x faster at head size 64, about 2x at 128 for the 4-8-row batches that reach the tile kernel). The
++// 32-column tiles at head size 256 and every tile above it spill about twice as much with it
++// (flash_attn_tile<256, 256, 4, 8> 607 -> 1,182 spill instructions, 1.6-1.9x slower; <512, 512, 1, 4> 717 -> 1,160),
++// so they keep the shuffle butterfly. Both give the same bits.
++template <int DKQ, int ncols>
++static constexpr bool flash_attn_tile_shuffle_reduce() {
++#if defined(GGML_USE_HIP) && defined(GCN4)
++    return DKQ > 256 || (DKQ == 256 && ncols >= 32);
++#else
++    return false;
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
++}
++
++template <int width, int DKQ, int ncols>
++static __device__ __forceinline__ float flash_attn_tile_reduce_max(float x) {
++    if constexpr (flash_attn_tile_shuffle_reduce<DKQ, ncols>()) {
++#pragma unroll
++        for (int offset = width/2; offset > 0; offset >>= 1) {
++            x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
++        }
++        return x;
++    } else {
++        return warp_reduce_max<width>(x);
++    }
++}
++
++template <int width, int DKQ, int ncols>
++static __device__ __forceinline__ float flash_attn_tile_reduce_sum(float x) {
++    if constexpr (flash_attn_tile_shuffle_reduce<DKQ, ncols>()) {
++#pragma unroll
++        for (int offset = width/2; offset > 0; offset >>= 1) {
++            x += ggml_cuda_shfl_xor(x, offset, width);
++        }
++        return x;
++    } else {
++        return warp_reduce_sum<width>(x);
++    }
++}
++
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+     bool use_logit_softcap, bool oob_check, typename T_vec_dot>
+@@ -775,7 +816,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             }
+         }
+ 
+-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
++        KQ_max_new[jc0] = flash_attn_tile_reduce_max<warp_size, DKQ, ncols1*ncols2>(KQ_max_new[jc0]);
+     }
+ 
+     if constexpr (np == 1) {
+@@ -788,7 +829,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+         }
+         __syncthreads();
+         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
+-        KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
++        KQ_max_new[0] = flash_attn_tile_reduce_max<np, DKQ, ncols1*ncols2>(KQ_max_new[0]);
+     }
+ 
+     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
+@@ -1114,7 +1155,7 @@ static __global__ void flash_attn_tile(
+ 
+ #pragma unroll
+     for (int jc0 = 0; jc0 < cpw; ++jc0) {
+-        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
++        KQ_sum[jc0] = flash_attn_tile_reduce_sum<warp_size, DKQ, ncols1*ncols2>(KQ_sum[jc0]);
+     }
+ 
+     if constexpr (np > 1) {
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
 index 23936c305..6d12c2f92 100644
 --- a/ggml/src/ggml-cuda/quantize.cu

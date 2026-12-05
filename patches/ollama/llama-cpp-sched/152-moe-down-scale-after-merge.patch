@@ -1,0 +1,163 @@
+llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+140 and 149): a MoE layer split between patch 140's expert cache and the
+CPU applies its per-expert output scales once, after the two halves are
+added, instead of once on each half. Not gfx803-specific code; measured on
+gfx803.
+
+WHY
+---
+Gemma 4 26B-A4B multiplies each layer's expert outputs by a per-expert
+scale, blk.N.ffn_down_exps.scale. b12734 builds the scale into
+build_lora_mm_id, right after the down projection: it repeats the scale
+vector over the tokens, looks up the selected experts' entries with
+get_rows and multiplies. A layer that patch 140 splits between the experts
+the cache holds and the misses the CPU computes builds the experts twice,
+so the scale lookup and multiply run twice: three extra kernels per layer
+on the device half, and on the CPU half the same three operations, whose
+scale vector patch 149 keeps on the device, so the CPU split reads it from
+there. Gemma 4 with the list cache splits up to 30 layers per token.
+
+Each half writes zero rows for the experts the other half computes, so
+scaling the sum of the halves gives the same values as adding the scaled
+halves. After the add the scale also sits next to the router weights,
+where patch 119's weighted reduction reads both in one kernel
+((experts * scale) * weight, the form b12734's matcher already accepts).
+
+WHAT
+----
+build_moe_ffn: when the layer reads the cache and computes misses on the
+CPU (cache.cpu_ids set), has a down-projection scale, no down bias, no
+LoRA adapters and no bf16 down-projection rescaling, the down projections
+of both halves are built without the scale, and the merged experts are
+multiplied by the scales of the selected experts. The scale lookup is
+added to the graph before the experts, so that the add of the two halves
+stays right before the weighted reduction (patch 116's tail match looks
+for it there). Every other layer builds the scale as before.
+
+build_expert_scales looks up the scales of a contiguous id tensor with
+one get_rows on the [1, n_expert] scale vector, without repeating it over
+the tokens; non-contiguous ids keep the repeat.
+
+Nothing is computed differently: each expert row is multiplied by the
+same scale and the same router weight, in the same order.
+
+Verified on an RX 590 (correctness only): Gemma 4 26B-A4B with the list
+cache at a fixed budget, one-token decodes, llama-perplexity with this
+patch against the same ggml libraries without it: mean KL divergence
+0.000000, same top token 100%, perplexity 2.0857 on both.
+test-backend-ops GET_ROWS 228/228, MUL 143/143, MUL_MAT_ID 1077/1077.
+rocprof: a Gemma 4 token dispatches 1,308 kernels instead of 1,458 (the
+scale lookups and multiplies on each half are gone).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE for speed.
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 05dc6f668..02c533597 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1926,8 +1926,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * cur, // ggml_tensor * b
+           ggml_tensor * ids,
+           ggml_tensor * slots,
+-                 bool   cached) const {
+-    ggml_tensor * w_s = model.get_w_scale(w);
++                 bool   cached,
++                 bool   scale) const {
++    ggml_tensor * w_s = scale ? model.get_w_scale(w) : nullptr;
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     // the experts in the MoE cache are selected by their slots
+@@ -1943,12 +1944,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     prec_policy.apply(res, w);
+ 
+     if (w_s) {
+-        const int64_t n_expert = w_s->ne[0];
+-        const int64_t n_tokens = cur->ne[2];
+-        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+-        s = ggml_get_rows(ctx0, s, ids);
+-        res = ggml_mul(ctx0, res, s);
++        res = ggml_mul(ctx0, res, build_expert_scales(w_s, ids));
+     }
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+@@ -1973,6 +1969,22 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     return res;
+ }
+ 
++ggml_tensor * llm_graph_context::build_expert_scales(ggml_tensor * w_s, ggml_tensor * ids) const {
++    const int64_t n_expert = w_s->ne[0];
++    ggml_tensor * s;
++    if (ggml_is_contiguous(ids)) {
++        // one lookup of all selected ids in the [1, n_expert] scales
++        s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, w_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, ggml_nelements(ids)));
++        s = ggml_reshape_3d(ctx0, s, 1, ids->ne[0], ids->ne[1]);
++    } else {
++        // get_rows reads ids of shape [n_expert_used, n_tokens] from one matrix per token
++        s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
++        s = ggml_repeat_4d(ctx0, s, 1, n_expert, ids->ne[1], 1);
++        s = ggml_get_rows(ctx0, s, ids);
++    }
++    return s;
++}
++
+ ggml_tensor * llm_graph_context::build_norm(
+          ggml_tensor * cur,
+          ggml_tensor * mw,
+@@ -2557,6 +2569,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(cur, "ffn_moe_weighted", il);
+     }
+ 
++    // a layer split between the MoE cache and the CPU scales its down projection once, after the two halves are
++    // added: an expert's row from the side that did not compute it is zero, so the products are the same, and the
++    // scale then sits next to the router weights, where the weighted reduction reads both
++    // the scales are looked up before the experts, so that the add of the halves stays right before the reduction
++    ggml_tensor * down_exps_s = cache.cpu_ids != nullptr && down_exps_b == nullptr && loras->empty() &&
++        !llm_arch_mmid_down_bf16(arch) ? model.get_w_scale(down_exps) : nullptr;
++    ggml_tensor * down_scales = nullptr;
++    if (down_exps_s) {
++        down_scales = build_expert_scales(down_exps_s, selected_experts);
++        cb(down_scales, "ffn_moe_down_scales", il);
++        ggml_build_forward_expand(gf, down_scales);
++    }
++
+     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
+     // ids are the selected experts, for the biases and scales
+     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+@@ -2698,7 +2723,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, down_exps_s == nullptr); // [n_embd, n_expert_used, n_tokens]
+         cb(experts, "ffn_moe_down", il);
+ 
+         if (amax_src1.scale_s) {
+@@ -2736,6 +2761,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                     return res;
+                 }, &bctx);
+ 
++    if (down_scales) {
++        experts = ggml_mul(ctx0, experts, down_scales);
++        cb(experts, "ffn_moe_down_scaled", il);
++    }
++
+     if (down_exps_b) {
+         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+         cb(experts, "ffn_moe_down_biased", il);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 3efba3e3e..4e530e81f 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1210,7 +1210,11 @@ struct llm_graph_context {
+               ggml_tensor * cur, // ggml_tensor * b
+               ggml_tensor * ids,
+               ggml_tensor * slots  = nullptr,
+-                     bool   cached = true) const;
++                     bool   cached = true,
++                     bool   scale  = true) const;
++
++    // the per-expert scales w_s of the experts in ids: [1, n_expert_used, n_tokens]
++    ggml_tensor * build_expert_scales(ggml_tensor * w_s, ggml_tensor * ids) const;
+ 
+     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
+     // keep both individual values and Q8 activation block sums within F16 range

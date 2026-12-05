@@ -16,10 +16,13 @@ same as the router's, so nothing makes it wait for the routed experts. On
 an RX 590 the shared expert is about 80 us of device work per layer, 40
 layers per token.
 
-b12734's MoE cache already places its lookup in a split of its own and
-copies the CPU split's inputs before it, so the CPU starts while the device
-computes the cached experts; anything added to the graph right after the
-cached experts runs in that same window.
+The CPU split's inputs (the expert input and the selected expert ids) are
+copied to host memory as soon as the device has computed them: by b12734's
+scheduler where the cache's slot lookup starts a split of its own, and by
+patch 151 where patch 140's slot map on the device keeps the lookup in the
+device split. The CPU starts while the device computes the cached experts;
+anything added to the graph right after the cached experts runs in that
+same window.
 
 WHAT
 ----
