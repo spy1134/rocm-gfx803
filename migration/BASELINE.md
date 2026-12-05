@@ -144,6 +144,8 @@ limit of 1e-7 (`llm/tbo-run1.log`); the same case passed in the second run and i
 | | -ub 1, hot list (5,151 MiB) | 0.005694 ± 0.000270 | 96.92% | 3.9154 |
 | Qwen3.8 27B (UD-Q4_K_M), plain text 2 x 2048 | default batch | 0.001655 ± 0.000045 | 97.75% | 4.7630 / 4.7582 |
 | | -ub 2 (MTP verify batch) | 0.001668 ± 0.000052 | 97.85% | 4.7749 |
+| Qwen3.5 9B (Heretic Q4_K_M), plain text 2 x 2048 | default batch | 0.003833 ± 0.000117 | 96.48% | 5.5039 / 5.5003 |
+| | -ub 2 (MTP verify batch) | 0.003786 ± 0.000103 | 97.07% | 5.5020 |
 
 The hot-list figure depends on the hot budget, which follows free VRAM at load (here `LLAMA_ARG_FIT_TARGET=2200`).
 The Gemma 4 text is chat-formatted, but in the reference file its turn markers are tokenized as plain text
@@ -167,10 +169,16 @@ through Ollama (`start-ollama.sh` defaults, q8_0 KV cache, hot lists from `ollam
 | Qwen3.6 35B :32k, load 2 | 36.12 | 589.5 / 38.00 | 568.3 / 37.85 | 7,807 MiB | same | 8f5586045dad |
 | Qwen3.8 27B plain | 3.31 | 62.5 / 3.20 | 61.6 / 2.74 | 7,809 MiB | | b59f1286715d |
 | Qwen3.8 27B MTP n1 (79% accepted) | 4.14 | 60.0 / 3.46 | 59.1 / 2.87 | 8,140 MiB | | 2bf65f4d4420 |
+| Qwen3.5 9B plain, load 1 | 31.41 | 263.7 / 30.93 | 254.7 / 30.28 | 6,290 MiB | | 04e82b07516f |
+| Qwen3.5 9B plain, load 2 | 31.46 | 264.3 / 31.05 | 255.1 / 30.36 | 6,241 MiB | | 04e82b07516f |
+| Qwen3.5 9B MTP n1 (83% accepted) | 31.89 | 254.6 / 29.29 | 244.7 / 30.34 | | | f0ba4c61b463 |
 
 Prompt sizes: 2,013 / 8,012 tokens (Gemma), 2,052 / 8,141 (Qwen). All 11 texts are identical between the two loads
 of each Ollama model. Qwen3.8 27B with MTP gives text different from plain in 7 of 11 requests (the verify batch has
-different numerics), coherent in both; compare MTP with MTP. The MTP run fills the card to 8,140 MiB. Texts and
+different numerics), coherent in both; compare MTP with MTP. The MTP run fills the card to 8,140 MiB. The Qwen3.5 9B rows (measured 2026-12-05 with `phase0/llm9b.sh`, same image, its llama-server, 32k, q8_0
+KV; the model file carries its own MTP head) replace the 27B as the dense gate model, whose file is no longer kept;
+the whole 9B runs on the card, so its rows measure GPU kernels and not the CPU. Its MTP head gains only 1.5%: a
+verify batch of two tokens costs nearly two single-token passes on this stack. Texts and
 timings: `llm/bench/<label>.json`; the md5 is of the JSON list of the six greedy texts.
 
 ## Missing or not measured
