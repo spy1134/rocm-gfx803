@@ -71,8 +71,8 @@ for v in $VARIANTS; do
   qstep p-fa-$v 3600 bash -c 'vtbo "$1" "$2" -e GGML_TBO_GCN4=perf -- perf -b ROCm0 -o FLASH_ATTN_EXT -p "hsk=(64|128|256|512)"' _ p-fa-$v "$v"
 done
 
-# 6. End to end on the image (M1's speed set: Gemma 4 and Qwen3.6 35B with the hot lists, Qwen3.8 27B plain and with
-#    the MTP drafter, peak VRAM), then B6's image under the same conditions as the reference (OUT=$A8/out-b6).
+# 6. End to end on the image (M1's speed set: Gemma 4 and Qwen3.6 35B with the hot lists, Qwen3.5 9B plain and with
+#    its MTP head, peak VRAM), then B6's image under the same conditions as the reference (OUT=$A8/out-b6).
 run env TAG=a8 "$D8/../m1/gate.sh" speed
 run env TAG=b6ref IMG=b6-ollama:b12734 OUT=$A8/out-b6 "$D8/../m1/gate.sh" speed
 

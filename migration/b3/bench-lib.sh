@@ -1,17 +1,23 @@
 # Sourced by the B3 drivers after lib.sh: B1's models and Ollama 0.40.19's llama-server arguments for their tags
 # (migration/b1/bench-lib.sh), and bench LABEL NPRED MODEL ARGS...: one server start from the B3 build (srv.sh),
-# one llmbench pass, a clean stop with the log in OUT/srv-LABEL.log. Fit target: start-ollama.sh's margin.
+# one llmbench pass, a clean stop with the log in OUT/srv-LABEL.log. Fit target: start-ollama.sh's margin (plus
+# FITT_EXTRA), or llama-server's default with FITT_NONE=1.
 . $LLAMA_TREE/migration/b1/bench-lib.sh
 HOT=/moe-hot
 bench3() {
   local l=$1 n=$2 m=$3; shift 3
-  export FITT=$(( $(ollama_fitt) + ${FITT_EXTRA:-0} )); echo "fit target: $FITT  load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
+  if [ "${FITT_NONE:-0}" = 1 ]; then
+    unset FITT; echo "fit target: llama-server's default  load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
+  else
+    export FITT=$(( $(ollama_fitt) + ${FITT_EXTRA:-0} )); echo "fit target: $FITT  load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
+  fi
   # a speed run counts only below load 4. The one-minute average still carries the previous card job's CPU work for a
   # few minutes, so wait up to 5 minutes for it to decay before giving the card back
   local t
   for t in $(seq 30); do awk '{exit !($1 > 4)}' /proc/loadavg || break; sleep 10; done
   echo "load before the server: $(cut -d' ' -f1-3 /proc/loadavg)"
-  if awk '{exit !($1 > 4)}' /proc/loadavg; then echo "CONTENDED at start"; return 3; fi
+  # BENCH_ALLOW_CONTENDED=1: the caller has waited long enough and takes the run with the mark instead
+  if awk '{exit !($1 > 4)}' /proc/loadavg; then echo "CONTENDED at start"; [ "${BENCH_ALLOW_CONTENDED:-0}" = 1 ] || return 3; fi
   "$H/srv.sh" "$l" "$m" -lv 4 "$@" || return 1
   rm -f "${OUT:?}/cpu-${l:?}.txt"; "$H/cpusample.sh" "$OUT/cpu-$l.txt" & local sp=$!
   python3 "$H/llmbench.py" server x "$l" "$OUT/bench" "$n"; local rc=$?

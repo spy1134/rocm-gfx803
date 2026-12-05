@@ -30,7 +30,7 @@ step t138-b6 7200 bash -c '. $LLAMA_TREE/container-args.sh; gfx803_gpu_args
 run "$D6/queue-diag2.sh"
 
 # 5. Profiles of a generated token (llama-server under rocprof): the 35B on the baseline and M1 images (Gemma's pair
-#    is done), then both models on the B6 image; the 27B's layer placement on B1, B4 and M1 (explains its gen loss).
+#    is done), then both models on the B6 image; the dense model (Qwen3.5 9B) on M1 and B6 (llama-completion).
 run "$D6/queue-prof3.sh"
 run "$D6/queue-prof4.sh"
 step ps-g-b6 2400 env EXTRA_FIT=256 "$D6/profsrv.sh" g-b6s b6-ollama:b12734 /opt/b1/bin/llama-server gemma $L
@@ -49,7 +49,7 @@ for lib in m1img 103-133; do
 done
 
 # 7. Crossover of the gfx803 prompt attention kernels (129-131) against the merged tile kernel, with 1-3 query rows
-#    and the 27B's shape in the list (b6b carries both), then B5's crossover table with the merged library.
+#    and GQA 6 at head 256 in the list (b6b carries both), then B5's crossover table with the merged library.
 qstep xover-b6 7200 env XLIB=$B6/libs/b6b "$D6/../m1/xover.sh"
 qstep b5-stage-b6 7200 bash -c 'mkdir -p $REPO/workspace/scratch/rocm10/b5/libs/b6 &&
   cp $B6/libs/b6b/libggml-hip.so $REPO/workspace/scratch/rocm10/b5/libs/b6/ &&

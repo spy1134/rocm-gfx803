@@ -7,6 +7,10 @@ MTP=$R/ollama/import/qwen3.8-27b/mtp-Qwen3.8-27B-Q4_0.gguf
 GEMMA_ARGS="-c 65536 -np 1 --load-mode none -ctk q8_0 -ctv q8_0 -fa auto -b 1024 -ub 1024"
 Q35_ARGS="-c 32768 -np 1 --load-mode none -ctk q8_0 -ctv q8_0 -fa auto -b 2048 -ub 2048"
 Q38_ARGS="--jinja -fa on -ctk q8_0 -ctv q8_0 -c 32768 -np 1 --load-mode none"
+# Qwen3.5 9B (the dense gate model) carries its MTP head in the model file, so its drafter needs no -md.
+Q9=import/qwen3.5-9b-heretic-ara/Qwen3.5-9B-Heretic-Q4_K_M.gguf
+Q9_ARGS="--jinja -fa on -ctk q8_0 -ctv q8_0 -c 32768 -np 1 --load-mode none"
+Q9_MTP="--spec-type draft-mtp --spec-draft-n-max 1"
 ollama_fitt() {  # start-ollama.sh's margin
   local rocm=0 f
   for f in /sys/class/kfd/kfd/proc/*/vram_*; do [ -r "$f" ] && rocm=$(( rocm + $(cat "$f") )); done
@@ -23,5 +27,5 @@ bench() {  # LABEL NPRED FITT(ollama|none|N) MODEL ARGS...: one server start, on
   grep -E 'MoE experts|moe_cache|model buffer size|KV buffer size|compute buffer size|offloaded|draft acceptance|fitting params|projected' "$OUT/srv-$l.log" | tail -14
   return $rc
 }
-export GEMMA Q35 Q38 MTP GEMMA_ARGS Q35_ARGS Q38_ARGS
+export GEMMA Q35 Q38 MTP Q9 GEMMA_ARGS Q35_ARGS Q38_ARGS Q9_ARGS Q9_MTP
 export -f bench vram ollama_fitt

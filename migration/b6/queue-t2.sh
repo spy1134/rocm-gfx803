@@ -3,7 +3,7 @@
 # library BASELIB (default 103-133: 103 and 133 only). Correctness: every op of test-backend-ops in four groups, the
 # skipped-id set and the masked-row set (headless only, GPU_RISKY). Bit identity of the fusions 111/113-116: the logits
 # of one-token decodes (-ub 1, 2 chunks) of Qwen3.6 35B (list cache at a fixed budget, so both runs hold the same
-# experts), Gemma 4 and Qwen3.8 27B with BASELIB written as a reference, then LIB compared against it (KLD 0 and equal
+# experts), Gemma 4 and Qwen3.5 9B with BASELIB written as a reference, then LIB compared against it (KLD 0 and equal
 # perplexity = bit-identical).
 . $LLAMA_TREE/migration/b6/lib.sh
 LIB=${1:-b6a} BL=${2:-103-133}
@@ -22,6 +22,6 @@ step bid-q-$BL  3600 env DENV="$(lv $BL)"  $K bid-q-$BL  $Q35 $T/kld-text.txt 2 
 step bid-q-$LIB 3600 env DENV="$(lv $LIB)" BASE=bid-q-$BL $K bid-q-$LIB-gpu $Q35 $T/kld-text.txt 2 gpu -b 2048 -ub 1 $QL
 step bid-g-$BL  3600 env DENV="$(lv $BL)"  $K bid-g-$BL  $GEMMA $T/chat-text.txt 2 gpubase -b 2048 -ub 1 $GL
 step bid-g-$LIB 3600 env DENV="$(lv $LIB)" BASE=bid-g-$BL $K bid-g-$LIB-gpu $GEMMA $T/chat-text.txt 2 gpu -b 2048 -ub 1 $GL
-step bid-d-$BL  5400 env DENV="$(lv $BL)"  $K bid-d-$BL  $Q38 $T/kld-text.txt 1 gpubase -b 2048 -ub 1
-step bid-d-$LIB 5400 env DENV="$(lv $LIB)" BASE=bid-d-$BL $K bid-d-$LIB-gpu $Q38 $T/kld-text.txt 1 gpu -b 2048 -ub 1
+step bid-d9-$BL  3600 env DENV="$(lv $BL)"  $K bid-d9-$BL  $Q9 $T/kld-text.txt 1 gpubase -b 2048 -ub 1
+step bid-d9-$LIB 3600 env DENV="$(lv $LIB)" BASE=bid-d9-$BL $K bid-d9-$LIB-gpu $Q9 $T/kld-text.txt 1 gpu -b 2048 -ub 1
 echo "T2 $LIB DONE $(date -Is): $FAILS step(s) FAILED" | tee -a "$SUM"

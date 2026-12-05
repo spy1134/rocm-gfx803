@@ -15,8 +15,8 @@ TARGET_T = {'12', '13', '14', '8', '6', '23'}
 TARGET_D = {'64', '128', '256', '512'}
 
 def family(n):
-    """(family, target): target marks the kernels the three baseline models (Gemma 4 26B, Qwen3.6 35B, Qwen3.8 27B)
-    reach: their weight types, their head sizes, and the patched prompt and decode paths."""
+    """(family, target): target marks the kernels the gate models (Gemma 4 26B, Qwen3.6 35B and the dense one, Qwen3.5
+    9B) reach: their weight types, their head sizes, and the patched prompt and decode paths."""
     def t(m): return T.get(m, 'type' + m)
     if m := re.match(r'_ZL9mul_mat_qIL9ggml_type(\d+)E', n):
         return ('mmq ' + t(m.group(1)), m.group(1) in TARGET_T)

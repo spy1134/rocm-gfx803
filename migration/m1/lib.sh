@@ -9,8 +9,10 @@ M1=$LLAMA_TREE/migration/m1
 K=$H/kld.sh
 T=$R/workspace/baseline-6.4.4/llm/texts
 OLDREF=$R/workspace/baseline-6.4.4/llm/ref
+# b3/kld.sh's default reference directory: CPU logits of the b12734 build (B1's for Gemma 4 and Qwen3.6 35B).
+NEWREF=$R/workspace/scratch/rocm10/b1/ref
 L="--moe-cache-cpu-share 1 --moe-cache-list $HOT"
-export M1 K T OLDREF L
+export M1 K T OLDREF NEWREF L
 # tbo LABEL ENV... -- ARGS...: the image's own test-backend-ops, ROCm0 against the CPU; the full log in OUT.
 tbo() {
   local l=$1 e=(); shift
@@ -24,14 +26,17 @@ tbo() {
   grep -q 'tests passed' "$OUT/tbo-$l.full.log" || return 1
   return $rc
 }
-# benchm LABEL NPRED FITT MODEL ARGS...: B3's bench3 with a fixed fit target (a number) or start-ollama.sh's margin
-# plus N ("ollama+N"), and the card's VRAM sampled every half second for the peak (OUT/vram-LABEL.txt).
+# benchm LABEL NPRED FITT MODEL ARGS...: B3's bench3 with a fixed fit target (a number), start-ollama.sh's margin
+# plus N ("ollama+N") or llama-server's default ("none"), and the card's VRAM sampled every half second for the peak
+# (OUT/vram-LABEL.txt).
 benchm() {
   local l=$1 n=$2 ft=$3 m=$4; shift 4
   rm -f "$OUT/vram-$l.txt"; "$M1/vrampeak.sh" "$OUT/vram-$l.txt" & local vp=$!
   local rc
   if [[ $ft = ollama+* ]]; then
     FITT_EXTRA=${ft#ollama+} bench3 "$l" "$n" "$m" "$@"; rc=$?
+  elif [ "$ft" = none ]; then
+    FITT_NONE=1 bench3 "$l" "$n" "$m" "$@"; rc=$?
   else
     ollama_fitt() { echo "$ft"; }; export -f ollama_fitt
     FITT_EXTRA=0 bench3 "$l" "$n" "$m" "$@"; rc=$?
