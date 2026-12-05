@@ -2,8 +2,10 @@
 
 ## Status
 
-2026-12-05 14:40: patch written (card-free), waiting for the card's prompt profile (night-1205c NIGHT5) before any
-compile or card step.
+2026-12-05 15:35: image b8p-ollama:b12734 (6.4.4 base, fa660cba6c90) built and correct (below). Speed runs
+pending: `$B8/speed-chain.sh` (detached) waits for the r4 image build, then runs `migration/b8p/speed.sh` on the
+6.4.4 image (2 rounds -> `$B8/out/`) and on b8pr4-ollama:b12734-r4 (1 round -> `$B8/out-r4/`); it ends with
+"CHAIN DONE" in `$B8/out/summary.txt`. Patch 154 stays NOT YET RE-VERIFIED ON REAL HARDWARE for speed until then.
 
 `$B8` = `$REPO/workspace/scratch/rocm10/b8p/` (`src/` = development tree, branch
 `b8pdev` on B7's `8bd70ae08`; `out/` = 6.4.4-base image card steps, `out-r4/` = 10.2 r4 image; `STATUS.md` = log).
@@ -40,7 +42,19 @@ the b11232 patches it carries:
 
 ## Correctness (card)
 
-(pending)
+Image b8p-ollama:b12734 (fa660cba6c90), `migration/b8p/check.sh`, log `$B8/out/summary.txt`, KLD files
+`$B8/out/kld-*-b8p-*.txt`. 0 steps failed, no prefetch-disabled warnings.
+
+| Check | prefetch 3 slots | 2 slots | off | B7 |
+| --- | --- | --- | --- | --- |
+| test-backend-ops MUL_MAT_ID | 1077/1077 | | | 1077/1077 |
+| test-backend-ops MUL_MAT | 2724/2724 | | | 2724/2724 |
+| Gemma KLD vs CPU, default batch | 0.035550 +- 0.005717, top 96.905% | same digits | same digits | 0.035550 |
+| Qwen3.6 35B KLD vs CPU, default batch | 0.005155 +- 0.000196, top 96.383% | same digits | same digits | 0.005155 |
+| Gemma KLD vs CPU, -ub 1 | 0.030979 +- 0.004249, top 96.970% | | | B6 0.031053 |
+
+Prefetch on, 2 slots and off give bit-identical results. The fit counts the slots: the MoE cache shrinks from 3373
+MiB (off) to 2828 (2 slots) and 2556 MiB (3 slots) on Gemma, 4721 / 4301 / 4091 MiB on the 35B.
 
 ## Speed (card)
 
