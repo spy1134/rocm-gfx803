@@ -46,6 +46,7 @@ apply "$SELF_DIR/0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch"
 apply "$SELF_DIR/0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch"
 apply "$SELF_DIR/0008-amdgpu-sched-revert-by-summed-excess-10.2.patch"
 apply "$SELF_DIR/0009-amdgpu-gfx8-half-cast-cost-10.2.patch"
+apply "$SELF_DIR/0010-amdgpu-gfx8-mad24-shared-sdwa-extract-10.2.patch"
 
 [ "$(grep -c 'AF_SIGNAL(long, ' "$HSAQS")" -eq 5 ] \
     || { echo "FATAL: ockl signal patch did not apply to all five signal updates" >&2; exit 1; }
@@ -76,4 +77,7 @@ grep -A 4 '"amdgpu-sched-spill-area-revert"' "$SCHED" | grep -q 'cl::init(false)
     || { echo "FATAL: -amdgpu-sched-spill-area-revert is not off by default in $SCHED" >&2; exit 1; }
 grep -q '"amdgpu-gfx8-half-cast-cost"' "$TTI" && grep -q 'GFX8HalfCastCost && !ST->hasVOP3PInsts()' "$TTI" \
     || { echo "FATAL: gfx8 half-cast cost patch did not apply to $TTI" >&2; exit 1; }
-echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP, scheduler remat-revert, scheduler summed-excess (opt-in) and gfx8 half-cast cost patches applied"
+grep -q '"amdgpu-gfx8-mad24-shared-extract"' "$DAG" \
+    && grep -q '!all_equal(N->users()))' "$DAG" \
+    || { echo "FATAL: gfx8 mad24 shared-extract patch did not apply to $DAG" >&2; exit 1; }
+echo "OK: ockl signal, callee implicit-kernarg, flat-LDS M0, dynamic-LDS alignment, carry add/sub clamp, M0 across calls, no-i8-SLP, scheduler remat-revert, scheduler summed-excess (opt-in), gfx8 half-cast cost and gfx8 mad24 shared-extract patches applied"

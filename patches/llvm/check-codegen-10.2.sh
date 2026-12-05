@@ -196,7 +196,37 @@ define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %q, ptr addrs
 }
 LL
 
-for p in kernarg flatlds dynlds clamp m0call; do
+# One sign-extended byte of a packed i32 is the factor of two 24-bit
+# multiply-adds whose other factors are 4-bit values, as in the q4_K x q8_1 dot
+# product of llama.cpp's matrix kernels.
+cat > "$WORK/mad24.ll" <<'LL'
+target triple = "amdgcn-amd-amdhsa"
+define amdgpu_kernel void @k(ptr addrspace(1) %p, ptr addrspace(1) %out) {
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  %a = getelementptr <4 x i32>, ptr addrspace(1) %p, i32 %t
+  %v = load <4 x i32>, ptr addrspace(1) %a, align 16
+  %x0 = extractelement <4 x i32> %v, i64 0
+  %x1 = extractelement <4 x i32> %v, i64 1
+  %y = extractelement <4 x i32> %v, i64 2
+  %c = extractelement <4 x i32> %v, i64 3
+  %vy = bitcast i32 %y to <4 x i8>
+  %y1 = extractelement <4 x i8> %vy, i64 1
+  %ys = sext i8 %y1 to i32
+  %xa = and i32 %x0, 15
+  %xb = and i32 %x1, 15
+  %m0 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %xa, i32 %ys)
+  %s0 = add nsw i32 %m0, %c
+  %m1 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %xb, i32 %ys)
+  %s1 = add nsw i32 %m1, %s0
+  %o = getelementptr i32, ptr addrspace(1) %out, i32 %t
+  store i32 %s1, ptr addrspace(1) %o, align 4
+  ret void
+}
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare i32 @llvm.amdgcn.mul.i24.i32(i32, i32)
+LL
+
+for p in kernarg flatlds dynlds clamp m0call mad24; do
     "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/$p.ll" -o "$WORK/$p.s"
 done
 "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S -emit-llvm "$WORK/i8slp.ll" -o "$WORK/i8slp.opt.ll"
@@ -215,6 +245,18 @@ elif grep -q -- 'Unknown command line argument .-amdgpu-sched-spill-area-revert=
     rm -f "$WORK/fattn-on.s"
 else
     cat "$WORK/fattn-on.err" >&2
+    exit 1
+fi
+
+# 0010 is on by default and has an off switch, which must give the stock
+# code. A compiler without the patch rejects the option.
+if "$CLANG" --target=amdgcn-amd-amdhsa -mcpu=gfx803 -O2 -Wno-override-module -S "$WORK/mad24.ll" \
+    -mllvm -amdgpu-gfx8-mad24-shared-extract=0 -o "$WORK/mad24-off.s" 2> "$WORK/mad24-off.err"; then
+    :
+elif grep -q -- 'Unknown command line argument .-amdgpu-gfx8-mad24-shared-extract=0' "$WORK/mad24-off.err"; then
+    rm -f "$WORK/mad24-off.s"
+else
+    cat "$WORK/mad24-off.err" >&2
     exit 1
 fi
 
@@ -323,10 +365,25 @@ else
     r9=unknown
 fi
 
+# 0010: the shared byte is extracted once and both products are mad24; the
+# stock selector folds the extract into two SDWA multiplies, each followed by
+# its own add.
+mad24() {
+    m=$(grep -c -E 'v_mad_i32_i24 ' "$1" || :); w=$(grep -c -E 'v_mul_i32_i24_sdwa ' "$1" || :)
+    if [ "$m" -eq 2 ] && [ "$w" -eq 0 ]; then echo fixed
+    elif [ "$m" -eq 0 ] && [ "$w" -eq 2 ]; then echo stock
+    else echo unknown; fi
+}
+r10=$(mad24 "$WORK/mad24.s")
+if [ "$r10" = fixed ] && { [ ! -f "$WORK/mad24-off.s" ] || [ "$(mad24 "$WORK/mad24-off.s")" != stock ]; }; then
+    r10=unknown
+fi
+
 status=0
 for pair in "0001 callee-implicit-kernarg $r1" "0002 flat-lds-m0 $r2" "0003 dynamic-lds-align $r3" "0004 carry-add-sub-clamp $r4" \
             "0005 m0-preserved-across-calls $r5" "0006 no-i8-slp-vf $r6" "0007 sched-remat-revert-spilling-region $r7" \
-            "0008 sched-revert-by-summed-excess $r8" "0009 gfx8-half-cast-cost $r9"; do
+            "0008 sched-revert-by-summed-excess $r8" "0009 gfx8-half-cast-cost $r9" \
+            "0010 gfx8-mad24-shared-sdwa-extract $r10"; do
     set -- $pair
     echo "$1 $2: $3"
     [ "$3" = "$MODE" ] || status=1
@@ -335,4 +392,4 @@ if [ $status -ne 0 ]; then
     echo "FAIL: $CLANG does not show the $MODE code on every probe" >&2
     exit 1
 fi
-echo "OK: $CLANG shows the $MODE code on all nine probes"
+echo "OK: $CLANG shows the $MODE code on all ten probes"

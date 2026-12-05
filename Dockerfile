@@ -18,7 +18,10 @@
 # adds with a literal, and for called functions that return with their own
 # M0, because its SLP vectorizer groups i8 arithmetic that gfx8 has to split
 # again, at twice the registers, and prices 16-bit casts in a way that makes
-# it build vectors gfx8 has to unpack; and because its scheduler keeps a
+# it build vectors gfx8 has to unpack; because its instruction selector
+# splits a 24-bit multiply-add whose byte operand is shared by other
+# multiplies into an SDWA multiply and a separate add, which makes llama.cpp's
+# q4_K matrix kernels spill; and because its scheduler keeps a
 # re-scheduled region that no longer fits the register file (the upstream
 # fix, backported) or, where both orders exceed it, the order with the lower
 # peak rather than the one that spills less. rocBLAS (with its Tensile kernels),
