@@ -2,10 +2,10 @@
 
 ## Status
 
-2026-12-05 15:35: image b8p-ollama:b12734 (6.4.4 base, fa660cba6c90) built and correct (below). Speed runs
-pending: `$B8/speed-chain.sh` (detached) waits for the r4 image build, then runs `migration/b8p/speed.sh` on the
-6.4.4 image (2 rounds -> `$B8/out/`) and on b8pr4-ollama:b12734-r4 (1 round -> `$B8/out-r4/`); it ends with
-"CHAIN DONE" in `$B8/out/summary.txt`. Patch 154 stays NOT YET RE-VERIFIED ON REAL HARDWARE for speed until then.
+2026-12-05: patch 154 is correct on both bases and measured. On the 6.4.4 base it brings the prompt reads to the old
+stack's level (below). On the 10.2 base (b8pr4-ollama:b12734-r4) the gain is small (35B +9%) or absent (Gemma):
+under investigation in `workspace/scratch/rocm10/b8p10/` (STATUS.md there), with the trace of the copy stream on
+both bases.
 
 `$B8` = `$REPO/workspace/scratch/rocm10/b8p/` (`src/` = development tree, branch
 `b8pdev` on B7's `8bd70ae08`; `out/` = 6.4.4-base image card steps, `out-r4/` = 10.2 r4 image; `STATUS.md` = log).
@@ -58,4 +58,38 @@ MiB (off) to 2828 (2 slots) and 2556 MiB (3 slots) on Gemma, 4721 / 4301 / 4091 
 
 ## Speed (card)
 
-(pending)
+`migration/b8p/speed.sh`: llama-server end to end through bench3 with the B6/B7 gate's arguments (Ollama 0.40.19's
+for the tags: Gemma 4 64k context, -b/-ub 1024; Qwen3.6 35B 32k, -b/-ub 2048; q8_0 cache; list cache with all
+misses on the CPU; fit margin of start-ollama.sh + 256 MiB), the image's own binaries, no desktop session, load
+<= 1.6 at every step end. 6.4.4 base: image b8p-ollama:b12734 fa660cba6c90, two rounds; 10.2 r4 base:
+b8pr4-ollama:b12734-r4 e2db1401b856, one round. Files `$B8/out/bench/sp-*.json`, `$B8/out-r4/bench/sp-*.json`.
+"gen" = mean generation tok/s of the six greedy prompts (26-58 token prompts, up to 256 tokens), per round; p2k /
+p8k = prompt read tok/s of the 2,013 / 8,012-token (Gemma) and 2,052 / 8,141-token (35B) prompts, mean of all runs.
+
+| Image | Model | prefetch | p2k read | p8k read | gen | peak VRAM MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 6.4.4 base | Gemma 4 26B-A4B | off | 378.5 | 362.3 | 30.76 / 32.26 | 7,733 |
+| 6.4.4 base | Gemma 4 26B-A4B | 2 slots | 445.0 | 422.7 | 31.44 / 31.49 | 7,614 |
+| 6.4.4 base | Gemma 4 26B-A4B | 3 slots | 454.6 | 427.1 | 29.99 / 31.06 | 7,616 |
+| 6.4.4 base | Qwen3.6 35B-A3B | off | 475.0 | 462.6 | 36.49 / 36.58 | 7,718 |
+| 6.4.4 base | Qwen3.6 35B-A3B | 2 slots | 546.6 | 535.8 | 35.37 / 36.21 | 7,604 |
+| 6.4.4 base | Qwen3.6 35B-A3B | 3 slots | 585.5 | 571.8 | 35.08 / 35.96 | 7,604 |
+| 10.2 r4 base | Gemma 4 26B-A4B | off | 359.2 (1 run 279.5) | 347.4 | 32.64 | 7,731 |
+| 10.2 r4 base | Gemma 4 26B-A4B | 2 slots | 358.4 | 349.2 | 31.82 | 7,611 |
+| 10.2 r4 base | Gemma 4 26B-A4B | 3 slots | 363.8 | 346.0 | 31.38 | 7,613 |
+| 10.2 r4 base | Qwen3.6 35B-A3B | off | 451.4 | 438.8 | 36.80 | 7,719 |
+| 10.2 r4 base | Qwen3.6 35B-A3B | 2 slots | 492.8 | 483.5 | 36.13 | 7,602 |
+| 10.2 r4 base | Qwen3.6 35B-A3B | 3 slots | 492.8 | 484.0 | 36.10 | 7,602 |
+
+Old shipped stack (BASELINE.md, through Ollama): p2k Gemma 450.6, 35B 596.9; gen 31.3 / 36.2.
+
+- 6.4.4 base: three slots read 2k prompts 20% (Gemma) and 23% (35B) faster than prefetch off, 8k prompts 18% / 24%:
+  Gemma at 101% of the old stack, the 35B at 98%. Two slots give 1-7% less than three.
+- Generation: the slots take VRAM from the MoE cache (above), and the greedy set runs up to 3% slower with them; the
+  spread between two rounds of one setting is as large (Gemma off 30.76 / 32.26). Short prompts (26-58 tokens, below
+  the prefetch threshold) read at the same speed within 4%.
+- 10.2 r4 base: Gemma gains nothing (p2k 359 -> 364, p8k 347 -> 346); the 35B gains 9% with two or three slots alike
+  (451 -> 493). The intermittent 2-3 s stall of 10.2 shows here as one Gemma p2k at 279.5 (off) and short prompts at
+  9.5 (Gemma "explain", off) and 12.0 tok/s (35B "logic", 3 slots). Image environment is the same as the 6.4.4
+  image's (HSA_ENABLE_SDMA=1, ROC_CPU_WAIT_FOR_SIGNAL=1, GGML_CUDA_DISABLE_GRAPHS=1).
+- Default stays three slots.

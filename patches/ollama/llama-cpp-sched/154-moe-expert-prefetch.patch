@@ -105,7 +105,32 @@ GGML_SCHED_EXPERT_PREFETCH=0 disables the prefetch (b12734's copies on
 the compute stream). GGML_SCHED_PREFETCH_SLOTS=2..4 sets the number of
 slots (default 3); 2 saves one slot of VRAM.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE.
+VERIFIED ON REAL HARDWARE (RX 590, Ollama image built with this patch
+on the ROCm 6.4.4 base; Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M and
+Qwen3.6 35B-A3B heretic, llama-server with the arguments Ollama passes for
+their tags, MoE list cache with all misses on the CPU, no desktop):
+- test-backend-ops MUL_MAT_ID 1077/1077 and MUL_MAT 2724/2724; KL
+  divergence against the CPU backend's logits bit-identical with three
+  slots, two slots and prefetch off (Gemma 4 0.035550, Qwen3.6 35B
+  0.005155; Gemma 4 with one-token batches 0.030979).
+- Prompt reads, tok/s, prefetch off -> two slots -> three slots (mean of
+  two rounds):
+
+    model                2,000 tokens          8,000 tokens
+    Gemma 4 26B-A4B      378 -> 445 -> 455     362 -> 423 -> 427
+    Qwen3.6 35B-A3B      475 -> 547 -> 586     463 -> 536 -> 572
+
+  The b11232 stack with 108, 126 and 143 read the 2,000-token prompts at
+  450.6 and 596.9 tok/s.
+- Generation of short prompts runs up to 3% slower with the slots, which
+  take their VRAM from the MoE cache; two rounds of one setting differ by
+  as much.
+- No GPU fault in any run.
+
+On the ROCm 10.2 base the same patch is correct but the prompt reads gain
+little: Qwen3.6 35B 451 -> 493 tok/s at 2,000 tokens with two or three
+slots, Gemma 4 not at all (359 -> 364). Why the copies do not overlap
+there is not yet known.
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index a077e221e..4e8188f27 100644
 --- a/ggml/include/ggml-backend.h
