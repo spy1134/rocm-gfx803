@@ -4,8 +4,10 @@
 # ROCm 10.2's ROCR-Runtime cannot run a gfx803 card as shipped: it drops every
 # GPU whose KFD doorbell type is 0 or 1, which is what Polaris reports; it no
 # longer maps a GFX7/8 AQL ring the way KFD requires, so no queue larger than
-# 64 packets can be created; and it advertises images on gfx803 that its image
-# code cannot serve, so HIP rejects the card. libhsa-runtime64 is rebuilt here
+# 64 packets can be created; it advertises images on gfx803 that its image
+# code cannot serve, so HIP rejects the card; and it creates no SDMA copy
+# engine for GFX7/8, so every host copy runs as a blit kernel that competes
+# with compute instead of overlapping it. libhsa-runtime64 is rebuilt here
 # with patches/rocr/. CLR (libamdhip64, libhiprtc, libhiprtc-builtins) is
 # rebuilt with patches/clr/, because the gfx8 command processor does not keep
 # the shader caches coherent between dispatches. ockl.bc is rebuilt with
