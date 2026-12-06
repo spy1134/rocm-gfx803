@@ -5,9 +5,11 @@
 # The base image's ROCR drops gfx803 at discovery, cannot create a gfx803 queue larger than 64
 # packets, advertises images on gfx803 that its image code cannot serve, which keeps HIP from
 # opening the card, and has no SDMA blit for gfx803, so every host copy runs as a kernel on the
-# compute units; rocr-gfx8-legacy-doorbell-10.2.patch, rocr-gfx8-double-mapped-aql-ring-10.2.patch,
-# rocr-gfx8-no-image-support-10.2.patch and rocr-gfx8-sdma-blit-10.2.patch give the reasons. Only
-# libhsa-runtime64 leaves this stage.
+# compute units. Its libhsakmt also maps pinned host memory as shared anonymous memory, whose 4 KiB
+# pages compaction keeps moving, and each move stalls the GPU for as long as the whole buffer takes
+# to fault in again. rocr-gfx8-legacy-doorbell-10.2.patch, rocr-gfx8-double-mapped-aql-ring-10.2.patch,
+# rocr-gfx8-no-image-support-10.2.patch, rocr-gfx8-sdma-blit-10.2.patch and
+# rocr-paged-host-mem-private-10.2.patch give the reasons. Only libhsa-runtime64 leaves this stage.
 #
 # The library is linked against the base image's bundled system libraries (rocm_sysdeps) and
 # built with the image's clang, as the stock one is, so that it needs nothing the stock file does
@@ -33,6 +35,7 @@ MARKER_DOORBELL='(only types 0, 1 and 2 are supported)'
 MARKER_RING='GFX7/8 AQL ring buffers must be double-mapped system memory'
 MARKER_IMAGE='Image support unavailable for GPU agent'
 MARKER_SDMA='uses the GFX7/8 ring protocol (32-bit wrapping offsets, '
+MARKER_HOSTMEM='HSA_PAGED_MEM_SHARED'
 
 needed() { readelf -d "$1" | awk '/\(NEEDED\)/ {gsub(/[][]/, "", $5); print $5}' | sort; }
 soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }
@@ -46,6 +49,7 @@ prepare)
     sh "$PATCHES/rocr-gfx8-double-mapped-aql-ring-10.2.sh" "$SRC"
     sh "$PATCHES/rocr-gfx8-no-image-support-10.2.sh" "$SRC"
     sh "$PATCHES/rocr-gfx8-sdma-blit-10.2.sh" "$SRC"
+    sh "$PATCHES/rocr-paged-host-mem-private-10.2.sh" "$SRC"
     PKG_CONFIG_PATH="$SYSDEPS/lib/pkgconfig" cmake -S "$SRC/projects/rocr-runtime" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=ON \
@@ -82,6 +86,8 @@ build)
         echo "FATAL: image support patch marker missing from $built" >&2; exit 1; }
     grep -a -q -F "$MARKER_SDMA" "$built" || {
         echo "FATAL: SDMA blit patch marker missing from $built" >&2; exit 1; }
+    grep -a -q -F "$MARKER_HOSTMEM" "$built" || {
+        echo "FATAL: paged host memory patch marker missing from $built" >&2; exit 1; }
 
     mkdir -p "$OUT"
     cp "$built" "$OUT/"
