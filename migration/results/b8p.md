@@ -3,9 +3,8 @@
 ## Status
 
 2026-12-05: patch 154 is correct on both bases and measured. On the 6.4.4 base it brings the prompt reads to the old
-stack's level (below). On the 10.2 base (b8pr4-ollama:b12734-r4) the gain is small (35B +9%) or absent (Gemma):
-under investigation in `workspace/scratch/rocm10/b8p10/` (STATUS.md there), with the trace of the copy stream on
-both bases.
+stack's level (below). On the 10.2 base the gain is small (35B +9%) or absent (Gemma) because ROCR 10.2 has no SDMA
+engine for gfx8 (section "Why the copies do not overlap on 10.2"); the fix belongs in ROCR (owed, toolchain batch).
 
 `$B8` = `$REPO/workspace/scratch/rocm10/b8p/` (`src/` = development tree, branch
 `b8pdev` on B7's `8bd70ae08`; `out/` = 6.4.4-base image card steps, `out-r4/` = 10.2 r4 image; `STATUS.md` = log).
@@ -93,3 +92,56 @@ Old shipped stack (BASELINE.md, through Ollama): p2k Gemma 450.6, 35B 596.9; gen
   9.5 (Gemma "explain", off) and 12.0 tok/s (35B "logic", 3 slots). Image environment is the same as the 6.4.4
   image's (HSA_ENABLE_SDMA=1, ROC_CPU_WAIT_FOR_SIGNAL=1, GGML_CUDA_DISABLE_GRAPHS=1).
 - Default stays three slots.
+
+## Why the copies do not overlap on 10.2
+
+ROCR 10.2 has no SDMA blit for gfx7/8. `GpuAgent::CreateBlitSdma` (rocr-runtime `amd_gpu_agent.cpp`) lists ISA
+majors 9 to 12 only; ROCm 6.4.4's had `case 7: case 8: sdma = new BlitSdmaV2V3();`, and 10.2's `BlitSdma` template
+(64-bit ring and doorbell pointers, `count = size - 1`) no longer has the 32-bit, wrapping variant gfx8 needs. With
+HSA_ENABLE_SDMA=1 the call returns no blit and ROCR falls back to its blit kernel, so every host-to-device and
+device-to-host copy runs as shader waves on a compute queue. Such a copy competes with the computation for the CUs
+instead of running beside it on the DMA engine.
+
+Evidence (scratch `workspace/scratch/rocm10/b8p10/`; tools `migration/b8p/bwprobe.hip`, `probe.sh`, `trace3.sh`,
+`pseg3.py`):
+
+- KFD queue types of the probe process (`probe.sh` with QTYPES=1): 6.4.4 image one SDMA queue + three compute
+  queues; 10.2 image four compute queues, no SDMA queue.
+- `bwprobe` (pinned host buffer, 1 GiB, two non-blocking streams), GiB/s and overlap of a 1 GiB copy (3.5 MiB pieces)
+  with a 400 ms kernel on the other stream:
+
+  | | H2D 64 MiB | H2D 3.5 MiB | H2D 256 KiB | D2H | copy hidden behind the kernel | 154's slot pattern, copy hidden |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 6.4.4, SDMA=1 | 12.42 | 12.31 | 10.76 | 13.33 | 99% | 96% |
+  | 6.4.4, SDMA=0 | 10.52 | 9.34 | 6.22 | 8.03 | 2-33% | 17% |
+  | 10.2, SDMA=1 | 10.47 | 9.64 | 6.06 | 7.88 | 20-23% | 17% |
+  | 10.2, SDMA=0 | 10.48 | 9.21 | 6.03 | 7.70 | 25-31% | 16% |
+
+  On 10.2 the copy issued on the second stream finishes only after the kernel on the first (0.487 s for 0.400 +
+  0.108 s alone): the blit kernel's waves wait for CU slots. The D2H figure is also the 8 GB/s read-back seen on 10.2
+  before.
+- Gemma 4 2,000-token prompt (`trace3.sh`, rocprofv3, second request; H2D bytes from the legacy rocprof trace of the
+  6.4.4 image, the same copy plan on both):
+
+  | Image | prefetch | p2k tok/s | compute-queue kernels s | H2D bytes | H2D time s | GiB/s | H2D exposed s | engine |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 6.4.4 | off | 373.7 | 3.92 | 13.29 GiB | 1.07 | 12.4 | 1.07 | SDMA |
+  | 6.4.4 | 3 slots | 452.0 | 4.14 | 20.86 GiB | 1.71 | 12.2 | 0.06 | SDMA |
+  | 6.4.4, SDMA=0 | off | 360.2 | 3.92 | 13.29 GiB | 1.29 | 10.3 | 1.29 | blit kernel |
+  | 6.4.4, SDMA=0 | 3 slots | 366.9 | 5.18 | 20.86 GiB | 2.06 | 10.1 | 0.05 | blit kernel |
+  | 10.2 | off | 338.0 | 3.88 | 13.29 GiB | 1.29 | 10.3 | 1.29 | blit kernel |
+  | 10.2 | 3 slots | 362.2 | 5.17 | 20.86 GiB | 2.39 | 8.7 | 0.12 | blit kernel |
+
+  With the blit kernel the prefetched copies hide behind kernels (0.05-0.12 s exposed) but the compute queue's own
+  kernels take 1.3 s longer (3.9 -> 5.2 s), which eats the gain. The 6.4.4 image with HSA_ENABLE_SDMA=0 reproduces
+  10.2's result (367 vs 360 tok/s), so the missing SDMA engine accounts for the whole difference; kernel time with
+  prefetch off is the same on both bases (3.92 / 3.88 s).
+- The prefetch uploads 57% more bytes than b12734's router-filtered copy at this prompt length (20.86 vs 13.29 GiB;
+  device-to-device from the cache's banks 6.05 vs 6.90 GiB): with a DMA engine this is hidden, with blit kernels
+  it is paid in CU time. Not traced further.
+
+Fix: a ROCR 10.2 patch that gives gfx7/8 an SDMA blit again (32-bit ring index that wraps, 32-bit write pointer and
+doorbell writes, `count = size` in the copy and fill packets, no HDP flush packets, as 6.4.4's `BlitSdmaV2V3`), in
+the next toolchain batch. Running new SDMA queue code on the card is a risky step (ROCR marks gfx8 user SDMA queues
+unstable; 6.4.4 runs them with HSA_ENABLE_SDMA=1 in every image): headless only, `bwprobe` first, then
+`trace3.sh` and the speed set.

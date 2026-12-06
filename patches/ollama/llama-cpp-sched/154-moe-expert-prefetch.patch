@@ -129,8 +129,10 @@ their tags, MoE list cache with all misses on the CPU, no desktop):
 
 On the ROCm 10.2 base the same patch is correct but the prompt reads gain
 little: Qwen3.6 35B 451 -> 493 tok/s at 2,000 tokens with two or three
-slots, Gemma 4 not at all (359 -> 364). Why the copies do not overlap
-there is not yet known.
+slots, Gemma 4 not at all (359 -> 364). ROCR 10.2 has no SDMA engine for
+gfx8, so the copies run as blit kernels that take the CUs from the
+computation; the 6.4.4 base with HSA_ENABLE_SDMA=0 shows the same (Gemma 4
+360 -> 367). The overlap returns with a DMA engine, not with a change here.
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index a077e221e..4e8188f27 100644
 --- a/ggml/include/ggml-backend.h
