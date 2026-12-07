@@ -2,10 +2,6 @@ AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841, with 0001-0009): on
 gfx8 a 24-bit multiply-add is selected as v_mad_i32_i24 again when its
 SDWA-foldable operand is an extract shared by several multiplies
 
-NOT YET RE-VERIFIED ON REAL HARDWARE: no kernel built by a compiler with this
-patch has run on a card. The card figures below were taken with a stand-in
-that forms mad24 for every such multiply (see VERIFICATION).
-
 Scope: subtargets with SDWA and without v_add3_u32, which is gfx8.
 
 WHY
@@ -102,6 +98,13 @@ perf, q4_K 14336x4096, src1 columns 9 / 16 / 17 / 32 / 33: 1,011 / 1,023 /
 unchanged; MUL_MAT q4_K 135/135 and MUL_MAT_ID q4_K 90/90 right. End to end,
 two rounds per model: 19-58 token prompts read 1.22-1.86x faster on Gemma 4
 26B-A4B and Qwen3.6 35B-A3B, 2k and 8k prompts unchanged (0.99-1.01).
+Card, with this patch (llama.cpp b12734 built by the ROCm 10.2 toolchain
+carrying 0001-0010, against the same build by 0001-0009): q4_K 14336x4096,
+src1 columns 9 / 16 / 17 / 32 / 33: 1,023 / 1,039 / 1,843 / 1,836 / 2,580 us
+against 9,595 / 9,618 / 20,309 / 20,321 / 29,945 us; 8 columns equal (802 /
+800 us). test-backend-ops all ops 3,800 + 4,401 + 7,773 + 5,030, the gfx803
+list 6,421, skipped-expert ids 1,178 and fully masked attention rows 6,421:
+all right. The off switch was not run on the card.
 
 diff --git a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp b/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
 --- a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
