@@ -72,7 +72,9 @@ WHAT
 
 VRAM: none with the default ubatch sizes; the slots are sized for the
 largest batch, whose tensors are prefetched whole anyway. With a ubatch
-smaller than the threshold the slots (3 x the largest tensor) are new.
+smaller than the threshold the slots (3 x the largest expert tensor) are
+new. Memory fitting counts them, so the MoE cache gives up the room and the
+peak does not rise (figures below).
 
 Switch: GGML_SCHED_FILTERED_SLOTS=0 keeps the filtered copy on the compute
 stream and the threshold at 4 (the copy order stays).
@@ -81,8 +83,9 @@ VERIFIED ON REAL HARDWARE (RX 590, ROCm 10.2 R5 base, B8p's patch set up
 to 154), first with the patched libllama and libggml-base mounted into
 b8pr5-ollama:b12734-r5, then in the image built by
 migration/ov/Dockerfile.ov (ov-ollama:b12734-r5: the same KL divergence
-digits, test-backend-ops result and greedy texts, prompt times within
-0-3% of the mounted libraries); Gemma 4 26B-A4B-it
+digits, test-backend-ops result and greedy texts; Qwen3.6 35B prompt
+times within 0.5% of the mounted libraries, three runs each, alternating);
+Gemma 4 26B-A4B-it
 heretic-ara i1-Q4_K_M and Qwen3.6 35B-A3B heretic, llama-server with the
 arguments Ollama passes for their tags, MoE list cache with all misses on
 the CPU, no desktop):
@@ -115,6 +118,18 @@ the CPU, no desktop):
   31.9 -> 31.9).
   The unpatched image reads these prompts at the 6.4.4 stack's speed
   (b8p-ollama:b12734 on the same host, within -6 .. +2%).
+- VRAM with a ubatch below the threshold (Qwen3.6 35B -ub 64, Gemma 4
+  -ub 48; fit target 787 MiB, no desktop), unpatched -> patched: MoE cache
+  5,102 -> 4,474 and 4,373 -> 3,556 MiB, compute buffer with the slots
+  427 -> 706 and 465 -> 1,118 MiB, peak VRAM 7,555 -> 7,204 and
+  7,564 -> 7,406 MiB. The peak falls: the fit plans more for this case
+  than gets allocated (cache + compute buffer 349 and 164 MiB below the
+  unpatched sum; not traced further). Prompts still read faster with the
+  smaller cache (one round: 35B 41 tokens 817 -> 720 ms, 263 tokens
+  3,483 -> 3,082 ms; Gemma 4 42 tokens 785 -> 738, 263 tokens 3,518 ->
+  3,208). With the
+  default ubatch every buffer size and the peak are unchanged (35B 7,527,
+  Gemma 4 7,584 MiB).
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index 73916c866..e3751b95b 100644

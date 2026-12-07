@@ -6,10 +6,15 @@
 `b8pr5-ollama:b12734-r5` and in the image `ov-ollama:b12734-r5` (`e010ba3d4aa3`, `migration/ov/Dockerfile.ov`). Prompts of 32 to
 263 tokens read 6-24% faster on Qwen3.6 35B-A3B and Gemma 4 26B-A4B (experts in host memory, fixed MoE list cache);
 everything else is unchanged and bit-identical. The unpatched R5 image reads these prompts at the 6.4.4 stack's
-speed, so the gain is over both stacks.
+speed, so the gain is over both stacks. The image reads them at the mounted libraries' speed, and 155 adds no peak
+VRAM at any ubatch measured (section "VRAM").
 
 `$OV` = `$REPO/workspace/scratch/rocm10/ov/` (`src/` = development tree, branch
 `ovdev` on B8p's `ee711e374`; `check/` = correctness, `out/` = speed, `STATUS.md` = log).
+
+`$P1` = `$REPO/workspace/scratch/rocm10/p1/` (the image's second speed pass and the VRAM
+runs: `run1.sh` through `migration/ov/ab.sh` with its `CNAME`, `SRVARGS` and `PEAKLOG` settings; `vr.py` reads the
+buffer sizes from the server logs).
 
 ## Where a chat-length prompt's time goes
 
@@ -79,10 +84,29 @@ and 37.0 -> 36.9 and 37.0 tok/s; Gemma 31.9 -> 31.9.
 
 Below 32 tokens the experts run on the CPU (op offload starts at 32), so the patch does not touch them.
 
-The image `ov-ollama:b12734-r5` (`e010ba3d4aa3`, `migration/ov/imgcheck.sh`, one pass): KL divergence statistics
-bit-identical to the mounted libraries in all four runs, MUL_MAT_ID 1077/1077, chat texts identical; prompt times
-Gemma within 0.5% of the mounted libraries, 35B 0-3% slower (e.g. 263 tokens 1,365 vs 1,343 ms), still -9..18% vs
-the unpatched image. One pass only: whether the 35B difference is the image's build or noise is not settled.
+The image `ov-ollama:b12734-r5` (`e010ba3d4aa3`, `migration/ov/imgcheck.sh`): KL divergence statistics
+bit-identical to the mounted libraries in all four runs, MUL_MAT_ID 1077/1077, chat texts identical. Prompt times
+equal the mounted libraries: Gemma 4 within 0.5% (one pass); Qwen3.6 35B, three runs of the image and three of the
+mounted libraries alternating (`$P1/out/sp-q-*`, load <= 4), mean of the per-run medians
+within -0.5..+0.2% at 36-263 tokens (57 tokens +1.4%, inside both sides' run-to-run spread of 20 ms); e.g. 263
+tokens 1,346 against 1,351 ms, 41 tokens 732 against 730 ms.
+
+### VRAM (`$P1/out/vr-*`, `$P1/vr.py`; fit target 787 MiB, headless, one chat round per run)
+
+| Run | MoE cache MiB | ROCm0 compute buffer MiB | VRAM after load | Peak VRAM |
+| --- | --- | --- | --- | --- |
+| Qwen3.6 35B default ubatch, unpatched / 155 | 4,257 / 4,257 | 1,174 / 1,174 | 7,375 / 7,375 | 7,527 / 7,527 |
+| Qwen3.6 35B -ub 64, unpatched / 155 | 5,102 / 4,474 | 427 / 706 | 7,472 / 7,122 | 7,555 / 7,204 |
+| Gemma 4 default ubatch, unpatched / 155 | 3,258 / 3,258 | 1,379 / 1,379 | 7,383 / 7,383 | 7,584 / 7,584 |
+| Gemma 4 -ub 48, unpatched / 155 | 4,373 / 3,556 | 465 / 1,118 | 7,497 / 7,339 | 7,564 / 7,406 |
+
+With the default ubatch nothing changes. Below the threshold the slots are new VRAM, the fit counts them and the MoE
+cache gives up the room (-12% / -19%); the peak falls (-351 / -158 MiB) because cache and compute buffer together
+come out 349 / 164 MiB below the unpatched sum (the fit plans more for this case than gets allocated; not traced
+further). The prompts still read faster than unpatched with the smaller cache (one round; 35B 41 tokens 817 -> 720
+ms, 263 tokens 3,483 -> 3,082 ms; Gemma 4 42 tokens 785 -> 738 ms, 263 tokens 3,518 -> 3,208 ms). For B8's
+margins: 155 adds no peak VRAM in any configuration measured; the unpatched peaks sit 120-180 MiB above the fit's
+target (7,405 MiB), which the planned +256 MiB headroom (768 MiB for MoE tags) covers as before.
 
 ## Owed
 
@@ -93,5 +117,6 @@ the unpatched image. One pass only: whether the 35B difference is the image's bu
 - CLR: under `ROC_CPU_WAIT_FOR_SIGNAL=1` a copy waits on the host even for a previous copy on the same SDMA engine,
   which the engine orders by itself. Skipping that wait would let a layer's copies queue ahead (needs its own check
   against the sdma0 timeout that made the setting necessary).
-- VRAM: no change at the default ubatch (the slots are sized for the largest batch, prefetched whole anyway); with a
-  ubatch below the threshold the 3 slots are new VRAM. Not measured at a desktop.
+- VRAM at a desktop session (measured headless only; the fit target follows the desktop's VRAM, so the same
+  relation is expected).
+- Generation with the smaller MoE cache that a ubatch below the threshold leaves (not a shipped configuration).
