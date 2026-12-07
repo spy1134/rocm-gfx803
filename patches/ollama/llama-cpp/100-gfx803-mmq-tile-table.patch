@@ -45,34 +45,31 @@ The spills, and so the slow widths, depend on the compiler: these figures
 are for ROCm 6.4.4's clang 19. A different compiler (ROCm 10.2's LLVM 24
 spills other MMQ tiles, e.g. IQ4_XS at J=64) needs the sweep repeated before
 this table is reused: test-backend-ops perf as above with the widest tile
-capped at each J in turn.
+capped at each J in turn. On ROCm 10.2 only the Q5_K and Q6_K widths have
+been compared so far (below).
 
 The sweep ran at one depth, k = 14336, where Q5_K and Q6_K gain 3-8% from
 tiles no wider than 32 (Q5_K at 512 columns 32.7 -> 30.1 ms, Q6_K at 752
-columns 42.0 -> 39.9 ms). At k = 2048 the same trims halve their speed:
-test-backend-ops perf MUL_MAT 8192 x 2048 with 2048 columns, stock table ->
-table without the Q5_K/Q6_K widths above 32, Q5_K 43.5 -> 84.4 ms and Q6_K
-42.2 -> 88.2 ms (Q4_K 409.6 -> 29.9 ms with its own trim). Why J=64 wins at
-the short depth is not known, so the table keeps every Q5_K and Q6_K width
-and trims only Q2_K and Q4_K, where the wide tiles lose at every depth
-measured. With patch 106 in the set, dense matmuls from 128 columns on run
-as fp32 GEMMs and never reach this table; MMQ still serves dense batches
-below 128 columns, weights whose fp32 copy would exceed 106's 512 MiB cap,
-and expert matmuls of the types 118 and 148 do not take (Q5_K and Q2_K
-among them).
+columns 42.0 -> 39.9 ms). With this patch alone, MUL_MAT 8192 x 2048 at
+2048 columns runs 2x slower with those trims (Q5_K 43.5 -> 84.4 ms, Q6_K
+42.2 -> 88.2 ms), but in the full set no dense batch of 128 columns or more
+reaches this table: patch 106 runs them as fp32 GEMMs (ROCm 10.2: 15.6 ms
+with either table). MMQ serves dense batches below 128 columns, weights
+whose fp32 copy exceeds 106's 512 MiB cap (the output matrices), and expert
+matmuls of the types 118 and 148 do not take (Q5_K and Q2_K among them).
+There, on ROCm 10.2's compiler, the tiles wider than 32 lose: Q5_K at 64
+columns 1.4-1.7x slower, at 127 columns 1.2-1.5x; Q6_K at 48-127 columns
+up to 1.2x (details below). The table therefore drops them for both types.
 
 WHAT
 ----
-mmq-config-gcn4.cuh is the GCN table with the Q2_K tiles wider than 8 and
-the Q4_K tiles wider than 16 removed. mmq.cuh selects it for gfx803 on the
-host (cc == GGML_CUDA_CC_GCN4) and in device code (GCN4, defined for
-__gfx803__ in vendors/hip.h). The J selection loop skips widths a table does
-not define, so it stops at the widest remaining one. gfx900 and gfx906
-still use the GCN table.
-
-NOT YET RE-VERIFIED ON REAL HARDWARE with this table (Q5_K and Q6_K rows
-restored); the figures below were taken with the earlier table that also
-trimmed them. The Q4_K figures do not depend on those rows.
+mmq-config-gcn4.cuh is the GCN table with the Q2_K tiles wider than 8, the
+Q4_K tiles wider than 16, and the Q5_K and Q6_K tiles wider than 32
+removed. mmq.cuh selects it for gfx803 on the host (cc ==
+GGML_CUDA_CC_GCN4) and in device code (GCN4, defined for __gfx803__ in
+vendors/hip.h). The J selection loop skips widths a table does not define,
+so it stops at the widest remaining one. gfx900 and gfx906 still use the
+GCN table.
 
 Measured on an RX 590 with llama.cpp b12734, development build of this patch
 on the B2 set (libggml-hip.so md5 ffb022c6ffad) in image b2-ollama:b12734
@@ -91,6 +88,28 @@ MUL_MAT_ID 1160/1160 against the CPU backend with every patch of the set (80
 and 83 added cases), and the full test-backend-ops run 21004/21004 on image
 b4-ollama:b12734 (a7ad8e9d2ffd).
 
+Q5_K and Q6_K on ROCm 10.2 (R5 base, LLVM 24 with the gfx803 compiler
+patches), every patch of the set up to 155: one test-backend-ops binary
+runs two libggml-hip.so that differ only in these rows, inside
+ov-ollama:b12734-r5, two rounds alternating, no desktop session. Time per
+call with the narrower table against the wider one: Q5_K at 64 columns
+0.59-0.69 (512 x 2048: 185.5 -> 113.7 us), at 127 columns 0.65-0.84
+(4096 x 14336: 10,865 -> 7,833 us), at 48 columns 0.79-0.99, on a
+262144 x 2816 weight at 512 columns 0.84; Q6_K at 48-127 columns
+0.81-0.99 (512 x 2048 at 64 columns 129.8 -> 105.1 us); 16 and 32 columns,
+128 columns and more on 106's GEMM, Q6_K output-sized weights and
+MUL_MAT_ID (256 experts, 8 used, 8-512 tokens) 0.98-1.02. Shapes: the
+Q6_K weights of Gemma 4 26B-A4B and Qwen3.6 35B-A3B (attn_v, attn_qkv,
+ffn_down_shexp, output, ffn_down_exps), 8192 x 2048 up to 2048 columns,
+4096 x 14336; Q5_K on the same shapes. MUL_MAT q5_K/q6_K against the CPU
+backend 163/163 and 100/100 on these shapes, MUL_MAT_ID 1077/1077. KL
+divergence against the CPU with 48- and 64-token batches (the widths in
+question), wider -> narrower table: Qwen3.6 35B-A3B 0.004970 -> 0.005082
+(+-0.000169), Gemma 4 0.034196 -> 0.028040 (+-0.0066 / 0.0042, its
+outlier tokens); full batches unchanged to the digit. Chat-length prompts
+(26-263 tokens) read equally fast with either table (within the
+run-to-run drift of 1-3%), same texts.
+
 To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run, with and without the patch:
 
@@ -106,15 +125,15 @@ new file mode 100644
 index 000000000..33a519e0c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-config-gcn4.cuh
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,301 @@
 +// gfx803 (GCN4) has no v_dot4, so MMQ builds each int8 dot product from byte
 +// extracts and 24-bit multiply-adds, which need more registers than the native
 +// instruction on gfx900/gfx906. At the GCN table's occupancy of 2 (128 VGPRs)
 +// the wider Q2_K and Q4_K tiles spill to scratch (Q4_K at J=64: 1180 VGPRs)
 +// and run far slower than a narrower tile: Q4_K at batch 512 does 2.6 TFLOPS
-+// at J=16 and 0.17 at J=64. This is the GCN table without those widths, so J
-+// selection stops at the fastest one measured on gfx803. Q5_K and Q6_K keep
-+// every width: their wide tiles lose 3-8% at k = 14336 but win 2x at k = 2048.
++// at J=16 and 0.17 at J=64. Q5_K and Q6_K tiles wider than 32 lose less, up to
++// 1.7x (Q5_K) and 1.2x (Q6_K) at 64 columns. This is the GCN table without
++// those widths, so J selection stops at the fastest one measured on gfx803.
 +static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config_gcn4(ggml_type type, int J, bool fallback) {
 +    CASE(GGML_TYPE_Q1_0, 256, 2,  64,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q1_0, 512, 2, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
@@ -244,31 +263,19 @@ index 000000000..33a519e0c
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
-+    CASE(GGML_TYPE_Q5_K, 512, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q5_K, 256, 3,  64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q5_K, 256, 2, 128,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q5_K, 256, 2,  64,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q5_K, 512, 2, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, false);
 +
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  56, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, true);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, true);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
 +    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  56, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, false, false);
-+    CASE(GGML_TYPE_Q6_K, 256, 2,  64,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K, MMQ_ITER_K, true, false);
 +
 +// ---------------------------------------------------------------------------------------------
 +

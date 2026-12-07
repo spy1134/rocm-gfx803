@@ -6,8 +6,9 @@
 #  2. 152: the image's libllama against B7's (same ggml libraries; Gemma only, the 35B has no expert scales).
 #  3. B7 as a whole against the B6 image alone (b6b's libraries).
 #  4. Op timings, test-backend-ops perf with one test binary per pair: the attention tile kernels at head sizes 64-512
-#     (GGML_TBO_GCN4=perf), B7 against b6b and M1's image (133's rework); patch 100: M1's libggml-hip.so (100's full
-#     tile table) against b6b's (Q5_K/Q6_K trimmed), both run by b6b's test binary (GGML_TBO_GCN4=p100).
+#     (GGML_TBO_GCN4=perf), B7 against b6b and M1's image (133's rework); patch 100's list (GGML_TBO_GCN4=p100) with
+#     M1's libggml-hip.so against b6b's, both run by b6b's test binary. Both libraries carry the same table (every
+#     Q5_K/Q6_K width), so this pair checks the list's repeatability; migration/p100/run.sh compares the two tables.
 #  5. Crossover of the prompt attention kernels against the reworked tile kernel (m1/xover.sh, XLIB = B7's library;
 #     it carries the M1_GCN4_PROMPT_MIN_ROWS measuring switch), to check the lowered 129-131 bounds.
 # Usage: setsid nohup migration/b7/speed.sh [LIB] > $B7/speed.out 2>&1 &   (ends "SPEED DONE"; reruns skip done steps)

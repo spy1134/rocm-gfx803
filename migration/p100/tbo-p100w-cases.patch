@@ -1,0 +1,54 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9a50b4b..b414115 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15249,6 +15249,38 @@ static void gcn4_fattn_extra_eval(std::vector<std::unique_ptr<test_case>> & tc)
+     }
+ }
+ 
++// Q5_K and Q6_K at the MMQ tile widths that patch 100's gfx803 table keeps or trims (measurement only): the dense
++// Q6_K weights of Gemma 4 26B-A4B (attn_v 2816 -> 2048, output 2816 -> 262144) and Qwen3.6 35B-A3B (attn_qkv
++// 2048 -> 8192, attn_v 2048 -> 512, ffn_down_shexp 512 -> 2048, output 2048 -> 248320, experts ffn_down_exps
++// 512 -> 2048 x 256, 8 used), Q5_K on the same shapes, and the 8192 x 2048 and 4096 x 14336 shapes of the table's
++// sweep. The two output shapes are timed only: their CPU reference is too slow for the correctness run.
++static void gcn4_p100_widths(std::vector<std::unique_ptr<test_case>> & tc, bool perf) {
++    struct shape { int64_t m, k; bool big; };
++    const shape shapes[] = {
++        {2048, 2816, false}, {8192, 2048, false}, {512, 2048, false}, {2048, 512, false}, {4096, 14336, false},
++        {262144, 2816, true}, {248320, 2048, true},
++    };
++    for (ggml_type t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (const shape & s : shapes) {
++            if (s.big && !perf) {
++                continue;
++            }
++            for (int n : {16, 32, 48, 64, 96, 127, 128, 512, 2048}) {
++                if (s.big && n != 32 && n != 127 && n != 512) {
++                    continue;
++                }
++                if (n == 2048 && !(s.m == 8192 && s.k == 2048)) {
++                    continue;
++                }
++                tc.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, s.m, n, s.k, {1, 1}, {1, 1}));
++            }
++        }
++        for (int n : {8, 16, 32, 48, 64, 96, 128, 256, 512}) {
++            tc.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
++        }
++    }
++}
++
+ static void gcn4_fattn_extra_perf(std::vector<std::unique_ptr<test_case>> & tc) {
+     const ggml_type q8 = GGML_TYPE_Q8_0, f16 = GGML_TYPE_F16;
+     // 102: decode, Qwen3 shape (8 K/V heads x 4) and Qwen2.5 shape (4 x 7), head size 128
+@@ -15325,6 +15357,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+             test_cases.clear();
+             gcn4_fattn_extra_perf(test_cases);
+         }
++        if (gcn4 && std::string(gcn4) == "p100w") {
++            test_cases.clear();
++            gcn4_p100_widths(test_cases, mode == MODE_PERF);
++        }
+     } else {
+         test_cases = make_test_cases_from_file(test_file_path);
+     }
