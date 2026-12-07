@@ -95,7 +95,7 @@ same image (`b8pr4-ollama:b12734-r4`), same host settings, 12 server runs and 13
 | Prompt phases with >= 0.5 s eviction | 8 | 0 |
 | Eviction jumps >= 0.5 s after model load (all, incl. idle) | 27 (43.5 s) | 7 (9.1 s) |
 | Eviction during model load | 53.2 s, 26 jumps | 56.0 s, 29 jumps |
-| Mean model load time | 54.6 s | 64.0 s |
+| Mean model load time (set by how much of the model file the page cache held, see section 5) | 54.6 s | 64.0 s |
 | Slowest greedy generation of 72 | 15.5 tok/s | 26.1 tok/s |
 
 Requests with >= 0.5 s of eviction:
@@ -142,8 +142,13 @@ speed3's per-request p2k spread: Gemma 3 slots 449.1-458.6, 35B 3 slots 587.4-59
 ## 5. Open
 
 - Not in an image: the next base-image build (R5) picks the patch up through `build-rocr.sh`.
-- Model load is ~9 s slower on average (54.6 -> 64.0 s, noisy: 22-82 s per run): direct compaction for the huge
-  pages at fault time (`defrag=madvise` honours `MADV_HUGEPAGE`). One-off per server start.
+- Model load time does not depend on the mapping or the stack. Almost all of it is reading the model file into the
+  pinned buffer: 78.6 s for the 19.7 GB Qwen3.6 35B file from the array (250 MB/s), 3.8-5.5 s when the file is in
+  the page cache, the same on 6.4.4 and on 10.2 with this patch (83-84 s and 8-10 s in all; allocating the buffer
+  takes 2.6 s on both). The two means in the table differ because the speed sets alternate two models that each pin
+  15-19 GB, so how much of the next file is still cached varies from start to start (the read phase ran 4-80 s);
+  the allocation phase, where compaction for the huge pages would show, averaged 4.8 s with this patch and 8.8 s
+  without.
 - Residual evictions (6 of 132 requests) on a host that compacts this hard; a full fix needs the 4 KiB remainder
   gone, which the host could not provide here, or a kernel that does not evict queues on a userptr page migration.
 - A forking process with a large pinned buffer pays eviction for copy-on-write again (as on 6.4.4); a workload

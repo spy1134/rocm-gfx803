@@ -136,13 +136,18 @@ second) and Gemma 4's first-round generation, which one evicted request pulled d
 difference comes with b12734, not with the stack. Queue evictions of 0.5 s or more: 9 of 132 requests (3 of them in a
 prompt read: Gemma 2k twice, 8k once; the other 6 in generation); with the SDMA patch alone, 18 of 132.
 
+Chat-length prompts (19-263 tokens, the same image pair as B8p, one session, images alternating, median of five
+reads each) read at 6.4.4's speed: Qwen3.6 35B 41 tokens 812 / 833 ms against 828 / 816, 57 tokens 886 / 903 against
+884 / 886, Gemma 4 42 tokens 827 / 829 against 825 / 824; every prompt within -6% to +2%. With `HSA_ENABLE_SDMA=0`
+both stacks lose the same 10-17% at 36-58 tokens and 23-39% at 88-263 tokens: R4's shortfall on these prompts was
+the copies running as blit kernels, which the SDMA patch ended. Model load is the same on both stacks: 83-84 s for
+the 35B with the file read from the array (250 MB/s), 8-10 s with it in the page cache (`workspace/scratch/rocm10/sp2/`
+in the main tree).
+
 ### Open after R5
 
 - Residual queue evictions (above), from the ~2% of the pinned expert buffer that the host leaves in 4 KiB pages and
-  from the small pinned buffers; model load takes about 64 s against 55 s (compaction for the huge pages at fault
-  time). `migration/results/hostmem.md` section 5.
-- Qwen3.6 35B prompts of 36-57 tokens read at 78-89% of the 6.4.4 speed with the same llama.cpp (R4 against B6,
-  `workspace/scratch/rocm10/a8/out-r4/e2e-q.txt`); not yet re-measured on R5.
+  from the small pinned buffers. `migration/results/hostmem.md` section 5.
 - Decode attention at head size 256 with six query heads per KV head and 1k keys is 23% slower on 10.2 than on 6.4.4
   (A8).
 - Patch 154 uploads 57% more bytes per prompt than b12734's own filtered copy (Gemma 2k: 20.86 against 13.29 GiB).
