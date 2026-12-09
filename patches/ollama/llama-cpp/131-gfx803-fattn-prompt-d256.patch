@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 130): a gfx803 flash-attention kernel for prompt-sized batches at head size
 256.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
@@ -115,11 +115,27 @@ On b12734, test-backend-ops perf, mask, ms per call, unpatched -> patched
     q8_0 K/V, 2 x 8, 4096 keys, 512 queries:  222.2 -> 10.9
     Gemma 4 sliding layers (8 x 2, q8_0, 1536 keys, 512 queries): 82.6 -> 4.3
 
+b12973
+------
+The kernel interface changed as described in patch 102: Q is read from the
+float2 base pointer as floats (row r at 2*s01 floats), the mask as half rows
+s31 halves apart, and K/V keep byte strides (launch_fattn<..., char, char>).
+Patch 129's host check declines an attention bias (src[6]/src[7], new in
+b12973) and kv_rows for this kernel too. The kernel reads every mask column,
+so the n_kv_max hint that sparse attention sets (Qwen4's QSA layers) needs
+nothing here; b12973's GCN sparse gather in the tile kernel runs where these
+kernels decline. Qwen4's QSA layers (head size 256, 16 query and 2 K/V
+heads, a mask that keeps about 2,048 of the cached keys) reach this kernel
+for prompt batches. It reads all cached keys, where b12973's tile kernel
+gathers only the kept ones once the cache holds 4,096 keys and the selection
+is under an eighth of it; at long contexts the gather may be faster. Not
+measured.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-index b3e719d..697a106 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -758,6 +758,330 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
+@@ -760,6 +760,331 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
  #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
  }
  
@@ -155,15 +171,15 @@ index b3e719d..697a106 100644
 +template <int D, int R>
 +__launch_bounds__(fattn_gcn4_prompt_nwarps*fattn_gcn4_prompt_warp_size, 1)
 +static __global__ void flash_attn_gcn4_prompt_qreg16(
-+        const char * Q_ptr,
-+        const char * K_ptr,
-+        const char * V_ptr,
-+        const char * mask_ptr,
-+        const char * sinks_ptr,
-+        const int  * KV_max_ptr,
-+        const int  * KV_rows_ptr,
-+        float      * dst_ptr,
-+        float2     * dst_meta_ptr,
++        const float2 * Q_ptr,
++        const char   * K_ptr,
++        const char   * V_ptr,
++        const half   * mask_ptr,
++        const float  * sinks_ptr,
++        const int    * KV_max_ptr,
++        const int    * KV_rows_ptr,
++        float        * dst_ptr,
++        float2       * dst_meta_ptr,
 +        const float scale,
 +        const float max_bias,
 +        const float m0,
@@ -171,12 +187,13 @@ index b3e719d..697a106 100644
 +        const uint32_t n_head_log2,
 +        const float logit_softcap,
 +        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
++                            const int32_t s01,  const int32_t s02,  const int32_t s03,
 +        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
++                            const int32_t s11,  const int32_t s12,  const int64_t s13,
++                            const int32_t s21,  const int32_t s22,  const int64_t s23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
++                            const int32_t s31,  const int64_t s32,  const int64_t s33,
++        const fattn_bias_indexed bias) {
 +    ggml_cuda_pdl_lc();
 +#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +    constexpr int nthreads = fattn_gcn4_prompt_nwarps*fattn_gcn4_prompt_warp_size;
@@ -213,11 +230,11 @@ index b3e719d..697a106 100644
 +    const int head_KV  = head / (ne02/ne12);
 +    const int q0       = blockIdx.x*BR;
 +
-+    const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
-+    const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-+    const char * V = V_ptr + nb23*sequence + int64_t(nb22)*head_KV;
++    const float * Q = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*head);
++    const char  * K = K_ptr + s13*sequence + int64_t(s12)*head_KV;
++    const char  * V = V_ptr + s23*sequence + int64_t(s22)*head_KV;
 +    const bool use_mask = mask_ptr != nullptr;
-+    const char * maskc = use_mask ? mask_ptr + nb33*(sequence % ne33) + nb32*(head % ne32) : nullptr;
++    const half * maskc = use_mask ? mask_ptr + s33*(sequence % ne33) + s32*(head % ne32) : nullptr;
 +
 +    ggml_cuda_pdl_sync();
 +
@@ -230,7 +247,7 @@ index b3e719d..697a106 100644
 +        for (int e = 0; e < E; ++e) {
 +            float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 +            if (row < N) {
-+                val = *(const float4 *) (Q + int64_t(row)*nb01 + (ty*DS + 4*e)*4);
++                val = *(const float4 *) (Q + int64_t(row)*(2*s01) + ty*DS + 4*e);
 +            }
 +            q[i][4*e + 0] = val.x*scale_log2;
 +            q[i][4*e + 1] = val.y*scale_log2;
@@ -254,8 +271,8 @@ index b3e719d..697a106 100644
 +                const int r  = v / D4;
 +                const int d4 = v - r*D4;
 +                if (k0 + r < ne11) {
-+                    k_reg[u] = *(const half4_t *) (K + int64_t(k0 + r)*nb11 + d4*8);
-+                    v_reg[u] = *(const half4_t *) (V + int64_t(k0 + r)*nb21 + d4*8);
++                    k_reg[u] = *(const half4_t *) (K + int64_t(k0 + r)*s11 + d4*8);
++                    v_reg[u] = *(const half4_t *) (V + int64_t(k0 + r)*s21 + d4*8);
 +                }
 +            }
 +        }
@@ -290,7 +307,7 @@ index b3e719d..697a106 100644
 +#pragma unroll
 +    for (int i = 0; i < R; ++i) {
 +        const int row = min(q0 + wave*WR + tx + NR*i, ne31 - 1);
-+        mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
++        mask_row[i] = use_mask ? maskc + int64_t(row)*s31 : nullptr;
 +    }
 +    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + blockIdx.x], ne11) : ne11;
 +    const int num_tiles = (k_end + BC - 1) / BC;
@@ -436,12 +453,12 @@ index b3e719d..697a106 100644
 +    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
-+              nb01, nb02, nb03,
++              s01, s02, s03,
 +        ne10, ne11, ne12, ne13,
-+              nb11, nb12, nb13,
-+              nb21, nb22, nb23,
++              s11, s12, s13,
++              s21, s22, s23,
 +              ne31, ne32, ne33,
-+              nb31, nb32, nb33);
++              s31, s32, s33, bias);
 +    NO_DEVICE_CODE;
 +#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +}
@@ -449,14 +466,14 @@ index b3e719d..697a106 100644
 +
  template <int D, int R>
  static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-     launch_fattn<D, fattn_gcn4_prompt_nwarps*8*R, 1>(ctx, dst, flash_attn_gcn4_prompt_qreg<D, R>, fattn_gcn4_prompt_nwarps, 0,
-@@ -787,6 +1111,33 @@ static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg(ggml_backend_cuda_context
+     launch_fattn<D, fattn_gcn4_prompt_nwarps*8*R, 1, char, char>(ctx, dst, flash_attn_gcn4_prompt_qreg<D, R>, fattn_gcn4_prompt_nwarps, 0,
+@@ -789,6 +1114,33 @@ static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg(ggml_backend_cuda_context
      }
  }
  
 +template <int D, int R>
 +static void ggml_cuda_flash_attn_ext_gcn4_prompt_qreg16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    launch_fattn<D, fattn_gcn4_prompt_nwarps*4*R, 1>(ctx, dst, flash_attn_gcn4_prompt_qreg16<D, R>, fattn_gcn4_prompt_nwarps, 0,
++    launch_fattn<D, fattn_gcn4_prompt_nwarps*4*R, 1, char, char>(ctx, dst, flash_attn_gcn4_prompt_qreg16<D, R>, fattn_gcn4_prompt_nwarps, 0,
 +        16, true, true, false, false, fattn_gcn4_prompt_warp_size, false, false);
 +}
 +
@@ -483,8 +500,8 @@ index b3e719d..697a106 100644
 +
  template <int D>
  static void ggml_cuda_flash_attn_ext_gcn4_prompt_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-     launch_fattn<D, fattn_gcn4_prompt_rows, 1>(ctx, dst, flash_attn_gcn4_prompt<D>, fattn_gcn4_prompt_nwarps, 0,
-@@ -814,7 +1165,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+     launch_fattn<D, fattn_gcn4_prompt_rows, 1, char, char>(ctx, dst, flash_attn_gcn4_prompt<D>, fattn_gcn4_prompt_nwarps, 0,
+@@ -816,7 +1168,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
      // kernel is faster, above all where it serves the query heads of one K/V head together.
      // Crossovers on an RX 590 (8 or 4 K/V heads, 1024-16384 keys): head sizes 40-80 at about 48
      // query rows per head the tile kernel serves; 96 and 128 at 24 query rows where it serves one
@@ -495,7 +512,7 @@ index b3e719d..697a106 100644
      const int gqa_ratio = Q->ne[2] / K->ne[2];
      int tile_heads = 1;
      if (mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
-@@ -827,7 +1180,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -829,7 +1183,9 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
          return false;
      }
      int min_rows = 48*tile_heads;
@@ -506,7 +523,7 @@ index b3e719d..697a106 100644
          min_rows = tile_heads == 1 ? 24 : K->ne[0] == 96 ? 8 : 64;
      }
      if (Q->ne[1] < min_rows || max_bias != 0.0f || logit_softcap != 0.0f || sinks || K->ne[0] != V->ne[0]) {
-@@ -845,6 +1200,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -847,6 +1203,7 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
          case  80: ggml_cuda_flash_attn_ext_gcn4_prompt_case<80>(ctx, dst);  return true;
          case  96: ggml_cuda_flash_attn_ext_gcn4_prompt_qreg<96>(ctx, dst);  return true;
          case 128: ggml_cuda_flash_attn_ext_gcn4_prompt_qreg<128>(ctx, dst); return true;
