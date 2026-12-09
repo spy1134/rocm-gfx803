@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 112): Gemma 4's dense MLP runs on the GPU while the CPU computes the layer's
 experts, as 112 arranges for Qwen's shared expert. Not gfx803-specific code;
 measured on gfx803.
@@ -24,11 +24,11 @@ experts.
 Nothing is computed differently: the same kernels run on the same inputs,
 in a different order on the stream.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
-@@ -395,6 +395,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -396,6 +396,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
              ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_rows]
              cb(logits, "ffn_moe_logits", il);
  
