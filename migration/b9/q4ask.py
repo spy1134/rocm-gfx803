@@ -1,6 +1,8 @@
 # q4ask.py OUTPREFIX PORT SETS: timing probes against a llama-server, greedy, thinking off, benign prompts only.
 #   gen   one ~300-token explanation (generation speed)
 #   pp    a ~2.6k-token document to summarize (prompt read speed)
+#   pp1   the same document with one token out (prompt phase only, for traces)
+#   pause five seconds idle (separates phases in a trace)
 #   chat  short chat turns (20-150 prompt tokens, 64 tokens out), each sent twice; the second send is the timed one
 import json, sys, urllib.request, hashlib, time
 out, port, sets = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
@@ -23,10 +25,13 @@ def ask(p, n):
     return d
 res = {}
 for s in sets:
-    if s in ("gen", "pp"):
+    if s == "pause":
+        time.sleep(5); continue
+    if s in ("gen", "pp", "pp1"):
         p, n = (("Write a detailed explanation, about 400 words, of how a refrigerator moves heat from inside to "
                  "outside.", 300) if s == "gen" else
-                ("Here is a document:\n\n" + doc + "\n\nSummarize the document in three sentences.", 120))
+                ("Here is a document:\n\n" + doc + "\n\nSummarize the document in three sentences.",
+                 120 if s == "pp" else 1))
         d = ask(p, n); t = d["timings"]; txt = d["choices"][0]["message"].get("content") or ""
         res[s] = d
         print(f"{s}: prompt {t['prompt_n']} tok {t['prompt_per_second']:.1f}/s | gen {t['predicted_n']} tok "
