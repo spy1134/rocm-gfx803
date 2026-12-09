@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 144; needs the base image's gfx803 SGEMM shim, since stock rocBLAS fp32
 GEMMs are wrong on gfx803): prompt attention at head size 512 as two fp32
 GEMMs with an exact softmax.
@@ -102,9 +102,15 @@ Gemma 4 26B-A4B through llama-server with Ollama 0.40.19's arguments for the
 23.3 unpatched -> 28.5 / 28.5 with every B5 patch. Prompt reading on b12734 is
 still bound by the quantized matrix multiplication that patch 100 speeds up.
 
+b12973
+------
+The host check also declines an attention bias (src[6]/src[7], new in
+b12973). b12973's GCN sparse gather at head size 512 needs a GQA ratio of 16
+or more, so Gemma 4 (GQA 8) never reaches it.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644
-index 0000000..bfbcb3b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 @@ -0,0 +1,214 @@
@@ -237,8 +243,8 @@ index 0000000..bfbcb3b
 +    if (Q->ne[2] % K->ne[2] != 0 || K->ne[2] != V->ne[2] || K->ne[3] != V->ne[3] || Q->ne[3] % K->ne[3] != 0) {
 +        return false;
 +    }
-+    // K/V rows are read in order, and one mask row serves every query head.
-+    if (dst->src[5] || (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1))) {
++    // K/V rows are read in order, the scores take no bias, and one mask row serves every query head.
++    if (dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1))) {
 +        return false;
 +    }
 +    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
@@ -323,7 +329,6 @@ index 0000000..bfbcb3b
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 64aa57c..01e6b63 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -4,6 +4,7 @@
@@ -334,7 +339,7 @@ index 64aa57c..01e6b63 100644
  #include "fattn-gcn4-prompt.cuh"
  #include "fattn.cuh"
  
-@@ -800,6 +801,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -897,6 +898,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  
      const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
  
@@ -345,7 +350,7 @@ index 64aa57c..01e6b63 100644
      bool need_f16_K = false;
      bool need_f16_V = false;
  
-@@ -835,6 +840,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -932,6 +937,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              if (ggml_cuda_flash_attn_ext_gcn4_decode(ctx, dst)) {
                  break;
              }
