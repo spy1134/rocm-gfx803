@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 115; needs 111): the end of a MoE layer at one token (weighted expert sum,
 shared expert and residual adds, the next layer's RMS norm and the q8_1
 quantize of its output) runs as one kernel.
@@ -66,29 +66,35 @@ reduction and quantization groups). On gfx803 the reduction and x * x
 compile to v_mac as in the original kernels, and v_fma appears only inside
 the division expansions, as in rms_norm_f32 and quantize_q8_1.
 
-b12734
+b12973
 ------
-Two inputs are new on b12734. The weighted reduction (119) can carry a
-per-expert scale (Gemma 4's ffn_down_exps.scale), and with the MoE cache
-of 140 a layer whose experts are split between the device and the CPU
-ends with an ADD of the two halves right before the reduction. Both enter
-the fused kernel as template flags (has_scale, has_split), so the kernel
-of a plain layer is unchanged: the scale is applied per expert in
-moe_weighted_reduction_f32_x4's expression, and the halves are added
-first in the ADD's order. On b11232 that add was patch 142's; 142's
-other half, the cold-id lookup fused into top-k, has nothing to fuse on
-b12734: with 140's fixed tables the CPU applies its map on the host, and
-the device runs no lookup. Compiled for gfx803 the eight variants use
-19-21 VGPRs, no spills.
+Two inputs go beyond a plain layer. The weighted reduction can carry a
+per-expert scale, and with the MoE cache of 140 a layer whose experts are
+split between the device and the CPU ends with an ADD of the two halves
+right before the reduction. Both enter the fused kernel as template flags
+(has_scale, has_split), so the kernel of a plain layer is unchanged: the
+scale is applied per expert in the weighted reduction's expression, and
+the halves are added first in the ADD's order. With 140's fixed tables
+the CPU applies its expert map on the host, so the device runs no id
+lookup here.
+
+b12973 moved the fusion code into fusion.cu; the match and the
+graph_optimize allocation dependencies live there. The weighted reduction
+match itself is upstream's (ggml_cuda_match_moe_weighted_reduction, up to
+15 experts, optional per-expert scale), extended here as before. b12973
+also fuses a single-token routed expert with its shared expert into one
+mul_mat_vec_q launch and reorders the graph for it; the tail match only
+needs the shared expert's output and the four nodes after the reduction
+to sit in order, which the card check has to confirm fires (B6 saw it
+38.4 times per token on Qwen3.6 35B-A3B).
 
 The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12734.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12734 or b12973.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 2687293bf..6ef475f0b 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1608,6 +1608,30 @@ struct ggml_backend_cuda_context {
+@@ -1653,6 +1653,32 @@ struct ggml_backend_cuda_context {
          mmvq_src1.q8_1.reset();
      }
  
@@ -97,6 +103,7 @@ index 2687293bf..6ef475f0b 100644
 +    // group's own write of the normed row). Declared after the pools for the same reason as mmvq_src1.
 +    struct {
 +        const void * data = nullptr;
++        ggml_type type = GGML_TYPE_COUNT;
 +        size_t nbytes = 0;
 +        int64_t ne[GGML_MAX_DIMS] = {};
 +        size_t nb[GGML_MAX_DIMS] = {};
@@ -109,6 +116,7 @@ index 2687293bf..6ef475f0b 100644
 +        }
 +        mmvq_src1_invalidate();
 +        mmvq_src1.data   = mmvq_src1_pending.data;
++        mmvq_src1.type   = mmvq_src1_pending.type;
 +        mmvq_src1.nbytes = mmvq_src1_pending.nbytes;
 +        std::copy(mmvq_src1_pending.ne, mmvq_src1_pending.ne + GGML_MAX_DIMS, mmvq_src1.ne);
 +        std::copy(mmvq_src1_pending.nb, mmvq_src1_pending.nb + GGML_MAX_DIMS, mmvq_src1.nb);
@@ -119,12 +127,11 @@ index 2687293bf..6ef475f0b 100644
      void mmvq_src1_invalidate_if_written(const ggml_tensor * t) {
          if (mmvq_src1.data == nullptr) {
              return;
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e486f391b..bd0080570 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4891,6 +4891,128 @@ static bool ggml_cuda_try_defer_state_rows(ggml_backend_cuda_context * ctx, ggml
-     return true;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2020,6 +2020,130 @@ static int ggml_cuda_try_fuse_mm_reshape_add(ggml_backend_cuda_context * cuda_ct
+     return 0;
  }
  
 +// The MoE weighted reduction followed by ADD(shared expert), ADD(residual), RMS_NORM and MUL(norm weight) of the
@@ -132,14 +139,14 @@ index e486f391b..bd0080570 100644
 +// halves at node_idx - 1. With check_data the tensors' memory is known and checked too; graph_optimize calls it
 +// without, to keep the inputs alive until the last node.
 +struct ggml_cuda_moe_tail_match {
-+    const ggml_tensor * split    = nullptr;  // ADD(device half, CPU half), or nullptr
-+    const ggml_tensor * shexp    = nullptr;
-+    const ggml_tensor * resid    = nullptr;
-+    ggml_tensor *       h        = nullptr;
-+    const ggml_tensor * rms_norm = nullptr;
-+    const ggml_tensor * mul_w    = nullptr;
-+    ggml_tensor *       normed   = nullptr;
-+    int                 first    = 0;        // index of the group's first node
++    const ggml_tensor * split      = nullptr;  // ADD(device half, CPU half), or nullptr
++    const ggml_tensor * shexp      = nullptr;
++    const ggml_tensor * resid      = nullptr;
++    ggml_tensor *       h          = nullptr;
++    const ggml_tensor * rms_norm   = nullptr;
++    const ggml_tensor * mul_w      = nullptr;
++    ggml_tensor *       normed     = nullptr;
++    int                 first      = 0;        // index of the group's first node
 +    int                 node_count = 0;
 +};
 +
@@ -213,7 +220,8 @@ index e486f391b..bd0080570 100644
 +    if (check_data) {
 +        // the float4 loads and stores need 16-byte alignment
 +        for (const ggml_tensor * t : { red.experts, red.weights, shexp, resid, mul_w, (const ggml_tensor *) add2,
-+                                       (const ggml_tensor *) mul, split ? (const ggml_tensor *) split->src[0] : nullptr, split ? (const ggml_tensor *) split->src[1] : nullptr }) {
++                                       (const ggml_tensor *) mul, split ? (const ggml_tensor *) split->src[0] : nullptr,
++                                       split ? (const ggml_tensor *) split->src[1] : nullptr }) {
 +            if (t != nullptr && (uintptr_t) t->data % 16 != 0) {
 +                return false;
 +            }
@@ -222,16 +230,17 @@ index e486f391b..bd0080570 100644
 +        // element-wise operand (in-place add) is safe, any other overlap is not. normed is written after
 +        // the block-wide barrier, when every input has been read.
 +        for (const ggml_tensor * t : { red.experts, red.weights, red.expert_scale, mul_w, (const ggml_tensor *) mul,
-+                                       split ? (const ggml_tensor *) split->src[0] : nullptr, split ? (const ggml_tensor *) split->src[1] : nullptr }) {
-+            if (t != nullptr && t != red.experts && ggml_cuda_bytes_overlap(add2, t)) {
++                                       split ? (const ggml_tensor *) split->src[0] : nullptr,
++                                       split ? (const ggml_tensor *) split->src[1] : nullptr }) {
++            if (t != nullptr && t != red.experts && ggml_cuda_tensors_overlap(add2, t)) {
 +                return false;
 +            }
 +        }
-+        if (split == nullptr && ggml_cuda_bytes_overlap(add2, red.experts)) {
++        if (split == nullptr && ggml_cuda_tensors_overlap(add2, red.experts)) {
 +            return false;
 +        }
 +        for (const ggml_tensor * t : { shexp, resid }) {
-+            if (ggml_cuda_bytes_overlap(add2, t) && t->data != add2->data) {
++            if (ggml_cuda_tensors_overlap(add2, t) && t->data != add2->data) {
 +                return false;
 +            }
 +        }
@@ -250,9 +259,9 @@ index e486f391b..bd0080570 100644
 +}
 +
  // try and fuse nodes and return the number of nodes to skip
- static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
- 
-@@ -4920,9 +5042,28 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2051,9 +2175,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
      }
  
@@ -281,7 +290,28 @@ index e486f391b..bd0080570 100644
              const int output_idx = i + match.node_count - 1;
              if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                  ggml_cuda_op_moe_weighted_reduction(
-@@ -5912,6 +6053,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2759,6 +2902,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+ 
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
++            // the fused MoE tail reads every input of the group until the group's last node
++            ggml_cuda_moe_tail_match tail;
++            if (ggml_cuda_match_moe_tail(cgraph, i, match, tail, /*check_data=*/false)) {
++                for (const ggml_tensor * t : { match.experts, match.weights, match.expert_scale, tail.shexp, tail.resid,
++                                               tail.split ? (const ggml_tensor *) tail.split->src[0] : nullptr,
++                                               tail.split ? (const ggml_tensor *) tail.split->src[1] : nullptr }) {
++                    if (t != nullptr) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.normed);
++                    }
++                }
++            }
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
+             if (match.expert_scale != nullptr) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3500,6 +3500,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  for (int j = 1; j <= nodes_to_skip; j++) {
                      cuda_ctx->mmvq_src1_invalidate_if_written(cgraph->nodes[i + j]);
                  }
@@ -289,28 +319,10 @@ index e486f391b..bd0080570 100644
  
                  if (nodes_to_skip != 0) {
  #ifdef GGML_CUDA_DEBUG
-@@ -6179,6 +6321,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
- 
-             ggml_cuda_moe_weighted_reduction_match match;
-             if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-+                // the fused MoE tail reads every input of the group until the group's last node
-+                ggml_cuda_moe_tail_match tail;
-+                if (ggml_cuda_match_moe_tail(cgraph, i, match, tail, /*check_data=*/false)) {
-+                    for (const ggml_tensor * t : { match.experts, match.weights, match.expert_scale, tail.shexp, tail.resid,
-+                                                   tail.split ? (const ggml_tensor *) tail.split->src[0] : nullptr, tail.split ? (const ggml_tensor *) tail.split->src[1] : nullptr }) {
-+                        if (t != nullptr) {
-+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.normed);
-+                        }
-+                    }
-+                }
-                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
-                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
-                 if (match.expert_scale != nullptr) {
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index 95c3b0a0e..fda346b0d 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -919,3 +919,167 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -1032,3 +1032,168 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
  
      l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
  }
@@ -474,18 +486,18 @@ index 95c3b0a0e..fda346b0d 100644
 +    CUDA_CHECK(cudaGetLastError());
 +
 +    pending.data   = dst->data;
++    pending.type   = dst->type;
 +    pending.nbytes = ggml_nbytes(dst);
 +    std::copy(dst->ne, dst->ne + GGML_MAX_DIMS, pending.ne);
 +    std::copy(dst->nb, dst->nb + GGML_MAX_DIMS, pending.nb);
 +}
 diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
-index 741a1d1ae..57a51aef5 100644
 --- a/ggml/src/ggml-cuda/norm.cuh
 +++ b/ggml/src/ggml-cuda/norm.cuh
-@@ -21,3 +21,19 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
- void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
- 
- void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+@@ -25,3 +25,19 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
+ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
+         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
 +
 +// (see ggml_cuda_try_fuse) MoE weighted reduction (after the add of a split layer's two halves) + shared expert +
 +// residual, then RMS norm * weight, writing h, the normed row and its q8_1 copy (kept as the next mmvq input)
