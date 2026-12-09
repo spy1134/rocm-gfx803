@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): run gfx803's
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): run gfx803's
 32- and 64-column flash-attention tiles of head size 128 at occupancy 1.
 gfx803-specific: engages only for GCN4 (device code).
 
@@ -46,8 +46,16 @@ library (4 K/V heads, GQA 4, head size 128: 2.31 / 4.18 / 7.99 / 61.3 ms at
 test-backend-ops run passes 21004/21004 on image b4-ollama:b12734
 (a7ad8e9d2ffd).
 
+b12973
+------
+b12973's AMD tile table is the one b12734 had, so the gcn4 table still
+differs from it only in the occupancy of the (128, 128, 32) and (128, 128,
+64) tiles. The GCN sparse gather that b12973 adds to the tile kernel
+launches the same kernel template and takes its thread counts and batch
+sizes from the AMD table on the host, which the gcn4 table keeps.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 177b2f065..a6936f6a9 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -234,6 +234,90 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
