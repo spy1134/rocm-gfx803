@@ -143,7 +143,7 @@ returns early for inkling2_loop models, whose loop passes select different
 experts from one device copy; the whole-tensor copy of a prefetched split
 holds every expert and comes before that check.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 --- a/ggml/include/ggml-backend.h

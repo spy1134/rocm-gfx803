@@ -48,7 +48,7 @@ The diff carries over unchanged. b12973's mul_mat_vec_f reads a BF16 src1
 only for BF16 and FP8 weights, so the fp32 loop this patch unrolls still
 reads f32 on both sides.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 --- a/ggml/src/ggml-cuda/mmvf.cu

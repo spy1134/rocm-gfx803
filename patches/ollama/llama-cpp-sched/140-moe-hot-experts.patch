@@ -101,11 +101,12 @@ every token, with a split boundary in front of each layer's lookup; on
 the device the one-token lookup reads it in the same split as the cached
 experts. The CPU map stays on the host, where the CPU reads it. The
 measurements above are of image b3-ollama:b12734, which kept the slot map
-on the host; with the map on the device this patch is NOT YET RE-VERIFIED
-ON REAL HARDWARE.
+on the host.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973. The scale banks are new on
-b12973 (Gemma 4 is the model that reads them).
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08), slot map on
+the device: the list cache is the gate's speed configuration, and Gemma 4
+(which reads the new scale banks) and Qwen3.6 35B give KL divergence and
+speed at the b12734 level.
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 --- a/common/arg.cpp

@@ -124,7 +124,7 @@ upstream's path. Qwen4 35B-A3B's Q4_K and Q6_K experts take this path in
 prompt batches large enough for 16 tokens per expert on average (256
 experts, 8 used: 512 tokens and more).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 new file mode 100644

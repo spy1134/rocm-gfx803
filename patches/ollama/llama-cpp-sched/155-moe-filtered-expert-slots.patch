@@ -140,7 +140,7 @@ different experts from one device copy; for them the scheduler uploads the
 whole tensor into the slot on the copy stream instead, which serves every
 pass.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp

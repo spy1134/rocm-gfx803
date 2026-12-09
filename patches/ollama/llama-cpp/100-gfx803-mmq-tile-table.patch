@@ -131,7 +131,7 @@ J=64 on gfx803, whose kernels spill heavily under the ROCm 10.2 compiler.
 Qwen4 35B-A3B (mostly Q4_K weights) therefore runs its prompt MMQ at J=16
 with this patch.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmq-config-gcn4.cuh b/ggml/src/ggml-cuda/mmq-config-gcn4.cuh
 new file mode 100644

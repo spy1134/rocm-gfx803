@@ -43,7 +43,7 @@ weight-scale pass (mul_mat_scale_id) leaves rows with an id of -1
 untouched, so they stay zero. The fused shared-expert row (the last block
 row) is still exempt.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): the skipped-id MUL_MAT_ID cases, plain and with per-expert scales, pass 1248 of 1248.
 
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 --- a/ggml/src/ggml-cuda/mmvq.cu

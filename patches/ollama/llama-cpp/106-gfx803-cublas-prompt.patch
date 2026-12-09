@@ -92,7 +92,7 @@ src1, which b12973 now passes to the matmul paths, is converted to fp32
 before the padded copy. Qwen4 35B-A3B's dense Q4_K projections take
 item 4 in prompt batches of 128 tokens and more.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
 --- a/ggml/src/ggml-cuda/convert.cu

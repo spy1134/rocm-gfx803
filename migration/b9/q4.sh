@@ -5,11 +5,12 @@
 #   srv   llama-server (container b9-q4srv, -lm none -lzm off, extra args appended) and q4ask.py's sets (SETS,
 #         default gen,pp,chat), VRAM watchdog LIMIT (7700 MiB) and peak
 # Experts and the n-gram table are read into RAM (-lm none -lzm off): memory-mapped they leave the page cache and
-# every token waits on the disk. PMODEL (a path under ollama/) runs another model; DENV adds docker -e settings. Output in OUT (default workspace/scratch/rocm10/b9/q4). Run inside gpu-step.sh.
+# every token waits on the disk. PMODEL (a path under ollama/) runs another model; DENV adds docker -e settings, HIPLIB mounts a libggml-hip.so over the image's. Output in OUT (default workspace/scratch/rocm10/b9/q4). Run inside gpu-step.sh.
 R=$REPO; MD=$R/ollama/import; T=$R/workspace/scratch/k-1123
 IMG=${IMG:-b9-ollama:b12973-r5}; OUT=${OUT:-$R/workspace/scratch/rocm10/b9/q4}
 M=/m/qwen4-35b-a3b-uncensored/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf; [ -n "$PMODEL" ] && M=/om/$PMODEL
 DE=(); for e in $DENV; do DE+=(-e "$e"); done
+[ -n "$HIPLIB" ] && DE+=(-v "$HIPLIB:/opt/b1/bin/libggml-hip.so:ro")
 MODE=$1 TAG=$2; shift 2; mkdir -p "$OUT/logs" "$OUT/out"; cd "$OUT" || exit 1
 . $LLAMA_B12973_TREE/container-args.sh; gfx803_gpu_args
 V=/sys/class/drm/card1/device; LIMIT=${LIMIT:-7700}

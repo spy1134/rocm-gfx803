@@ -107,7 +107,7 @@ b12973
 The host check also declines an attention bias (src[6]/src[7], new in
 b12973). b12973's GCN sparse gather at head size 512 needs a GQA ratio of 16
 or more, so Gemma 4 (GQA 8) never reaches it.
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644
