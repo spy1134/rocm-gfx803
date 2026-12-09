@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): the
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the
 router-weighted sum of the expert outputs (moe_weighted_reduction) loads all
 of a token's expert rows before it accumulates, four columns per thread.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
@@ -43,8 +43,16 @@ this build lacks the prompt kernels the 2.6% was measured with); rocprof
 of one 2048-token chunk at the default batch: 0.72 -> 0.23 ms per call
 (198 calls, 143 -> 45 ms), perplexity 5.2665 both ways.
 
+b12973
+------
+The diff carries over unchanged. b12973's moe_weighted_reduction_f32
+computes the same expression ((x * scale) * w, summed in expert order) and
+its match still allows up to 15 experts; this kernel takes only 8, and
+the others keep the scalar kernel.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-index 11ec58497..28143982b 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 @@ -24,6 +24,49 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
