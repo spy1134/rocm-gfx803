@@ -1,5 +1,5 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
-140 and 149): the scheduler copies a device split's results that the next
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+140): the scheduler copies a device split's results that the next
 (CPU) split reads as soon as the device has computed them, instead of after
 the whole device split. Not gfx803-specific code; measured on gfx803.
 
@@ -50,6 +50,10 @@ graph, so fusion decisions see the whole split. The CUDA/HIP backend's
 per-graph state (patch 111's quantized-input reuse, the deferred state
 rows) is reset per graph_compute and only matched within the graph passed.
 
+The scan for the consuming nodes looks at every source of a node: a node
+can have an unused source before a used one (a MUL_MAT_ID with only an
+input scale, flash attention's optional inputs).
+
 Nothing is computed differently: the same kernels run on the same inputs;
 the copies are queued earlier on the same stream.
 
@@ -58,7 +62,7 @@ Off switch
 GGML_SCHED_EARLY_HOST_INPUTS=0 computes every split as one graph and
 copies the inputs it writes when the next split starts.
 
-Verified on an RX 590 (correctness only): llama-perplexity KL divergence
+Verified on an RX 590 with llama.cpp b12734 (correctness only): llama-perplexity KL divergence
 with GGML_SCHED_EARLY_HOST_INPUTS=0 as the base and the default against
 it, Gemma 4 26B-A4B and Qwen3.6 35B-A3B with the list cache at a fixed
 budget (cached experts on the card, misses on the CPU), one-token decodes,
@@ -70,9 +74,8 @@ llama-server show the device-to-host copies of the CPU experts' inputs
 right after the router (Gemma 4) or the selected-id lookup (35B), before
 the cached experts; without the patch they follow the whole split.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE for speed.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 3246cd898..febd4528a 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1273,8 +1273,10 @@ struct ggml_backend_sched {
@@ -159,7 +162,7 @@ index 3246cd898..febd4528a 100644
              continue;
          }
  
-@@ -2272,18 +2289,70 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2272,18 +2289,75 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
              sched->prefetch_events[backend_id] = ggml_backend_event_new(backend->device);
          }
          if (sched->prefetch_events[backend_id] == NULL) {
@@ -184,7 +187,12 @@ index 3246cd898..febd4528a 100644
 +        while (head_end < n_nodes) {
 +            const struct ggml_tensor * t = split->graph.nodes[head_end];
 +            bool consumes = false;
-+            for (int k = 0; k < GGML_MAX_SRC && t->src[k] != NULL && !consumes; k++) {
++            // an unused source can come before a used one (a matmul with only an input scale, flash attention's
++            // optional inputs)
++            for (int k = 0; k < GGML_MAX_SRC && !consumes; k++) {
++                if (t->src[k] == NULL) {
++                    continue;
++                }
 +                const struct ggml_tensor * src = t->src[k]->view_src ? t->src[k]->view_src : t->src[k];
 +                for (int j = last; j < head_end && !consumes; j++) {
 +                    consumes = split->graph.nodes[j] == src || split->graph.nodes[j] == t->src[k];
@@ -232,7 +240,7 @@ index 3246cd898..febd4528a 100644
  }
  
  static void ggml_backend_sched_wait_host_read(ggml_backend_sched_t sched) {
-@@ -2349,7 +2418,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2349,7 +2423,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          }
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
@@ -241,7 +249,7 @@ index 3246cd898..febd4528a 100644
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
              if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-@@ -2357,7 +2426,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2357,7 +2431,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -262,7 +270,7 @@ index 3246cd898..febd4528a 100644
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
              if (ec != GGML_STATUS_SUCCESS) {
                  ggml_backend_sched_wait_host_read(sched);
-@@ -2430,6 +2511,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2430,6 +2516,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
          for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
              sched->host_read_tried[b] = v != NULL && v[0] == '0';
          }
