@@ -1,4 +1,4 @@
-Ollama v0.35.1 (commit b0c1ca4f): marshal a tool function without parameters
+Ollama v0.40.21 (commit e0e73013): marshal a tool function without parameters
 as an empty object schema.
 
 WHY
@@ -35,42 +35,42 @@ Without the patch this returns the error above; with it, a completion. Adding
 
 WHAT
 ----
-ToolFunctionParameters gets a MarshalJSON that fills in Type "object" when it
-is empty and an empty properties map when Properties is nil, so every encoder
-of a tool (the llama-server request, the chat template's tool list) writes a
-valid schema. The expectation in TestChatDebugRenderOnly, which recorded the
-old "properties": null output, changes to match. go test ./api/ ./openai/
-./server/ passes.
+ToolFunctionParameters' MarshalJSON (which also writes schema keywords Ollama
+does not model) fills in Type "object" when it is empty and an empty
+properties map when Properties is nil, so every encoder of a tool (the
+llama-server request, the chat template's tool list) writes a valid schema.
+The expectation in TestChatDebugRenderOnly, which recorded the old
+"properties": null output, changes to match. go test ./api/ ./openai/
+./middleware/ ./server/ passes.
 
 diff --git a/api/types.go b/api/types.go
-index f5b04b14..a5182f7a 100644
+index bce5fa7ee..0f532d19f 100644
 --- a/api/types.go
 +++ b/api/types.go
-@@ -477,6 +477,22 @@ type ToolFunctionParameters struct {
- 	Properties *ToolPropertiesMap `json:"properties"`
+@@ -529,9 +529,20 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
+ 	return nil
  }
  
 +// MarshalJSON writes a function that takes no arguments as an object schema
 +// with no properties. The OpenAI API lets a client leave out a function's
 +// parameters, and the zero value would marshal to "type": "" and
 +// "properties": null, which llama.cpp's tool-call parser generator rejects.
-+func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
-+	type params ToolFunctionParameters
-+	p := params(t)
+ func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
+ 	type plain ToolFunctionParameters
+-	return marshalWithExtra(plain(t), t.Extra, toolFunctionParametersKeys)
++	p := plain(t)
 +	if p.Type == "" {
 +		p.Type = "object"
 +	}
 +	if p.Properties == nil {
 +		p.Properties = NewToolPropertiesMap()
 +	}
-+	return json.Marshal(p)
-+}
-+
- func (t *ToolFunctionParameters) String() string {
- 	bts, _ := json.Marshal(t)
- 	return string(bts)
++	return marshalWithExtra(p, t.Extra, toolFunctionParametersKeys)
+ }
+ 
+ // TODO(jberg5): once go.mod is on Go 1.27, replace isModeledKey,
 diff --git a/server/routes_debug_test.go b/server/routes_debug_test.go
-index aa723777..6e8c4013 100644
+index aa7237779..6e8c40134 100644
 --- a/server/routes_debug_test.go
 +++ b/server/routes_debug_test.go
 @@ -366,7 +366,7 @@ func TestChatDebugRenderOnly(t *testing.T) {

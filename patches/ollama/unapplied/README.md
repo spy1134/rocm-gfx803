@@ -10,3 +10,10 @@ BACO reset of the GPU. The same decode passes on the scheduler without the patch
 when SDMA is off. It also gave no measurable decode speedup (Qwen3.6 35B-A3B, 28 to 31 tokens/s with and
 without it). The timeout is the SDMA engine hang described in docs/FINDINGS.md, section 3,
 which the image now avoids with `ROC_CPU_WAIT_FOR_SIGNAL=1`; this patch has not been run with that setting.
+
+`120-gdn-decode-gates.patch`, `121-gdn-gated-norm-q8_1.patch`, `123-gdn-qk-norm-pair.patch`,
+`124-kv-hadamard-fold.patch`, `125-attn-gate-strided.patch` and `134-gdn-decode-cols-per-wave.patch` are
+one-token fusions and a decode-kernel change written for llama.cpp b11232 (Ollama v0.35.1), each with its
+measurements in its header. They have no port to b12973, the llama.cpp that `Dockerfile-Ollama` builds; 120
+was built on 114, whose recurrent-state read b12973 now does itself. Each needs a port and a new measurement
+before it can go back into `../llama-cpp/`.

@@ -17,11 +17,22 @@ mkdir -p "${NODE_DEST}"
 
 # The host usually has no ROCm of its own; the base image's hipcc is the
 # compiler the ComfyUI image runs against anyway. GFX803_IMAGE overrides it.
-IMAGE="${GFX803_IMAGE:-rocm-gfx803:rocm6.4.4}"
+IMAGE="${GFX803_IMAGE:-rocm-gfx803:rocm10.2-r5}"
+# A library links the HIP runtime of the ROCm it was compiled with by soname
+# (libamdhip64.so.6 on ROCm 6, .so.7 on ROCm 10) and does not load against
+# another, so a library newer than its source is rebuilt anyway when it was
+# compiled by a different compiler: the stamp next to it names the image (or
+# the host's hipcc) that built it.
+if command -v hipcc >/dev/null; then
+    BUILT_BY="host:$(command -v hipcc)"
+else
+    BUILT_BY="$(docker image inspect -f '{{.Id}}' "${IMAGE}")"
+fi
 build() {
     local out="$1" src="$2"
     [ -f "${TOOLS_DIR}/${src}" ] || return 0
-    [ "${TOOLS_DIR}/${out}" -nt "${TOOLS_DIR}/${src}" ] && return 0
+    [ "${TOOLS_DIR}/${out}" -nt "${TOOLS_DIR}/${src}" ] \
+        && [ "$(cat "${TOOLS_DIR}/.${out}.built-by" 2>/dev/null)" = "${BUILT_BY}" ] && return 0
     echo "[install.sh] Compiling ${out}..."
     if command -v hipcc >/dev/null; then
         hipcc -O3 -shared -fPIC --offload-arch=gfx803 -o "${TOOLS_DIR}/${out}" "${TOOLS_DIR}/${src}"
@@ -29,6 +40,7 @@ build() {
         docker run --rm -u "$(id -u):$(id -g)" -v "${TOOLS_DIR}:/src" -w /src --entrypoint hipcc "${IMAGE}" \
             -O3 -shared -fPIC --offload-arch=gfx803 -o "${out}" "${src}"
     fi
+    echo "${BUILT_BY}" > "${TOOLS_DIR}/.${out}.built-by"
 }
 build libgfx803_attn.so gfx803_fused_attention.hip
 build libgfx803_geglu.so gfx803_geglu.hip

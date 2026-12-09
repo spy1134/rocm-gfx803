@@ -1,5 +1,6 @@
-# Kernels compiled by ComfyUI-gfx803-attention/install.sh
+# Kernels compiled by ComfyUI-gfx803-attention/install.sh, and the stamps naming what compiled them
 *.so
+.*.built-by
 
 # Built llama.cpp binaries and libraries copied out of the Ollama image
 /ollama_bin/

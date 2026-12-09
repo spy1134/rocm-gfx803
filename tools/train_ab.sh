@@ -15,7 +15,7 @@ label=$1; shift
 mkdir -p "$S/runs" "$S/output" "$S/miodb" "$S/miocache"
 . $R/container-args.sh; gfx803_gpu_args
 [ -n "${DENV:-}" ] && GFX803_ARGS+=(-e "$DENV")
-[ -n "${MIOPEN_LIB:-}" ] && GFX803_ARGS+=(-v "$MIOPEN_LIB:/opt/rocm-6.4.4/lib/libMIOpen.so.1.0.60404:ro")
+[ -n "${MIOPEN_LIB:-}" ] && GFX803_ARGS+=(-v "$MIOPEN_LIB:/opt/rocm/lib/libMIOpen.so.1.0:ro")
 [ -n "${SHIM:-}" ] && GFX803_ARGS+=(-v "$SHIM:/opt/rocm/lib/libgfx803_sgemm_shim_batched.so:ro")
 [ -n "${WRAPPER:-}" ] && GFX803_ARGS+=(-v "$WRAPPER:/opt/gfx803-training/gfx803-train.sh:ro")
 rm -rf "$S/runs/probe-$label" "$S/output/probe-$label"

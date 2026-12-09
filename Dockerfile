@@ -47,7 +47,7 @@
 # built on this one run the same check as their last step.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-r2 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-r5 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
