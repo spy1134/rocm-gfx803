@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): with MoE
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): with MoE
 experts in system RAM, the device work of a MoE layer that does not depend
 on its routed experts (Qwen's shared expert) runs while the CPU computes
 the routed experts. Not gfx803-specific code; measured on gfx803.
@@ -17,7 +17,7 @@ an RX 590 the shared expert is about 80 us of device work per layer, 40
 layers per token.
 
 The CPU split's inputs (the expert input and the selected expert ids) are
-copied to host memory as soon as the device has computed them: by b12734's
+copied to host memory as soon as the device has computed them: by llama.cpp's
 scheduler where the cache's slot lookup starts a split of its own, and by
 patch 151 where patch 140's slot map on the device keeps the lookup in the
 device split. The CPU starts while the device computes the cached experts;
@@ -44,13 +44,19 @@ Off switch
 LLAMA_MOE_OVERLAP=0 leaves the shared expert or dense MLP where the model
 builds it, so the overlap can be measured with and without in one build.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+On b12973
+---------
+Unchanged. Qwen4 (qwen4exp) builds its gated shared expert after
+build_moe_ffn, as qwen35moe did, and is not given moe_overlap: its layers
+mix dense and MoE FFNs and its MTP graph reuses the same builder, so the
+hook is not a one-line change there.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5fef4c421..05dc6f668 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2708,12 +2708,33 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2755,12 +2755,33 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -87,10 +93,9 @@ index 5fef4c421..05dc6f668 100644
      if (down_exps_b) {
          experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index ff155f14d..3efba3e3e 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1147,6 +1147,11 @@ struct llm_graph_context {
+@@ -1169,6 +1169,11 @@ struct llm_graph_context {
      const llama_cross            * cross;
      const llama_moe_cache        * moe_cache;
  
@@ -103,7 +108,6 @@ index ff155f14d..3efba3e3e 100644
  
      ggml_tensor * layer_inp_dev;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index c92b84d9d..8517464c4 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -468,23 +468,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
@@ -132,8 +136,8 @@ index c92b84d9d..8517464c4 100644
 -        ggml_tensor * ffn_shexp =
 +        ffn_shexp =
              build_ffn(cur,
-                 model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                 model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
 @@ -508,6 +496,24 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
          ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
          cb(ffn_shexp, "ffn_shexp_gated", il);
@@ -160,7 +164,6 @@ index c92b84d9d..8517464c4 100644
          cb(cur, "ffn_out", il);
      } else {
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
-index 208aa49d2..9ddcd164d 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -550,23 +550,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
@@ -189,8 +192,8 @@ index 208aa49d2..9ddcd164d 100644
 -            ggml_tensor * ffn_shexp =
 +            ffn_shexp =
                  build_ffn(cur,
-                     model.layers[il].ffn_up_shexp,   NULL, model.layers[il].ffn_up_shexp_s,
-                     model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                     model.layers[il].ffn_up_shexp,   NULL,
+                     model.layers[il].ffn_gate_shexp, NULL,
 @@ -587,6 +575,24 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
              ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
              cb(ffn_shexp, "ffn_shexp_gated", il);
