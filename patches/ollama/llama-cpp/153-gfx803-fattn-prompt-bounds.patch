@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 129, 130, 131 and 133): new lower bounds (min_rows) for the gfx803 prompt
 attention kernels of patches 129-131, from a crossover run against
 b12734's tile kernel.
@@ -56,11 +56,18 @@ error); default batch 0.005155.
 NOT YET RE-VERIFIED ON REAL HARDWARE for speed (the head-128 bounds were
 measured with patch 133's reductions in the head-128 tiles, which the
 reworked 133 keeps; a crossover run with the final library is owed).
+
+b12973
+------
+The bounds were set against b12734's tile kernel. b12973 rewrote that
+kernel's data loading and its sum reduction (see patch 133), so the
+crossovers may have moved; the bounds carry unchanged.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-index d9a37a385..79d8d64c9 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -1176,11 +1176,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -1179,11 +1179,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
  
      // The kernels above pad a batch to whole blocks of query rows, so for small batches the tile
      // kernel is faster, above all where it serves the query heads of one K/V head together.
@@ -76,7 +83,7 @@ index d9a37a385..79d8d64c9 100644
      const int gqa_ratio = Q->ne[2] / K->ne[2];
      int tile_heads = 1;
      if (mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
-@@ -1193,10 +1192,14 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+@@ -1196,10 +1195,14 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
          return false;
      }
      int min_rows = 48*tile_heads;
