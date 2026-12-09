@@ -1,8 +1,9 @@
-# Sourced by start-comfyui.sh, gfx803, start-ollama.sh and start-chatterbox.sh: the docker run
+# Sourced by start-comfyui.sh, gfx803, start-ollama.sh, start-qwen4.sh and start-chatterbox.sh: the docker run
 # arguments they need, so the GPU access, user mapping and data mounts cannot
 # drift apart.
 # gfx803_gpu_args fills the array GFX803_ARGS with GPU access, user mapping and
-# the time zone; gfx803_container_args DIR adds the ComfyUI and training mounts.
+# the time zone; gfx803_container_args DIR adds the ComfyUI and training mounts;
+# gfx803_fit_target gives llama.cpp's VRAM margin for the desktop in use.
 #
 # RUN_AS_ROOT=1 runs the container as root instead of the invoking user.
 # GFX803_COMFYUI_LISTEN=ADDRESS makes ComfyUI reachable beyond this machine
@@ -60,6 +61,31 @@ gfx803_container_args() {
     -v "$dir/ComfyUI/user:/opt/ComfyUI/user"
   )
   return 0
+}
+
+# gfx803_fit_target HEADROOM_MIB: prints the VRAM margin in MiB that llama.cpp's
+# fit should leave free on the card. llama.cpp fits a model to the VRAM that
+# ROCm reports free and keeps that margin. On this card ROCm's figure leaves out
+# the display's framebuffers and other graphics programs' buffers, so with a
+# desktop running the margin is what is in use now plus HEADROOM_MIB, room for
+# the desktop to grow and for the buffers the fit does not plan. amdgpu's own
+# counter includes the desktop. Memory held by other ROCm processes (a TTS
+# server, ComfyUI) is already missing from ROCm's free figure; counting it in
+# the margin too would keep that much VRAM idle, so it is subtracted (KFD's
+# per-process counters; this assumes one AMD GPU). With no desktop (display
+# manager stopped) the margin is close to the headroom alone.
+gfx803_fit_target() {
+  local used f rocm_bytes
+  for used in /sys/class/drm/card*/device/mem_info_vram_used; do
+    [ "$(cat "${used%/*}/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    rocm_bytes=0
+    for f in /sys/class/kfd/kfd/proc/*/vram_*; do
+      [ -r "$f" ] && rocm_bytes=$(( rocm_bytes + $(cat "$f") ))
+    done
+    echo $(( ($(cat "$used") - rocm_bytes) / 1048576 + $1 ))
+    return 0
+  done
+  return 1
 }
 
 # gfx803_service_status NAME [URL]: one line for a container (its docker status),

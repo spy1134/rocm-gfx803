@@ -22,16 +22,20 @@
 # OLLAMA_NUM_PARALLEL  requests a loaded model serves at once, each with its
 #               own cache of num_ctx tokens (the context's VRAM grows with it);
 #               2 lets an agent and its action reviewer keep separate caches
-# GFX803_OLLAMA_HEADROOM_MIB  VRAM kept free for the desktop beyond what it
-#               uses when the server starts (default 512); the card's in-use
+# GFX803_OLLAMA_HEADROOM_MIB  VRAM kept free beyond what the desktop uses
+#               when the server starts (default 768): room for the desktop to
+#               grow and for the buffers llama.cpp's fit does not plan (with a
+#               MoE model 550-750 MiB more than its plan). The card's in-use
 #               VRAM is read at start, so start the server with your usual
 #               programs open. LLAMA_ARG_FIT_TARGET (MiB) overrides the total.
 #
 # A MoE model too large for the card keeps its routed experts in system RAM.
-# With a list of its most-used experts in $OLLAMA_DATA/moe-hot/ (made by
-# tools/moe_hot_calibrate.py), the VRAM left after the rest of the model holds
-# those experts instead of whole layers of them: Qwen3.6 35B-A3B generates
-# 39 instead of 34 tok/s. A model without a list loads as before.
+# With a list of its most-used experts in $OLLAMA_DATA/moe-hot/ (named after
+# the model's blob, sha256-<digest>.hot; made by tools/moe_hot_calibrate.py),
+# the VRAM left after the rest of the model holds those experts instead of
+# whole layers of them, and the CPU computes the others: on the ROCm 6.4.4
+# stack Qwen3.6 35B-A3B generated 39 instead of 34 tok/s. A model without a
+# list loads as before.
 #
 # The 8-bit KV cache halves the context's VRAM, which on an 8 GB card decides
 # whether a model's context fits beside it at all: Qwen3 8B at 16k needs 2.3 GB
@@ -64,7 +68,7 @@ case "${1:-}" in
             docker exec "$NAME" ollama ps 2>/dev/null; exit 0 ;;
   --list) running || die "the service is not running; start it first"
           exec docker exec "$NAME" ollama list ;;
-  -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 if ! running; then
@@ -77,36 +81,17 @@ if ! running; then
   mkdir -p "$DATA"
   export OLLAMA_KV_CACHE_TYPE=${OLLAMA_KV_CACHE_TYPE:-q8_0}
   export OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:--1}
-  # llama.cpp fits each model to the VRAM that ROCm reports free and keeps a
-  # margin (1 GiB by default). On this card ROCm's figure leaves out the
-  # display's framebuffers and other graphics programs' buffers, so with a
-  # desktop running most of that margin is already taken, and a model plus its
-  # working buffers can fill the card; the compositor then cannot pin its
-  # framebuffers and the desktop stalls. amdgpu's own counter does include
-  # them, so the margin becomes what is in use now plus room for the desktop
-  # to grow. Memory held by other ROCm processes (a TTS server, ComfyUI) is
-  # already missing from ROCm's free figure; counting it in the margin too
-  # would keep that much VRAM idle, so it is subtracted (KFD's per-process
-  # counters; this assumes one AMD GPU). With no desktop (display manager
-  # stopped) the margin is close to the headroom alone, which leaves the most
-  # room for context.
+  # The fit's margin covers the desktop in use now (container-args.sh,
+  # gfx803_fit_target) plus the headroom.
   if [ -z "${LLAMA_ARG_FIT_TARGET:-}" ]; then
-    for used in /sys/class/drm/card*/device/mem_info_vram_used; do
-      [ "$(cat "${used%/*}/vendor" 2>/dev/null)" = 0x1002 ] || continue
-      rocm_bytes=0
-      for f in /sys/class/kfd/kfd/proc/*/vram_*; do
-        [ -r "$f" ] && rocm_bytes=$(( rocm_bytes + $(cat "$f") ))
-      done
-      export LLAMA_ARG_FIT_TARGET=$(( ($(cat "$used") - rocm_bytes) / 1048576 + ${GFX803_OLLAMA_HEADROOM_MIB:-512} ))
-      break
-    done
+    LLAMA_ARG_FIT_TARGET=$(gfx803_fit_target "${GFX803_OLLAMA_HEADROOM_MIB:-768}") && export LLAMA_ARG_FIT_TARGET
   fi
   for v in OLLAMA_KV_CACHE_TYPE OLLAMA_FLASH_ATTENTION OLLAMA_CONTEXT_LENGTH OLLAMA_KEEP_ALIVE OLLAMA_DEBUG OLLAMA_NUM_PARALLEL LLAMA_ARG_FIT_TARGET; do
     [ -n "${!v:-}" ] && GFX803_ARGS+=(-e "$v")
   done
   home=/home/gfx803
   [ "${RUN_AS_ROOT:-0}" = "1" ] && home=/root
-  [ -d "$DATA/moe-hot" ] && GFX803_ARGS+=(-e "LLAMA_ARG_MOE_HOT=$home/.ollama/moe-hot")
+  [ -d "$DATA/moe-hot" ] && GFX803_ARGS+=(-e "LLAMA_ARG_MOE_CACHE_LIST=$home/.ollama/moe-hot" -e LLAMA_ARG_MOE_CACHE_CPU_SHARE=1)
   docker rm "$NAME" >/dev/null 2>&1 || true
   docker run -d --init --name "$NAME" \
     "${GFX803_ARGS[@]}" \

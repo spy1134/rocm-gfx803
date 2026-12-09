@@ -1,0 +1,263 @@
+Ollama v0.40.21 (commit e0e73013): count a Gemma 4 assistant draft model and a
+GPU vision projector in llama.cpp's fit target, also when the user sets the
+target, so the server does not run the card out of memory.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
+
+WHY
+---
+llama.cpp's fit chooses how many layers and experts go on the GPU so that
+LLAMA_ARG_FIT_TARGET MiB stay free. It sizes a draft model by creating a
+context for it alone. A Gemma 4 assistant (architecture gemma4-assistant, the
+MTP drafter of Gemma 4 26B A4B) cannot run without its target model's context,
+because it reads the target's KV cache, so that step throws, the fit plans the
+target exactly as if no draft model were loaded, and the drafter is then put on
+the GPU on top of the plan.
+
+On an RX 590 (8 GiB) with Gemma 4 26B A4B at 64k context (q8_0 KV cache, MoE
+expert cache, fit target 768 MiB, no desktop session) and the Q8_0 assistant,
+the drafter takes 425 MiB of weights on the GPU plus a compute buffer of
+397 MiB at a 512-token batch, 506 MiB at 1024 and 728 MiB at 2048. The server
+aborts in every case: at 512 hipblasCreate fails during the first decode
+(CUBLAS_STATUS_ALLOC_FAILED, 8,169 MiB in use), at 1024 and 2048 the drafter's
+compute buffer allocation fails. The same model without the drafter peaks at
+7,386 MiB.
+
+Ollama already adds a pad for a vision projector on the GPU (projector weights
+plus 1 GiB). It skips that pad when LLAMA_ARG_FIT_TARGET is set in its
+environment, although such a value is the margin the user wants left free
+(for a desktop or another program on the GPU) and the projector still needs
+its memory on top of it.
+
+WHAT
+----
+When a model has a draft model whose architecture is gemma4-assistant and
+draft_num_predict is above 0, the fit target grows by the draft model's tensor
+size plus 448 MiB plus 224 KiB per token of the physical batch (num_batch);
+at 512 / 1024 / 2048 tokens that is about 180 MiB more than the measured
+weights and compute buffer, for the BLAS handle and pool allocations made at
+the first decode. Other draft models are sized by the fit and get no pad. The
+projector pad and the draft pad are now added to the fit target from Ollama's
+own launch settings, from the inherited LLAMA_ARG_FIT_TARGET, or to 0 when
+neither is set. Unit tests included; the api, discover and llm package tests
+pass.
+
+diff --git a/llm/llama_server.go b/llm/llama_server.go
+index d4a6dd610..970fdd0bd 100644
+--- a/llm/llama_server.go
++++ b/llm/llama_server.go
+@@ -87,6 +87,15 @@ const (
+ 
+ 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
+ 	mmprojOffloadHeadroom = 1 << 30
++
++	// draftFitHeadroom and draftFitPerBatchToken cover a Gemma 4 assistant's
++	// buffers beyond its weights, which llama.cpp's fit cannot plan for (see
++	// draftFitPadBytes). Its compute buffer grows with the physical batch:
++	// measured 397, 506 and 728 MiB at 512, 1024 and 2048 tokens (Q8_0
++	// assistant of the 26B A4B); the fixed part also covers the BLAS handle
++	// and pool allocations made at the first decode.
++	draftFitHeadroom      = 448 << 20
++	draftFitPerBatchToken = 224 << 10
+ )
+ 
+ // LlamaServerBatch resolves the batch size and extra memory allowance used
+@@ -214,6 +223,7 @@ type llamaServerLaunchConfig struct {
+ 	gpuLibs              []string
+ 	extraEnvs            map[string]string
+ 	forceNoMMProjOffload bool
++	draftPadMemory       uint64
+ }
+ 
+ func newLlamaServerHTTPClient() *http.Client {
+@@ -789,32 +799,34 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
+ 	return false, ""
+ }
+ 
++// extraEnvsForStart adds the memory that llama.cpp's fit cannot measure (a
++// projector on the GPU, a draft model it cannot load on its own) to the fit
++// target. An inherited LLAMA_ARG_FIT_TARGET is the margin the user wants left
++// free, for a desktop or another program on the GPU; that memory is still
++// needed on top of it, or the server fills the margin and the device runs out.
+ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
+-	pad, ok := launch.mmprojFitTargetMiB()
+-	if !ok {
++	pad, _ := launch.mmprojFitTargetMiB()
++	pad += (launch.draftPadMemory + bytesPerMiB - 1) / bytesPerMiB
++	if pad == 0 {
+ 		return launch.extraEnvs
+ 	}
+ 
+-	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
+-		existingTarget, err := strconv.ParseUint(existing, 10, 64)
++	existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]
++	if !ok {
++		existing, ok = os.LookupEnv(llamaArgFitTargetEnv)
++	}
++	var target uint64
++	if ok {
++		var err error
++		target, err = strconv.ParseUint(existing, 10, 64)
+ 		if err != nil {
+ 			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
+ 			return launch.extraEnvs
+ 		}
+-
+-		envs := cloneStringMap(launch.extraEnvs)
+-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
+-		return envs
+-	}
+-
+-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
+-		// Preserve an inherited user override. SetupLlamaServerCommandEnv
+-		// will pass it through unless extraEnvs overrides it.
+-		return launch.extraEnvs
+ 	}
+ 
+ 	envs := cloneStringMap(launch.extraEnvs)
+-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
++	envs[llamaArgFitTargetEnv] = strconv.FormatUint(target+pad, 10)
+ 	return envs
+ }
+ 
+@@ -910,6 +922,24 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
+ 	return params
+ }
+ 
++// draftFitPadBytes is the memory a draft model needs that llama.cpp's fit
++// leaves out of its plan. The fit sizes a draft model by creating a context
++// for it alone; a Gemma 4 assistant cannot run without its target model's
++// context (it reads the target's KV cache), so that fails, the fit plans the
++// target as if no draft were loaded, and the draft's weights and compute
++// buffers then overflow the margin. Other draft models are measured by the
++// fit and need no pad.
++func draftFitPadBytes(batch int, path string, shards ...string) (uint64, error) {
++	f, err := LoadModel(path, 1, shards...)
++	if err != nil {
++		return 0, fmt.Errorf("load draft model metadata: %w", err)
++	}
++	if f.KV().Architecture() != "gemma4-assistant" {
++		return 0, nil
++	}
++	return f.Tensors().Size() + draftFitHeadroom + uint64(max(batch, 0))*draftFitPerBatchToken, nil
++}
++
+ func externalDraftType(path string, shards ...string) (string, error) {
+ 	f, err := LoadModel(path, 1, shards...)
+ 	if err != nil {
+@@ -997,11 +1027,18 @@ func NewLlamaServerRunner(
+ 	if config.EnableMTP {
+ 		draftType = draftTypeMTP
+ 	}
++	var draftPadMemory uint64
+ 	if config.DraftModelPath != "" {
+ 		draftType, err = externalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if opts.DraftNumPredict > 0 {
++			draftPadMemory, err = draftFitPadBytes(opts.NumBatch, config.DraftModelPath, config.DraftModelShardPaths...)
++			if err != nil {
++				return nil, err
++			}
++		}
+ 	}
+ 	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
+ 	if err != nil {
+@@ -1024,22 +1061,23 @@ func NewLlamaServerRunner(
+ 	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
+ 
+ 	launch := llamaServerLaunchConfig{
+-		modelPath:    splitModel.modelPath,
+-		modelArch:    arch,
+-		draftType:    draftType,
+-		projectors:   slices.Clone(splitModel.projectors),
+-		mmprojMemory: mmprojMemory,
+-		modelLayers:  f.KV().BlockCount() + 1,
+-		adapters:     slices.Clone(adapters),
+-		opts:         opts,
+-		numParallel:  numParallel,
+-		kvCacheType:  kvCacheType,
+-		embedding:    isEmbedding,
+-		decision:     decisionType != "",
+-		config:       config,
+-		gpus:         slices.Clone(gpus),
+-		gpuLibs:      slices.Clone(gpuLibs),
+-		extraEnvs:    cloneStringMap(serverEnvs),
++		modelPath:      splitModel.modelPath,
++		modelArch:      arch,
++		draftType:      draftType,
++		projectors:     slices.Clone(splitModel.projectors),
++		mmprojMemory:   mmprojMemory,
++		draftPadMemory: draftPadMemory,
++		modelLayers:    f.KV().BlockCount() + 1,
++		adapters:       slices.Clone(adapters),
++		opts:           opts,
++		numParallel:    numParallel,
++		kvCacheType:    kvCacheType,
++		embedding:      isEmbedding,
++		decision:       decisionType != "",
++		config:         config,
++		gpus:           slices.Clone(gpus),
++		gpuLibs:        slices.Clone(gpuLibs),
++		extraEnvs:      cloneStringMap(serverEnvs),
+ 	}
+ 
+ 	s := &llamaServerRunner{
+diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
+index 9d8f08a9d..239a4e5be 100644
+--- a/llm/llama_server_test.go
++++ b/llm/llama_server_test.go
+@@ -2508,10 +2508,29 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
+ 		})
+ 	}
+ 
+-	t.Run("preserves inherited user fit target", func(t *testing.T) {
++	t.Run("adds projector pad to inherited user fit target", func(t *testing.T) {
+ 		t.Setenv(llamaArgFitTargetEnv, fitTargetValue(256))
+ 		launch := newLaunch(map[string]string{})
+ 
++		got := launch.extraEnvsForStart()
++		assertFitTarget(t, got, 256+projectorPadMiB)
++	})
++
++	t.Run("adds draft pad to inherited user fit target", func(t *testing.T) {
++		t.Setenv(llamaArgFitTargetEnv, fitTargetValue(768))
++		launch := newLaunch(map[string]string{})
++		launch.projectors = nil
++		launch.draftPadMemory = 1500*bytesPerMiB + 1
++
++		got := launch.extraEnvsForStart()
++		assertFitTarget(t, got, 768+1501)
++	})
++
++	t.Run("leaves inherited user fit target alone without a pad", func(t *testing.T) {
++		t.Setenv(llamaArgFitTargetEnv, fitTargetValue(256))
++		launch := newLaunch(map[string]string{})
++		launch.projectors = nil
++
+ 		got := launch.extraEnvsForStart()
+ 		if _, ok := got[llamaArgFitTargetEnv]; ok {
+ 			t.Fatalf("user env should not be overridden, got extra env %q", got[llamaArgFitTargetEnv])
+@@ -2519,6 +2538,21 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
+ 	})
+ }
+ 
++func TestDraftFitPadBytes(t *testing.T) {
++	tensors := func() []*gguftest.Tensor {
++		return []*gguftest.Tensor{testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeF32, []uint64{256})}
++	}
++	assistant, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "gemma4-assistant", "gemma4-assistant.nextn_predict_layers": uint32(4)}, tensors())
++	want := uint64(1024) + draftFitHeadroom + 512*draftFitPerBatchToken
++	if got, err := draftFitPadBytes(512, assistant); err != nil || got != want {
++		t.Fatalf("gemma4-assistant pad = %d, %v; want %d", got, err, want)
++	}
++	eagle, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "eagle3"}, tensors())
++	if got, err := draftFitPadBytes(512, eagle); err != nil || got != 0 {
++		t.Fatalf("eagle3 pad = %d, %v; want 0", got, err)
++	}
++}
++
+ func TestMMProjMemoryRequirement(t *testing.T) {
+ 	if got, err := mmprojMemoryRequirement("model.gguf", nil, nil); err != nil || got != 0 {
+ 		t.Fatalf("no projector memory = %d, %v; want 0, nil", got, err)
