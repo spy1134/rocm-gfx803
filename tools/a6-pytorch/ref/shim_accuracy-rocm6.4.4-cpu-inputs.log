@@ -1,0 +1,47 @@
+s mm 37x29x53 ta0 tb0                in=8840a1e2cd out=438c30905f relerr=1.358e-07 within1e-6=1.0000 ok
+s mm 1x77x1000 ta0 tb0               in=b6a56bb171 out=d504b81e26 relerr=2.316e-07 within1e-6=1.0000 ok
+s mm 64x64x64 ta0 tb0                in=42f2189609 out=fd370ee9b9 relerr=3.215e-07 within1e-6=1.0000 ok
+s mm 1000x3x17 ta0 tb0               in=01e8f444b8 out=dcf6370455 relerr=7.411e-08 within1e-6=1.0000 ok
+s mm 320x2880x4096 ta0 tb0           in=008b613496 out=78aae23508 relerr=2.738e-06 within1e-6=0.9988 ok
+s mm 512x4608x1024 ta0 tb0           in=52abfa5395 out=6b8ae531fb relerr=3.344e-06 within1e-6=0.9949 ok
+s mm 4100x40x33 ta0 tb0              in=fe1b098159 out=34b8039b11 relerr=2.784e-07 within1e-6=1.0000 ok
+b bmm 8x4096x40x256 ta0 tb0          in=e2b3b5af1c out=b686fd3eb9 relerr=3.227e-07 within1e-6=1.0000 ok
+b bmm 8x77x40x300 ta0 tb0            in=d816cd6d89 out=42bb265614 relerr=1.930e-07 within1e-6=1.0000 ok
+b bmm 3x17x33x19 ta0 tb0             in=9576351d91 out=ee5ecaddba relerr=1.417e-07 within1e-6=1.0000 ok
+b bmm 8x256x4096x40 ta0 tb0          in=9069f0ebdb out=743f3cefbf relerr=2.666e-06 within1e-6=0.9920 ok
+s mm 37x29x53 ta0 tb1                in=e654f90e22 out=96e1ca5a26 relerr=2.564e-07 within1e-6=1.0000 ok
+s mm 1x77x1000 ta0 tb1               in=3eeb1a43c5 out=af67457d47 relerr=1.224e-07 within1e-6=1.0000 ok
+s mm 64x64x64 ta0 tb1                in=b965b5dbd3 out=a74d37b42f relerr=2.567e-07 within1e-6=1.0000 ok
+s mm 1000x3x17 ta0 tb1               in=661325d108 out=d0e1c60078 relerr=7.293e-08 within1e-6=1.0000 ok
+s mm 320x2880x4096 ta0 tb1           in=0a9c4be40a out=e466121c1d relerr=2.088e-06 within1e-6=0.9990 ok
+s mm 512x4608x1024 ta0 tb1           in=0d0a5b43ad out=d19a4a9364 relerr=2.977e-06 within1e-6=0.9955 ok
+s mm 4100x40x33 ta0 tb1              in=7f9f7db8f8 out=0edb420687 relerr=2.363e-07 within1e-6=1.0000 ok
+b bmm 8x4096x40x256 ta0 tb1          in=32413ad26d out=904690fe2d relerr=2.714e-07 within1e-6=1.0000 ok
+b bmm 8x77x40x300 ta0 tb1            in=4f58d90365 out=08767e81d1 relerr=3.044e-07 within1e-6=1.0000 ok
+b bmm 3x17x33x19 ta0 tb1             in=1a0b23a418 out=810f246d4f relerr=1.292e-07 within1e-6=1.0000 ok
+b bmm 8x256x4096x40 ta0 tb1          in=d0188cdff0 out=107be30603 relerr=2.283e-06 within1e-6=0.9936 ok
+s mm 37x29x53 ta1 tb0                in=daca8cc4ad out=4099e88bf7 relerr=1.763e-07 within1e-6=1.0000 ok
+s mm 1x77x1000 ta1 tb0               in=a3d8ba066a out=a6526a302b relerr=3.111e-07 within1e-6=1.0000 ok
+s mm 64x64x64 ta1 tb0                in=78e017aeb3 out=0a9e1cccce relerr=3.719e-07 within1e-6=1.0000 ok
+s mm 1000x3x17 ta1 tb0               in=3c85960039 out=c12ee9f901 relerr=5.442e-08 within1e-6=1.0000 ok
+s mm 320x2880x4096 ta1 tb0           in=25d886ea0b out=c5649abf72 relerr=2.022e-06 within1e-6=0.9993 ok
+s mm 512x4608x1024 ta1 tb0           in=42a0d35df9 out=5117f0907e relerr=3.879e-06 within1e-6=0.9962 ok
+s mm 4100x40x33 ta1 tb0              in=1a1056adda out=38a9ce5faa relerr=2.331e-07 within1e-6=1.0000 ok
+b bmm 8x4096x40x256 ta1 tb0          in=f393952f67 out=dc427cdf50 relerr=2.783e-07 within1e-6=1.0000 ok
+b bmm 8x77x40x300 ta1 tb0            in=c9d3e2c98c out=1b6956f90d relerr=2.467e-07 within1e-6=1.0000 ok
+b bmm 3x17x33x19 ta1 tb0             in=1354e04dcb out=d5f2d45b00 relerr=1.726e-07 within1e-6=1.0000 ok
+b bmm 8x256x4096x40 ta1 tb0          in=b518f39760 out=240eb8b663 relerr=2.505e-06 within1e-6=0.9942 ok
+s mm 37x29x53 ta1 tb1                in=4ddc488225 out=baa2227bbd relerr=1.938e-07 within1e-6=1.0000 ok
+s mm 1x77x1000 ta1 tb1               in=3af6ce457e out=909c1a42c2 relerr=1.031e-07 within1e-6=1.0000 ok
+s mm 64x64x64 ta1 tb1                in=f48d3df5ae out=acd27fdd0b relerr=3.443e-07 within1e-6=1.0000 ok
+s mm 1000x3x17 ta1 tb1               in=25b6a254f7 out=7406a332fe relerr=6.884e-08 within1e-6=1.0000 ok
+s mm 320x2880x4096 ta1 tb1           in=b9e9ada9f6 out=82dc60f507 relerr=2.723e-06 within1e-6=0.9986 ok
+s mm 512x4608x1024 ta1 tb1           in=1f4ef319d8 out=d356621f2e relerr=2.579e-06 within1e-6=0.9946 ok
+s mm 4100x40x33 ta1 tb1              in=c9f6ad2336 out=520d2c8cb5 relerr=2.467e-07 within1e-6=1.0000 ok
+b bmm 8x4096x40x256 ta1 tb1          in=d98841bf1b out=7d3df95dfc relerr=3.008e-07 within1e-6=1.0000 ok
+b bmm 8x77x40x300 ta1 tb1            in=754fd457ac out=97f6bdd7f7 relerr=2.263e-07 within1e-6=1.0000 ok
+b bmm 3x17x33x19 ta1 tb1             in=0c6d3c5bfb out=2aa37b1d4e relerr=3.238e-07 within1e-6=1.0000 ok
+b bmm 8x256x4096x40 ta1 tb1          in=d4fa5c0ad2 out=9ce4b3860b relerr=2.615e-06 within1e-6=0.9944 ok
+addmm beta=0.5 alpha=2               in=85873a38cb out=a1b0815124 relerr=5.258e-07 within1e-6=1.0000 ok
+baddbmm beta=0.7 alpha=0.3           in=1a5e884530 out=cee381ea06 relerr=2.700e-07 within1e-6=1.0000 ok
+RESULT shim_accuracy: 0 of 46 above 1e-5

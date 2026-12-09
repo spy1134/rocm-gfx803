@@ -1,1184 +1,577 @@
 # syntax=docker/dockerfile:1
-# Polaris / gfx803 base image: MIGraphX + ONNX Runtime + PyTorch on ROCm 6.4.4,
-# with rocBLAS, rocSOLVER, rocSPARSE, MIOpen, the HIP runtime, clang/comgr and
-# the device library's ockl.bc rebuilt or patched for gfx803, and the SGEMM shim
-# preloaded. User-facing docs (versions, building, caveats): docs/STACK.md.
+# Polaris / gfx803 base image on ROCm 10.2.
 #
-# Why ROCm 6.4.4 for gfx803 (RX 460/470/480/550/560/570/580/590):
+# ROCm 10.2's ROCR-Runtime cannot run a gfx803 card as shipped: it drops every
+# GPU whose KFD doorbell type is 0 or 1, which is what Polaris reports; it no
+# longer maps a GFX7/8 AQL ring the way KFD requires, so no queue larger than
+# 64 packets can be created; it advertises images on gfx803 that its image
+# code cannot serve, so HIP rejects the card; and it creates no SDMA copy
+# engine for GFX7/8, so every host copy runs as a blit kernel that competes
+# with compute instead of overlapping it. Its libhsakmt also maps pinned host
+# memory as shared anonymous memory, which the host keeps in 4 KiB pages that
+# compaction moves, and every move stalls the GPU for as long as the whole
+# buffer takes to fault in again (about a second for tens of GB).
+# libhsa-runtime64 is rebuilt here with patches/rocr/. CLR (libamdhip64, libhiprtc, libhiprtc-builtins) is
+# rebuilt with patches/clr/, because the gfx8 command processor does not keep
+# the shader caches coherent between dispatches. ockl.bc is rebuilt with
+# patches/device-libs/, because device printf and assert() hang on gfx8
+# without it. The AMDGPU code generator (libLLVM.so, its static archive, and
+# libamd_comgr with its embedded device libraries) is rebuilt with
+# patches/llvm/, because LLVM generates wrong gfx8 code for non-inlined
+# functions that need implicit kernel arguments, for generic accesses that
+# land in LDS, for dynamic LDS reached through wider types, for saturating
+# adds with a literal, and for called functions that return with their own
+# M0, because its SLP vectorizer groups i8 arithmetic that gfx8 has to split
+# again, at twice the registers, and prices 16-bit casts in a way that makes
+# it build vectors gfx8 has to unpack; because its instruction selector
+# splits a 24-bit multiply-add whose byte operand is shared by other
+# multiplies into an SDWA multiply and a separate add, which makes llama.cpp's
+# q4_K matrix kernels spill; and because its scheduler keeps a
+# re-scheduled region that no longer fits the register file (the upstream
+# fix, backported) or, where both orders exceed it, the order with the lower
+# peak rather than the one that spills less. rocBLAS (with its Tensile kernels),
+# rocSOLVER and rocSPARSE carry no gfx803 code in the base image and are built here for
+# gfx803 with that compiler, rocBLAS after patches/rocblas/ has corrected the
+# Tensile kernel writer that generates wrong gfx803 assembly, rocSOLVER with its wave
+# size corrected for GFX8. MIOpen is rebuilt with patches/miopen/: a Winograd
+# solver for 3x3 convolutions on gfx8, and fixes for grouped fused direct
+# convolutions, the product reduction and the batch-norm training kernels.
+# The SGEMM shim (patches/sgemm-shim-batched/), which
+# takes rocBLAS's fp32 and fp16 GEMMs onto faster kernels, is preloaded.
+# PyTorch, torchvision and torchaudio are built from AMD's forks for gfx803
+# with that compiler and patches/pytorch/ (64-lane warps in gfx8 device code,
+# int8 matrix products on rocBLAS), into a Python 3.12 environment in /opt/venv.
+# The reasons are in the patch headers. Every other library is the base
+# image's own. gfx803 has no HIP image or texture objects with this runtime.
+# The last step checks the finished image (runtime/check-image.sh); images
+# built on this one run the same check as their last step.
 #
-#   * ROCm 7's ROCR-Runtime rejects agents whose HSA DoorbellType is 0 or 1
-#     ("legacy" doorbells), which is what Polaris reports. The GPU agent is
-#     dropped before enumeration, so rocminfo returns HSA_STATUS_ERROR and
-#     clinfo sees zero devices -- see https://github.com/ROCm/clr/issues/269.
-#     Restoring it means patching and rebuilding ROCR itself.
-#   * ROCm 6.x has no such check: the stock rocm/dev-ubuntu-24.04:6.4.x-complete
-#     image enumerates a Polaris card as shipped, no runtime patch required.
-#
-# So this file pins the last ROCm 6 release (6.4.4) rather than carrying the
-# ROCR patch set on 7.x. Everything here is version-pinned and built locally.
-#
-# What still has to be rebuilt from source, and why:
-#
-#   rocBLAS   -- dropped gfx803 from its default TARGET_LIST at ROCm 6.0, but
-#                the gfx803 Tensile logic (Logic/asm_full/r9nano/*.yaml) is
-#                still in the tree, so `rmake.py -a gfx803` builds it back.
-#                The base image's prebuilt rocBLAS has no gfx803 code objects.
-#   rocSOLVER, rocSPARSE
-#             -- prebuilt with device code for gfx908 and newer only; launches for gfx803 do
-#                nothing and report no error.
-#   CLR       -- libamdhip64. The command processor of gfx803 does not invalidate the per-CU
-#                vector L1 between dispatches, so patches/clr/ adds a cache-invalidate packet
-#                before every kernel dispatch.
-#   clang, libamd_comgr
-#             -- on gfx8 the shipped compiler reads a non-inlined function's
-#                implicit kernel arguments from address 0, leaves M0 unset
-#                for generic-pointer accesses to LDS, aligns dynamic LDS
-#                less than CUDA code assumes, and drops the clamp of a
-#                saturating add/sub with a literal; patches/llvm/. PyTorch and
-#                rocSPARSE are built with the patched clang, and the image's
-#                hipcc and run-time compilation (hipRTC, MIOpen) use it.
-#   MIGraphX  -- prebuilt for gfx900+ only.
-#   PyTorch   -- no gfx803 wheel has ever been published.
-#   ORT       -- built against the MIGraphX above.
-#   MIOpen    -- keeps its Ellesmere/Baffin/Polaris10/Polaris11 -> gfx803
-#                device map and gfx803 solvers (with no gfx803 .kdb, the
-#                tuning database, so untuned), but several of those solvers
-#                compute wrong on gfx803. Rebuilt with patches/miopen/, whose
-#                applicability-check patches route the affected shapes to
-#                other solvers: ConvOclDirectFwd's out-of-bounds weights read
-#                for grouped/depthwise convolutions (see docs/KERNEL_BUGS.md), the
-#                fused Winograd kernel's non-3x3 padding path, and the binary
-#                Winograd solvers (ConvBinWinogradRxS, ConvBinWinograd3x3U),
-#                which corrupt memory and hang the GPU on gfx803.
-#   ockl.bc   -- the device library's signal functions use a no-return atomic,
-#                which gfx803 executes as a plain store on host memory; device
-#                printf and assert() hang without patches/device-libs/.
-#   SGEMM shim -- an LD_PRELOAD library that takes rocBLAS's fp32 GEMMs, which
-#                return wrong results on gfx803, and its slow fp16 layouts
-#                (patches/sgemm-shim-batched/).
-#
-# What is switched off, because no version of it has ever supported gfx8:
-#
-#   rocMLIR   -- AmdArchDb.cpp knows gfx9/gfx10/gfx11/gfx12 only, on every
-#                branch from rocm-5.7 through rocm-6.4. Never had gfx8.
-#   CK        -- composable_kernel's floor is gfx908 in the 6.x line (gfx900
-#                on develop). Never had gfx8 either.
-#   hipBLASLt -- gfx90a+.
-#
-# Expect this to be slow: untuned MIOpen, no packed-fp16, no dot instructions.
-# It is meant to make a 20-euro card usable, not competitive.
-#
-# Build, from the repository root: docker build -t rocm-gfx803:rocm6.4.4 -f Dockerfile .
+# Build, from the repository root:
+#   docker build -t rocm-gfx803:rocm10.2-r2 -f Dockerfile .
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
-ARG BASE_IMAGE=rocm/dev-ubuntu-24.04:6.4.4-complete@sha256:31418ac10a3769a71eaef330c07280d1d999d7074621339b8f93c484c35f6078
+ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
+# The machine that builds the image also runs other GPU work whose speed is
+# measured; the CLR build takes this many parallel jobs, and the LLVM build
+# LLVM_PARALLEL_LEVEL (at most 14). At 4 the LLVM stage takes hours; pass a
+# larger value with --build-arg when the machine is free.
+ARG BUILD_PARALLEL_LEVEL=4
+ARG LLVM_PARALLEL_LEVEL=4
+# TheRock's build image at the TheRock commit of the base image
+# (.github/workflows/*.yml there pin this digest).
+ARG LLVM_BUILD_IMAGE=ghcr.io/rocm/therock_build_manylinux_x86_64@sha256:cf4f6d9909056906e4a1c0bc4c245658a0af4c6a6174082a86adfa2d518b7aeb
 
-# Component-image references. Each defaults to its own stage, so a plain
-# `docker build` compiles everything; pointing one at a previously built image
-# (--build-arg MIGRAPHX_IMAGE=<image>) reuses that image's result instead of
-# recompiling the component.
-ARG ROCBLAS_IMAGE=rocblas-builder
-ARG MIOPEN_IMAGE=miopen-builder
-ARG MIGRAPHX_IMAGE=migraphx-builder
-ARG PYTORCH_IMAGE=pytorch-builder
-ARG ORT_IMAGE=ort-builder
-
-# Everything below is pinned to an immutable ref: a release tag, or a commit
-# where the project only offers a moving release branch. A clone layer's cache
-# key is its command text, so a branch that moves upstream would otherwise be
-# picked up silently by a build without cache and never by one with it.
-#
-# ROCM_VERSION picks the rocBLAS/rocm-cmake source tags and must match
-# BASE_IMAGE's ROCm release -- rocBLAS built from a different release than the
-# hipBLAS/hipBLASLt it links against is not a supported combination.
-ARG ROCM_VERSION=6.4.4
-
-# MIGraphX 6.4 is the newest release on the ROCm 6 line.
-ARG MIGRAPHX_REF=rocm-${ROCM_VERSION}
-
-# PyTorch from ROCm's fork, not upstream: the fork carries the ROCm-side fixes
-# for the release it's cut against, and it's what the gfx803 community builds
-# have used. release/2.8 matches what AMD ships in their own
-# rocm/onnxruntime:rocm6.4.4_* image (torch 2.8.0).
-#
-# 2.8 is validated on gfx803 for fp32 work (op-by-op and whole SD1.5 UNet
-# against a CPU reference). The gfx803_rocm project's hardware-verified torch is
-# release/2.6, the fallback if torch misbehaves on-device:
-# --build-arg PYTORCH_REF=<a commit of release/2.6> TORCHVISION_REF=v0.21.0
-# TORCHAUDIO_REF=v2.6.0.
-# ROCm/pytorch tags none of its release-branch commits, so PYTORCH_REF is the
-# commit of release/2.8 the image is built and verified with.
-ARG PYTORCH_REF=d618db82b9591e37af258fbf654ae688f0f3d8a3
-ARG TORCHVISION_REF=v0.23.0
-ARG TORCHAUDIO_REF=v2.8.0
-
-# v1.22.2 is the newest ORT release with a real ROCMExecutionProvider --
-# confirmed directly against upstream history: PR #25181 ("Delete ROCM EP,
-# because there is no active development and we have another AMD GPU
-# EP(migraphx) to use") removed onnxruntime/core/providers/rocm/ entirely
-# right before the v1.23.0 tag (v1.22.2 still has all 76 files, v1.23.0 has
-# zero). MIGraphX EP alone isn't an equivalent replacement on gfx803 --
-# unlike gfx9+, MIGraphX has no Composable Kernel and no MLIR to fuse with
-# here (see the requirements.txt strip further down), so ROCM EP staying
-# available as the fallback path matters more on this arch than most.
-# AMD's own published rocm/onnxruntime tags pair ROCm 6.4 with ORT 1.21, but
-# the actual upstream cutoff is 1.22.2, not 1.21 -- confirmed by diffing
-# v1.21.1..v1.22.2's onnxruntime/core/providers/rocm and
-# onnxruntime/contrib_ops/rocm/bert trees: the changes there are pure
-# interface-compatibility churn (e.g. threading a new GraphOptimizerRegistry
-# param through GetCapability), not behavior changes, so nothing about
-# using 1.22.2 instead of 1.21.1 should be riskier in practice.
-ARG ORT_VERSION=v1.22.2
-
-ARG BUILD_PARALLEL_LEVEL=auto
-
-# Shared ancestor. Ubuntu 24.04's native python3 IS 3.12, which is the version
-# every wheel here has to target (downstream consumers pin numpy in a way that
-# only resolves against onnx's deps under 3.12) -- so this image uses the
-# system interpreter throughout.
-FROM ${BASE_IMAGE} AS python-base
-ENV DEBIAN_FRONTEND=noninteractive
-# PIP_BREAK_SYSTEM_PACKAGES: Ubuntu 24.04 marks the system interpreter
-# externally-managed (PEP 668), which makes the `pip3 install` calls inside
-# rocBLAS's rmake.py and PyTorch's requirements step fail outright. Every stage
-# here is a throwaway build container, so overriding is the least invasive fix;
-# the wheels that matter are installed into a real venv in the final stage.
-ENV PIP_BREAK_SYSTEM_PACKAGES=1
-ENV PIP_ROOT_USER_ACTION=ignore
+FROM ${BASE_IMAGE} AS rocr-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git python3 python3-dev python3-venv python3-pip \
+        ca-certificates git cmake ninja-build pkgconf xxd \
     && rm -rf /var/lib/apt/lists/*
+# The commit that tag therock-10.2 points to, which the base image's
+# share/therock/therock_manifest.json names for rocm-systems. Only ROCR is
+# checked out of the monorepo.
+ARG ROCM_SYSTEMS_COMMIT=43fa692e568e65a1fb84f2d1c74415b042839f10
+RUN git init -q /rocm-systems \
+    && cd /rocm-systems \
+    && git remote add origin https://github.com/ROCm/rocm-systems.git \
+    && git sparse-checkout set projects/rocr-runtime \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_SYSTEMS_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/rocr /patches/rocr
+RUN sh /patches/rocr/build-rocr.sh prepare
+RUN sh /patches/rocr/build-rocr.sh build
 
-FROM python-base AS rocblas-builder
+FROM scratch AS rocr-export
+COPY --from=rocr-builder /rocr-out/ /
 
-ARG ROCM_VERSION
-ARG ROCM_ARCH=gfx803
+FROM ${BASE_IMAGE} AS clr-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build pkgconf libgl-dev python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+# CLR generates hip_prof_str.h (the profiler's API table) from the HIP headers
+# with CppHeaderParser; Ubuntu does not package it.
+RUN pip3 install --no-cache-dir --break-system-packages CppHeaderParser==2.7.4
+# Same rocm-systems commit as ROCR; CLR builds from projects/clr, takes the HIP
+# headers and VERSION file from projects/hip, and the HIP capture layer's
+# archive format headers from projects/hrr.
+ARG ROCM_SYSTEMS_COMMIT=43fa692e568e65a1fb84f2d1c74415b042839f10
+RUN git init -q /rocm-systems \
+    && cd /rocm-systems \
+    && git remote add origin https://github.com/ROCm/rocm-systems.git \
+    && git sparse-checkout set projects/clr projects/hip projects/hrr \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_SYSTEMS_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/clr /patches/clr
+RUN sh /patches/clr/build-clr.sh prepare
 ARG BUILD_PARALLEL_LEVEL
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config gfortran ccache \
-        libmsgpack-dev wget \
-    && rm -rf /var/lib/apt/lists/*
-# rmake's -d installer apt-installs python3-yaml/python3-joblib, which the
-# base image's apt lists don't have (no `universe` component enabled) --
-# `apt-get install` 404s with "Unable to locate package". pip them instead and
-# drop -d below rather than fight the base image's sources.list.
-RUN pip3 install pyyaml joblib
-
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 \
-        https://github.com/ROCm/rocBLAS.git /rocblas-src
-
-# gfx803's Tensile kernels miscompute whenever WorkGroupMapping != 1 -- silently,
-# with rocblas_status_success. This rewrites the solution logic before Tensile
-# generates any assembly from it; the script header carries the measurements and
-# the reasoning, and it fails the build if it ever stops matching upstream.
-# It works on the solution logic rather than on Tensile's source, because the
-# TensileLibrary_Type_*_fallback_ gfx803 libraries do not route through
-# Tensile's SolutionStructs.py, and a source patch there leaves their WGM8
-# kernels in place (518 symbols).
-COPY patches/rocblas/wgm-miscompute.sh patches/rocblas/small-gemm-assembly-miscompute.patch patches/rocblas/small-gemm-assembly-miscompute.sh /rocblas-patches/
-RUN sh /rocblas-patches/wgm-miscompute.sh /rocblas-src
-
-# Separately: gfx803's tuned Tensile assembly GEMM kernels silently miscompute
-# when *every* dimension of the problem is small (they are correct from roughly
-# 48x48x48 up, and correct for thin shapes where one dimension is large). This
-# makes rocBLAS's Tensile dispatch prefer a HIP source kernel for exactly those
-# small fp32 problems, which is both correct and faster at that size. Fixed at
-# the rocBLAS level rather than in ORT so every consumer benefits -- takes
-# onnxruntime_test_all from 96 failures to 16. The script header carries the
-# measurements and it fails the build if the file it patches ever moves.
-RUN sh /rocblas-patches/small-gemm-assembly-miscompute.sh /rocblas-src
-
-WORKDIR /rocblas-src
-# rmake.py directly rather than install.sh: as of 6.4, install.sh's own getopt
-# only understands :cdghik and forwards anything else to rmake.py, so passing
-# -a through it is fragile -- and install.sh's help text explicitly says
-# invoking rmake.py directly is supported. -i builds and installs the package
-# into /opt/rocm over the base image's gfx900+ rocBLAS. No -d: its distro
-# package install is covered above except PyYAML/joblib (pip'd instead, see
-# above) -- everything else it wants (cmake, msgpack-dev, wget, python3-venv,
-# python3-pip, make) is already installed here or in python-base.
-#
-# --no_hipblaslt: rocBLAS can dispatch through hipBLASLt, which has no gfx803
-# support at all (gfx90a+). Leaving it linked would mean a runtime path that
-# can only fail on this hardware.
-#
-# Disk: Tensile generates an enormous intermediate tree even for a single
-# architecture.
-# rmake.py has its own --cleanup flag for this, but it deletes the entire
-# build/release tree -- including the install output this stage needs to
-# copy out to /opt/rocm -- as its last internal action, before returning
-# control to the shell. That raced against (and silently defeated) the copy
-# step below. --cleanup is intentionally NOT passed here; the `rm -rf
-# /rocblas-src/build` after the copy reclaims the same disk without the race.
-#
-# Job count: "auto" allows one job per 4 GB of free memory, at most one per
-# core, the same sizing as the other compile stages.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocblas-ccache \
-    jobs="${BUILD_PARALLEL_LEVEL}"; \
-    if [ "$jobs" = "auto" ]; then \
-        jobs=$(awk '/MemAvailable/{printf "%d", $2/1024/1024/4}' /proc/meminfo); \
-        cpu=$(nproc); [ "$jobs" -gt "$cpu" ] && jobs=$cpu; \
-        [ "$jobs" -lt 1 ] && jobs=1; \
-    fi; \
-    echo "rocBLAS build: arch ${ROCM_ARCH}, $jobs parallel jobs"; \
-    python3 ./rmake.py -i -a "${ROCM_ARCH}" -j "$jobs" \
-        --no_hipblaslt \
-    # rmake's own -i install step does NOT land in /opt/rocm: its
-    # CMAKE_INSTALL_PREFIX is the relative "rocblas-install", which cmake
-    # resolves inside the build directory (/rocblas-src/build/release/
-    # rocblas-install), not against ROCM_DIR/ROCM_PATH/CPACK_PACKAGING_
-    # INSTALL_PREFIX -- those three only point the *build* at the existing
-    # ROCm install for headers/deps, they don't control install output. So
-    # the gfx803 libraries (TensileLibrary_lazy_gfx803.dat and the rest) are
-    # copied from that path into /opt/rocm below.
-    #
-    # rmake.py's --cleanup would delete the whole build/release tree,
-    # rocblas-install included, before returning, and the copy would then
-    # find nothing to copy and still succeed. The build tree is removed after
-    # the copy instead.
-    && echo "Copying rocBLAS gfx803 install output into /opt/rocm..." \
-    && cp -a /rocblas-src/build/release/rocblas-install/. /opt/rocm/ \
-    # rmake's own install produces librocblas.so.4.4 (rocBLAS's own SOVERSION,
-    # gfx803-agnostic) -- but the base image's pre-existing librocblas.so.4
-    # symlink points at librocblas.so.4.4.60404: AMD's own downstream
-    # packaging appends a ROCm-release patch suffix beyond rocBLAS's own
-    # versioning, in the deterministic form major*10000+minor*100+patch (e.g.
-    # ROCm 6.4.4 -> 60404). Without landing our build at that exact filename,
-    # the copy above just adds an unused file alongside the untouched stock
-    # one, and every real load still resolves through the symlink to the
-    # gfx900+ stock build with no gfx803 code objects at all. Deriving the
-    # suffix from ROCM_VERSION rather than hardcoding "60404" keeps this
-    # correct if the base image ever moves to a different 6.4.x patch level.
-    && rocblas_suffix=$(echo "${ROCM_VERSION}" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}') \
-    && echo "Landing rocBLAS gfx803 build at librocblas.so.4.4.${rocblas_suffix} so the existing librocblas.so.4 symlink resolves to it instead of the stock build" \
-    && cp -a /opt/rocm/lib/librocblas.so.4.4 "/opt/rocm/lib/librocblas.so.4.4.${rocblas_suffix}" \
-    && rm -rf /rocblas-src/build \
-    # Verify the copy actually landed gfx803 Tensile kernels in /opt/rocm
-    # before letting this stage be considered a success. Without this check,
-    # a broken rebuild or a future change to rmake's install layout still
-    # exits 0 -- and every
-    # downstream consumer (migraphx, pytorch, the final image) then inherits
-    # a rocBLAS with no gfx803 code objects at all, failing only much later
-    # at runtime with "Illegal seek for GPU arch: gfx803" instead of here, at
-    # build time.
-    #
-    # /opt/rocm itself is a symlink (-> /etc/alternatives/rocm ->
-    # /opt/rocm-6.4.4 in this base image). GNU find's default -P mode never
-    # follows a symlink given as the search root -- it treats /opt/rocm as
-    # a leaf node and never recurses into it, so a plain `find /opt/rocm`
-    # here always matches zero regardless of what is installed. `-L` makes
-    # find follow the symlink so it recurses.
-    && echo "Verifying gfx803 Tensile library is present in /opt/rocm..." \
-    && if ! find -L /opt/rocm -iname "*TensileLibrary*gfx803*" | grep -q .; then \
-        echo "FATAL: /opt/rocm has no gfx803 Tensile library after the copy." >&2; \
-        echo "Expected a file matching *TensileLibrary*gfx803* under /opt/rocm -- found none." >&2; \
-        echo "Contents of /opt/rocm/lib/rocblas/library (if present):" >&2; \
-        find /opt/rocm/lib/rocblas/library -maxdepth 1 2>&1 >&2 || true; \
-        exit 1; \
-    fi \
-    && echo "OK: gfx803 Tensile library confirmed present in /opt/rocm." \
-    # Verify librocblas.so.4 (the symlink everything actually loads through)
-    # now resolves to OUR build, not the stock one left over from the base
-    # image -- this is exactly the bug that motivated the rocblas_suffix step
-    # above (a correct build that just never got loaded at runtime because
-    # the symlink still pointed at the untouched stock file). Comparing sizes
-    # rather than paths, since `cp -a` above made them the same file's
-    # content under two names, not a symlink to compare against.
-    && echo "Verifying librocblas.so.4 resolves to the gfx803 build, not the stock one..." \
-    && resolved="$(readlink -f /opt/rocm/lib/librocblas.so.4)" \
-    && if [ "$(stat -c%s "$resolved")" != "$(stat -c%s /opt/rocm/lib/librocblas.so.4.4)" ]; then \
-        echo "FATAL: librocblas.so.4 resolves to ${resolved}, which is not our freshly-built librocblas.so.4.4 (size mismatch)." >&2; \
-        echo "The stock base-image rocBLAS is still what actually gets loaded at runtime." >&2; \
-        exit 1; \
-    fi \
-    # Verify the resolved library actually embeds gfx803 device code, not an
-    # empty .hip_fatbin -- catches a broken/incomplete compile even when the
-    # symlink and Tensile checks above both pass (a real failure mode seen
-    # during debugging: link succeeded, Tensile was fine, but the plain
-    # non-Tensile kernels' device code silently never got embedded).
-    && echo "Verifying librocblas.so.4 embeds real gfx803 device code..." \
-    && objcopy -O binary --only-section=.hip_fatbin "$resolved" /tmp/rocblas_fatbin_check.bin \
-    && fatbin_size="$(stat -c%s /tmp/rocblas_fatbin_check.bin)" \
-    && rm -f /tmp/rocblas_fatbin_check.bin \
-    && if [ "$fatbin_size" -lt 1000000 ]; then \
-        echo "FATAL: librocblas.so.4's .hip_fatbin is only ${fatbin_size} bytes -- too small to contain real gfx803 device code (expect several MB)." >&2; \
-        exit 1; \
-    fi \
-    && echo "OK: librocblas.so.4 resolves to a gfx803 build with a ${fatbin_size}-byte .hip_fatbin."
-
-# The first SGEMM shim: intercepts rocblas_sgemm/rocblas_gemm_ex only, not
-# the strided-batched calls attention uses, so its attention gradients are
-# wrong. It stays in the image for A/B comparisons (gfx803-train.sh
-# --shim original); the shim the image preloads is the batched one built in
-# sgemm-shim-builder below.
-RUN mkdir -p /opt/rocm-sgemm-shim
-COPY patches/rocblas/sgemm-shim/ /opt/rocm-sgemm-shim/
-RUN hipcc -O2 -fPIC -shared --offload-arch=gfx803 -I/opt/rocm/include \
-        /opt/rocm-sgemm-shim/sgemm_shim.cpp \
-        -o /opt/rocm/lib/libgfx803_sgemm_shim.so \
-        -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lrocblas -ldl \
-    && rm -rf /opt/rocm-sgemm-shim
-
-# Indirection alias (BuildKit rejects a variable in COPY --from, so resolve the
-# ARG through a FROM with a static name first).
-FROM ${ROCBLAS_IMAGE} AS rocblas-export
-
-FROM python-base AS miopen-builder
-
-ARG ROCM_VERSION
-ARG ROCM_ARCH=gfx803
-ARG BUILD_PARALLEL_LEVEL
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache \
-        rocm-cmake half libboost-system-dev libboost-filesystem-dev \
-        libsqlite3-dev libbz2-dev lbzip2 \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 \
-        https://github.com/ROCm/MIOpen.git /miopen-src
-
-# MIOpen's requirements.txt unconditionally pulls in composable_kernel and
-# rocMLIR, neither of which has ever supported gfx8 (see the top-of-file
-# comment) -- composable_kernel alone is tens of thousands of instantiation
-# files and would multiply this stage's build time for code that could never
-# run on this card. Filtered out before install_deps.cmake ever sees them.
-RUN grep -v "composable_kernel\|rocMLIR" /miopen-src/requirements.txt \
-        > /miopen-src/requirements-gfx803.txt \
-    && cp /miopen-src/requirements-gfx803.txt /miopen-src/requirements.txt
-
-WORKDIR /miopen-src
-# install_deps.cmake's own cget(install -f requirements.txt) call uses a
-# relative path, so it must run with /miopen-src as the working directory --
-# invoking it via an absolute `cmake -P /miopen-src/install_deps.cmake` from
-# elsewhere does NOT imply that cwd, and cget then silently finds no
-# requirements.txt and installs nothing beyond its own recipes bootstrap
-# (looks like success -- exits quickly, no error -- but leaves boost/sqlite3/
-# zstd/nlohmann_json/etc missing, which only surfaces later as a confusing
-# "could not find nlohmann_json" CMake configure failure).
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-miopen-ccache \
-    cmake -P install_deps.cmake --minimum --prefix /miopen-deps
-
-# The patches are applied after install_deps.cmake, which reads only
-# requirements.txt: a patch edit then reruns just the steps from here on. Each
-# step copies only its own patch and driver, and the steps run from the most
-# settled patch to the one most likely to change, so an edit reruns only its
-# own step and the ones after it.
-
-# MIOpenConvUniBatchNormActiv (generated by ConvOclDirectFwd/
-# ConvOclDirectFwdFused, src/solver/conv/conv_ocl_dir2Dfwd.cpp) has an
-# out-of-bounds weights-buffer read for grouped convolutions on gfx803 --
-# see the script for the full investigation and how it was root-caused.
-COPY patches/miopen/conv-direct-fwd-grouped-oob.patch patches/miopen/conv-direct-fwd-grouped-oob.sh /miopen-patches/
-RUN sh /miopen-patches/conv-direct-fwd-grouped-oob.sh /miopen-src
-
-# ConvBinWinogradRxSFused (src/solver/conv_bin_winoRxS_fused.cpp) miscomputes
-# for its padding-generalized non-3x3 shapes (e.g. plain 1x1 pointwise convs)
-# -- see the patch for the full investigation and why it's scoped to spare
-# genuine 3x3 shapes, where the same kernel is verified correct.
-COPY patches/miopen/winograd-fused-conv-miscompute.patch patches/miopen/winograd-fused-conv-miscompute.sh /miopen-patches/
-RUN sh /miopen-patches/winograd-fused-conv-miscompute.sh /miopen-src
-
-# ReduceCalculation's Prod (multiply) kernel seeds its accumulator with 0
-# instead of 1, so miopenReduceCalculationForward(..., PROD) always returns
-# all zeros -- a plain logic bug in arch-generic kernel source, not specific
-# to gfx8, still present unfixed as of the newest upstream tag we could find
-# (rocm-7.2.4). Kept in this repo's patch set since we build MIOpen from
-# source here anyway; see the patch for the full investigation.
-COPY patches/miopen/reduce-prod-wrong-identity.patch patches/miopen/reduce-prod-wrong-identity.sh /miopen-patches/
-RUN sh /miopen-patches/reduce-prod-wrong-identity.sh /miopen-src
-
-# ConvBinWinogradRxS and ConvBinWinograd3x3U run legacy assembly kernels that
-# corrupt memory on gfx803 and are the stuck dispatch in its GPU hangs; the
-# patch makes both not applicable there, so MIOpen uses its GEMM solvers.
-COPY patches/miopen/winograd-bin-gfx803-disable.patch patches/miopen/winograd-bin-gfx803-disable.sh /miopen-patches/
-RUN sh /miopen-patches/winograd-bin-gfx803-disable.sh /miopen-src
-
-# Gives gfx803 a Winograd solver again, for 3x3 stride-1 fp32 and fp16 convs:
-# small HIP transform kernels around one batched GEMM (the SGEMM shim runs the
-# fp32 one), about 2x faster than the GEMM solvers on most SD1.5 convs; Find
-# picks per shape.
-COPY patches/miopen/winograd-f2x3-hip-gfx803.patch patches/miopen/winograd-f2x3-hip-gfx803.sh /miopen-patches/
-RUN sh /miopen-patches/winograd-f2x3-hip-gfx803.sh /miopen-src
-
-# Spatial BatchNorm training (variant 1, NCHW) reads four elements at a time
-# across N*H*W; when H*W is not a multiple of 4 those reads cross channel
-# planes and the statistics and gradients are wrong. A generic MIOpen bug,
-# still present upstream; the patch uses scalar reads for those shapes.
-COPY patches/miopen/bn-spatial-variant1-unaligned-hw.patch patches/miopen/bn-spatial-variant1-unaligned-hw.sh /miopen-patches/
-RUN sh /miopen-patches/bn-spatial-variant1-unaligned-hw.sh /miopen-src
-
-# -DMIOPEN_USE_COMPOSABLEKERNEL/MLIR/HIPBLASLT=Off: none of the three has
-# ever supported gfx8 (see top-of-file comment); Off here matches the
-# filtered requirements.txt above. -DMIOPEN_BUILD_DRIVER/BUILD_TESTING=Off: neither ships in the
-# final image, skipping them cuts real build time.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-miopen-ccache \
-    jobs="${BUILD_PARALLEL_LEVEL}"; \
-    if [ "$jobs" = "auto" ]; then \
-        jobs=$(awk '/MemAvailable/{printf "%d", $2/1024/1024/4}' /proc/meminfo); \
-        cpu=$(nproc); [ "$jobs" -gt "$cpu" ] && jobs=$cpu; \
-        [ "$jobs" -lt 1 ] && jobs=1; \
-    fi; \
-    echo "MIOpen build: arch ${ROCM_ARCH}, $jobs parallel jobs"; \
-    mkdir -p build && cd build \
-    && CXX=/opt/rocm/bin/amdclang++ cmake .. \
-        -DCMAKE_PREFIX_PATH=/miopen-deps \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DGPU_TARGETS="${ROCM_ARCH}" \
-        -DMIOPEN_BACKEND=HIP \
-        -DMIOPEN_USE_COMPOSABLEKERNEL=Off \
-        -DMIOPEN_USE_MLIR=Off \
-        -DMIOPEN_USE_HIPBLASLT=Off \
-        -DMIOPEN_BUILD_DRIVER=Off \
-        -DBUILD_TESTING=Off \
-    && make -j"$jobs" \
-    # rmake-style disk reclaim: MIOpen's build tree is large and this stage's
-    # only output the final image needs is the installed .so, copied below.
-    && cp -a lib/libMIOpen.so* /tmp/ \
-    && cd .. && rm -rf build
-
-RUN echo "Copying MIOpen gfx803 build into /opt/rocm..." \
-    && rocm_suffix=$(echo "${ROCM_VERSION}" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}') \
-    && resolved="$(readlink -f /opt/rocm/lib/libMIOpen.so.1)" \
-    && stock_size="$(stat -c%s "$resolved")" \
-    # Land at the exact versioned filename the base image's libMIOpen.so ->
-    # libMIOpen.so.1 -> libMIOpen.so.1.0.<suffix> symlink chain resolves to
-    # (overwriting the stock file in place, same reasoning as rocBLAS's
-    # rocblas_suffix above) so the existing symlink picks up our build
-    # automatically instead of silently keeping the untouched stock one.
-    && cp -a /tmp/libMIOpen.so.1.0 "$resolved" \
-    && rm -f /tmp/libMIOpen.so* \
-    # Verify our content actually landed: our gfx803-only, CK/MLIR-off build
-    # is always meaningfully smaller than the base image's multi-arch stock
-    # one (~380MB here vs ~695MB stock for ROCm 6.4.4), so an
-    # unchanged size means the overwrite silently didn't happen.
-    && new_size="$(stat -c%s "$resolved")" \
-    && echo "libMIOpen.so.1 resolved path: $resolved (stock ${stock_size} bytes -> new ${new_size} bytes)" \
-    && if [ "$new_size" = "$stock_size" ]; then \
-        echo "FATAL: libMIOpen.so.1 is still ${new_size} bytes, unchanged from stock -- our build did not land." >&2; \
-        exit 1; \
-    fi \
-    && echo "OK: MIOpen gfx803 build with the grouped-conv OOB fix is in place."
-
-FROM ${MIOPEN_IMAGE} AS miopen-export
-
-# rocSOLVER rebuilt for gfx803. The base image's librocsolver has no gfx803
-# code object and rocSOLVER never checks its launches, so torch.linalg
-# (hipSOLVER -> rocSOLVER) silently returns the input unmodified. hipSOLVER is
-# not rebuilt: it is a host-side wrapper whose only dependencies are
-# librocsolver.so.0, librocblas.so.4 and libamdhip64.so.6 (all sonames, no
-# device code), so the stock libhipsolver resolves to the rebuilt library.
-#
-# Builds against rocblas-export, which carries the gfx803 rocBLAS. Only the
-# library file leaves this stage.
-FROM python-base AS rocsolver-builder
-
-ARG ROCM_VERSION
-ARG ROCM_ARCH=gfx803
-ARG BUILD_PARALLEL_LEVEL
-
-COPY --from=rocblas-export /opt/rocm /opt/rocm
-
-# libfmt-dev: rocSOLVER does find_package(fmt REQUIRED) and the base image
-# ships no fmt. Header-only use (ROCSOLVER_EMBED_FMT), nothing linked.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache libfmt-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# rocSOLVER has its own repository at 6.4.4; it moves into rocm-libraries later.
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 \
-        https://github.com/ROCm/rocSOLVER.git /rocsolver-src
-
-COPY patches/rocsolver/build-rocsolver.sh /scripts/build-rocsolver.sh
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocsolver-ccache \
-    /scripts/build-rocsolver.sh configure
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocsolver-ccache \
-    /scripts/build-rocsolver.sh build \
-    && rm -rf /rs-build
-
-FROM scratch AS rocsolver-export
-COPY --from=rocsolver-builder /rs-out/ /
-
-# libamdhip64 rebuilt from ROCm/clr with the gfx8 cache-maintenance patch. The command processor of gfx803 does not
-# invalidate the per-CU vector L1 between dispatches, so a kernel can read the previous contents of a page that a copy
-# kernel has just refilled. The stage builds the one library and nothing else leaves it.
-FROM python-base AS clr-builder
-
-ARG ROCM_VERSION
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache perl xxd rocm-llvm-dev \
-        libnuma-dev libdrm-dev libelf-dev libgl1-mesa-dev libx11-dev mesa-common-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install CppHeaderParser
-
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 https://github.com/ROCm/clr.git /clr-src \
-    && git clone --branch "rocm-${ROCM_VERSION}" --depth 1 https://github.com/ROCm/hip.git /hip-src
-
-COPY patches/clr/ /clr-patches/
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-clr-ccache \
-    sh /clr-patches/build-clr.sh prepare
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-clr-ccache \
-    sh /clr-patches/build-clr.sh build \
-    && rm -rf /clr-build
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/clr/build-clr.sh build
 
 FROM scratch AS clr-export
 COPY --from=clr-builder /clr-out/ /
 
-# ockl.bc rebuilt from ROCm-Device-Libs with the gfx8 signal-atomic patch. gfx803 executes a no-return atomic on
-# fine-grained host memory as a plain store of its operand, so ockl's signal updates never change a signal's
-# value, and device printf and assert() hang in hostcall. Only ockl.bc leaves this stage.
-FROM python-base AS devlibs-builder
-
-ARG ROCM_VERSION
-
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build rocm-llvm-dev \
+FROM ${BASE_IMAGE} AS devlibs-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build \
     && rm -rf /var/lib/apt/lists/*
-
-RUN git clone --filter=blob:none --no-checkout --depth 1 --branch "rocm-${ROCM_VERSION}" \
-        https://github.com/ROCm/llvm-project.git /llvm-src \
-    && git -C /llvm-src sparse-checkout set amd/device-libs \
-    && git -C /llvm-src checkout
-
-COPY patches/device-libs/ /devlibs-patches/
-RUN sh /devlibs-patches/build-device-libs.sh prepare \
-    && sh /devlibs-patches/build-device-libs.sh build
+# The llvm-project commit of tag therock-10.2, which the image's clang reports
+# and the base image's therock_manifest.json names.
+ARG LLVM_COMMIT=bdc35841c97ff51400273b91d7bc05c96e19c2d9
+RUN git init -q /llvm-project \
+    && cd /llvm-project \
+    && git remote add origin https://github.com/ROCm/llvm-project.git \
+    && git sparse-checkout set amd/device-libs \
+    && git fetch -q --depth 1 --filter=blob:none origin "$LLVM_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/device-libs /patches/device-libs
+RUN sh /patches/device-libs/build-device-libs.sh prepare
+RUN sh /patches/device-libs/build-device-libs.sh build
 
 FROM scratch AS devlibs-export
 COPY --from=devlibs-builder /devlibs-out/ /
 
-# clang-19 and libamd_comgr from ROCm/llvm-project with the gfx8 code generation fixes (patches/llvm/). On gfx8 the
-# shipped compiler loads the queue pointer and the aperture bases of a non-inlined function from address 0, so
-# PyTorch's mixed fp16/fp32 elementwise kernels fault in their last partial block and a failed assert() faults at its
-# trap; it leaves M0 unset for generic-pointer accesses that land in LDS, which drops the stores; it starts dynamic
-# LDS at less than the 16-byte alignment CUDA code relies on, so wider accesses through a cast hit the bytes before
-# it (gfx8 has no unaligned LDS access); and it drops the clamp bit of a saturating add or subtract whose other
-# operand is a 32-bit literal, so the result wraps (rocPRIM's merge sort, behind torch.sort of fp16 and thrust sorts
-# of non-numeric keys, leaves every full 1,024-item tile unsorted). libamd_comgr
-# embeds its own copy of the compiler, so hipRTC (PyTorch's jiterator, MIGraphX) and MIOpen compile their run-time
-# kernels with the same defect; it also embeds the device libraries, so it is built from the tree that carries the
-# ockl signal patch. Only these two files leave the stage.
-FROM python-base AS llvm-builder
+FROM ${BASE_IMAGE} AS rocm-base
 
-ARG ROCM_VERSION
-ARG BUILD_PARALLEL_LEVEL
+# AMD builds libLLVM.so in TheRock's manylinux build image with gcc-toolset-13,
+# and the stock LLVM tools import C++ library functions from it that only that
+# toolchain puts there (patches/llvm/build-llvm-10.2.sh), so the replacement is
+# built in the same image: the digest TheRock's workflows pin at the commit the
+# base image's therock_manifest.json names. zlib and zstd are the base image's
+# own (rocm_sysdeps), as the stock library links them.
+FROM ${LLVM_BUILD_IMAGE} AS llvm-builder
+COPY --from=rocm-base /opt/rocm/core-10.2/lib/rocm_sysdeps /opt/rocm/core-10.2/lib/rocm_sysdeps
+# Same llvm-project commit as the device libraries. LLVM's configure step
+# needs libc's shared headers and lld needs libunwind's; the rest of the
+# monorepo stays out of the checkout.
+ARG LLVM_COMMIT=bdc35841c97ff51400273b91d7bc05c96e19c2d9
+RUN git init -q /llvm-project \
+    && cd /llvm-project \
+    && git remote add origin https://github.com/ROCm/llvm-project.git \
+    && git sparse-checkout set llvm clang lld cmake third-party libc libunwind amd/device-libs amd/comgr \
+    && git fetch -q --depth 1 --filter=blob:none origin "$LLVM_COMMIT" \
+    && git checkout -q FETCH_HEAD
+# The SPIR-V translator that the stock libamd_comgr links: the commit of
+# TheRock's compiler/spirv-llvm-translator submodule at the base image's
+# TheRock commit, and the SPIRV-Headers commit its spirv-headers-tag.conf names.
+ARG SPIRV_TRANSLATOR_COMMIT=24a9abfe0af17e3d2a0b37abfc3d21bf56a3ac2d
+ARG SPIRV_HEADERS_COMMIT=575b6512579ebde466ed3dfc04e413439d14d95d
+RUN git init -q /spirv-llvm-translator \
+    && cd /spirv-llvm-translator \
+    && git remote add origin https://github.com/ROCm/SPIRV-LLVM-Translator.git \
+    && git fetch -q --depth 1 origin "$SPIRV_TRANSLATOR_COMMIT" \
+    && git checkout -q FETCH_HEAD \
+    && git init -q /spirv-headers \
+    && cd /spirv-headers \
+    && git remote add origin https://github.com/KhronosGroup/SPIRV-Headers.git \
+    && git fetch -q --depth 1 origin "$SPIRV_HEADERS_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm /patches/llvm
+COPY patches/device-libs /devlibs-patches
+RUN sh /patches/llvm/build-llvm-10.2.sh prepare
+ARG LLVM_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${LLVM_PARALLEL_LEVEL} sh /patches/llvm/build-llvm-10.2.sh build
+RUN BUILD_PARALLEL_LEVEL=${LLVM_PARALLEL_LEVEL} sh /patches/llvm/build-llvm-10.2.sh comgr
+RUN sh /patches/llvm/build-llvm-10.2.sh install
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential ccache zlib1g-dev libzstd-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN git clone --filter=blob:none --no-checkout --depth 1 --branch "rocm-${ROCM_VERSION}" \
-        https://github.com/ROCm/llvm-project.git /llvm-src \
-    && git -C /llvm-src sparse-checkout set llvm clang lld cmake third-party amd/device-libs amd/comgr \
-    && git -C /llvm-src checkout
-
-COPY patches/device-libs/ /devlibs-patches/
-COPY patches/llvm/ /llvm-patches/
-RUN sh /llvm-patches/build-llvm.sh prepare
-# The build tree is a cache mount so that a patch edit recompiles the touched files and relinks, not the whole compiler.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-llvm-ccache \
-    --mount=type=cache,target=/llvm-build,id=gfx803-llvm-build \
-    sh /llvm-patches/build-llvm.sh build
+# The rebuilt files are compared with the stock ones in the base image before
+# anything takes them.
+FROM ${BASE_IMAGE} AS llvm-check
+COPY --from=llvm-builder /llvm-out/ /llvm-out/
+COPY patches/llvm /patches/llvm
+RUN sh /patches/llvm/build-llvm-10.2.sh check
 
 FROM scratch AS llvm-export
-COPY --from=llvm-builder /llvm-out/ /
+COPY --from=llvm-check /llvm-out/ /
 
-# rocSPARSE rebuilt for gfx803. The library in the base image has no gfx803 code object and launches for a missing
-# architecture are dropped without an error, so sparse products on the GPU return wrong values silently.
-# Builds against the gfx803 rocBLAS carried by rocblas-export, with the patched clang-19 of llvm-export: its segmented
-# radix sort (csrsort, coosort, the adaptive csrmv) runs rocPRIM's stable warp sort, whose merge step subtracts with
-# saturation from a 32-bit literal, and built with the shipped compiler, which drops that clamp on gfx8, it moved column
-# indices between rows and sorted nearly every row of up to 4,096 entries wrong. Only the library file leaves this
-# stage.
-FROM python-base AS rocsparse-builder
+# The runtime and the compiler; the math libraries below build in stages
+# that start here, so that their device code goes through the patched code
+# generator, and the image itself is this stage plus their libraries.
+FROM ${BASE_IMAGE} AS toolchain
+# /opt/rocm/lib is a chain of symlinks (alternatives) to core-10.2/lib, and a
+# wildcard copy through a symlinked directory can silently match nothing, so
+# files go to the real directory by name, and the check below fails the build
+# unless every expected library arrived.
+COPY --from=rocr-export / /tmp/rebuilt/
+COPY --from=clr-export / /tmp/rebuilt/
+# A stock file that shares the SONAME of a rebuilt one lets ldconfig pick
+# either, so every regular file with that SONAME goes before the rebuilt one
+# comes in. Afterwards the SONAME link must resolve to the rebuilt file, no
+# other file of the family may exist anywhere in the image, and ldconfig must
+# not have moved any other link in the directory. libhiprtc carries ROCclr's
+# flags too, so the CLR markers prove both CLR files come from this build.
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; \
+    expected="libamdhip64.so.7 libhiprtc-builtins.so.7 libhiprtc.so.7 libhsa-runtime64.so.1"; \
+    soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }; \
+    [ "$(readlink -f /opt/rocm/lib)" = "$lib" ] || { echo "FATAL: /opt/rocm/lib does not resolve to $lib" >&2; exit 1; }; \
+    staged=$(for new in /tmp/rebuilt/*; do soname "$new"; done | sort | tr '\n' ' '); \
+    [ "$staged" = "$expected " ] || { echo "FATAL: staged SONAMEs '$staged', expected '$expected'" >&2; exit 1; }; \
+    for new in /tmp/rebuilt/*; do \
+        so=$(soname "$new"); \
+        for f in "$lib/${so%%.so*}".so*; do \
+            if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(soname "$f")" = "$so" ]; then rm -f "$f"; fi; \
+        done; \
+        cp "$new" "$lib/"; \
+    done; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    echo "$lib" > /etc/ld.so.conf.d/rocm.conf; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    for new in /tmp/rebuilt/*; do \
+        so=$(soname "$new"); \
+        resolved=$(readlink -f "$lib/$so"); \
+        if ! cmp "$new" "$resolved"; then echo "FATAL: $lib/$so resolves to $resolved, not the rebuilt file" >&2; exit 1; fi; \
+        twins=$(find / -xdev -type f -name "${so%%.so*}.so*" ! -path "$resolved" ! -path '/tmp/rebuilt/*' 2>/dev/null); \
+        if [ -n "$twins" ]; then echo "FATAL: other files of the $so family: $twins" >&2; exit 1; fi; \
+        if ! ldconfig -p | grep -q -F "$so (libc6,x86-64) => $lib/$so"; then echo "FATAL: no ldconfig entry $so in $lib" >&2; exit 1; fi; \
+    done; \
+    resolved=$(readlink -f "$lib/libhsa-runtime64.so.1"); \
+    grep -a -q -F '(only types 0, 1 and 2 are supported)' "$resolved" \
+        || { echo "FATAL: $resolved lacks the legacy doorbell patch" >&2; exit 1; }; \
+    grep -a -q -F 'GFX7/8 AQL ring buffers must be double-mapped system memory' "$resolved" \
+        || { echo "FATAL: $resolved lacks the double-mapped ring patch" >&2; exit 1; }; \
+    grep -a -q -F 'Image support unavailable for GPU agent' "$resolved" \
+        || { echo "FATAL: $resolved lacks the image support patch" >&2; exit 1; }; \
+    for so in libamdhip64.so.7 libhiprtc.so.7; do \
+        resolved=$(readlink -f "$lib/$so"); \
+        for marker in CLR_GFX8_TC_INVALIDATE CLR_GFX8_TC_RECORD_FENCE; do \
+            grep -a -q -F "$marker" "$resolved" || { echo "FATAL: $resolved lacks $marker" >&2; exit 1; }; \
+        done; \
+    done; \
+    rm -rf /tmp/rebuilt /tmp/links-before /tmp/links-after
+# clang links ockl.bc from the device-library directory; /opt/rocm/amdgcn is a
+# symlink chain to it. comgr links its own embedded copy, which the LLVM stage
+# builds from the same patched source.
+COPY --from=devlibs-export /ockl.bc /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/ockl.bc
+RUN set -eu; \
+    bc=/opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/ockl.bc; \
+    [ "$(readlink -f /opt/rocm/amdgcn/bitcode/ockl.bc)" = "$bc" ] \
+        || { echo "FATAL: /opt/rocm/amdgcn/bitcode/ockl.bc does not resolve to $bc" >&2; exit 1; }; \
+    n=$(find / -xdev -type f -name ockl.bc 2>/dev/null | wc -l); \
+    [ "$n" -eq 1 ] || { echo "FATAL: $n ockl.bc files in the image" >&2; exit 1; }; \
+    /opt/rocm/core-10.2/lib/llvm/bin/llvm-dis -o - "$bc" | grep -q 'call void asm sideeffect "", "v"' \
+        || { echo "FATAL: $bc lacks the signal-atomic patch" >&2; exit 1; }
+# The AMDGPU code generator is in three files of the base image: libLLVM.so,
+# which clang, lld, opt and every other LLVM tool load; the static archive for
+# anything that links LLVM itself; and libamd_comgr, which links LLVM
+# statically and embeds its own device libraries. All three are replaced, and
+# a build-time search fails the image if any other file still carries the
+# code generator. The probes compile with the image's own clang and comgr and
+# must show the patched code.
+COPY --from=llvm-export / /tmp/rebuilt-llvm/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll patches/llvm/check-comgr-10.2.sh /tmp/llvm-checks/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; \
+    for f in llvm/lib/libLLVM.so.24.0git llvm/lib/libLLVMAMDGPUCodeGen.a libamd_comgr.so.3.5.0; do \
+        new=/tmp/rebuilt-llvm/${f##*/}; \
+        [ -f "$new" ] || { echo "FATAL: the LLVM stage did not export ${f##*/}" >&2; exit 1; }; \
+        [ -f "$lib/$f" ] && [ ! -L "$lib/$f" ] || { echo "FATAL: the base image has no regular file $lib/$f to replace" >&2; exit 1; }; \
+        cp "$new" "$lib/$f"; \
+    done; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    for pair in "llvm/lib/libLLVM.so libLLVM.so.24.0git" "llvm/lib/libLLVM-24git.so libLLVM.so.24.0git" \
+                "llvm/lib/libLLVMAMDGPUCodeGen.a libLLVMAMDGPUCodeGen.a" \
+                "libamd_comgr.so libamd_comgr.so.3.5.0" "libamd_comgr.so.3 libamd_comgr.so.3.5.0"; do \
+        set -- $pair; \
+        resolved=$(readlink -f "$lib/$1"); \
+        cmp "$resolved" "/tmp/rebuilt-llvm/$2" || { echo "FATAL: $lib/$1 resolves to $resolved, not the rebuilt $2" >&2; exit 1; }; \
+    done; \
+    for family in 'libLLVM.so*' 'libamd_comgr.so*' 'libLLVMAMDGPUCodeGen.a'; do \
+        n=$(find / -xdev -type f -name "$family" ! -path '/tmp/rebuilt-llvm/*' 2>/dev/null | wc -l); \
+        [ "$n" -eq 1 ] || { echo "FATAL: $n regular files named $family in the image" >&2; exit 1; }; \
+    done; \
+    ldconfig -p | grep -q -F "libamd_comgr.so.3 (libc6,x86-64) => $lib/libamd_comgr.so.3" \
+        || { echo "FATAL: no ldconfig entry libamd_comgr.so.3 in $lib" >&2; exit 1; }; \
+    carriers=$(grep -r -l -F --binary-files=binary 'si-fold-operands' /opt /usr 2>/dev/null | sort | tr '\n' ' '); \
+    [ "$carriers" = "$lib/libamd_comgr.so.3.5.0 $lib/llvm/lib/libLLVM.so.24.0git $lib/llvm/lib/libLLVMAMDGPUCodeGen.a " ] \
+        || { echo "FATAL: files carrying the AMDGPU code generator: $carriers" >&2; exit 1; }; \
+    sh /tmp/llvm-checks/check-codegen-10.2.sh "$lib/llvm/bin/clang" fixed; \
+    sh /tmp/llvm-checks/check-comgr-10.2.sh "$lib" fixed; \
+    rm -rf /tmp/rebuilt-llvm /tmp/llvm-checks /tmp/links-before /tmp/links-after
 
-ARG ROCM_VERSION
-ARG ROCM_ARCH=gfx803
-ARG BUILD_PARALLEL_LEVEL
-
-COPY --from=rocblas-export /opt/rocm /opt/rocm
-
+# rocBLAS, rocSOLVER and rocSPARSE live in rocm-libraries; their own
+# repositories have no ROCm 10 tags. The commit is the one tag therock-10.2
+# points to and the base image's therock_manifest.json names. rocBLAS finds
+# Tensile in shared/tensile.
+FROM toolchain AS math-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache zstd \
+        ca-certificates git cmake ninja-build pkgconf python3-venv python3-pip \
+        libmsgpack-cxx-dev libfmt-dev \
     && rm -rf /var/lib/apt/lists/*
+ARG ROCM_LIBRARIES_COMMIT=8faffed0f978198ccf6fcfbd57e8db6afc83f35f
+RUN git init -q /rocm-libraries \
+    && cd /rocm-libraries \
+    && git remote add origin https://github.com/ROCm/rocm-libraries.git \
+    && git sparse-checkout set projects/rocblas projects/rocsolver projects/rocsparse shared/tensile \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
 
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 \
-        https://github.com/ROCm/rocSPARSE.git /rocsparse-src
+# Tensile's virtual environment installs its Python packages from PyPI at
+# configure time.
+FROM math-builder AS rocblas-builder
+COPY patches/rocblas/build-rocblas-10.2.sh patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.sh \
+     patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch /patches/rocblas/
+RUN sh /patches/rocblas/build-rocblas-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocblas/build-rocblas-10.2.sh build
+RUN sh /patches/rocblas/build-rocblas-10.2.sh stage
 
-COPY patches/rocsparse/build-rocsparse.sh /scripts/build-rocsparse.sh
-COPY --from=llvm-export /clang-19 /opt/rocm/lib/llvm/bin/clang-19
-COPY patches/rocsparse/check-clang.sh /scripts/check-clang.sh
-RUN sh /scripts/check-clang.sh
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocsparse-ccache \
-    /scripts/build-rocsparse.sh configure
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocsparse-ccache \
-    /scripts/build-rocsparse.sh build \
-    && rm -rf /rsp-build
+FROM scratch AS rocblas-export
+COPY --from=rocblas-builder /rocblas-out/ /
+
+FROM math-builder AS rocsolver-builder
+COPY patches/rocsolver/build-rocsolver-10.2.sh patches/rocsolver/rocsolver-gfx8-wavesize-10.2.sh \
+     patches/rocsolver/rocsolver-gfx8-wavesize-10.2.patch /patches/rocsolver/
+RUN sh /patches/rocsolver/build-rocsolver-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocsolver/build-rocsolver-10.2.sh build
+RUN sh /patches/rocsolver/build-rocsolver-10.2.sh stage
+
+FROM scratch AS rocsolver-export
+COPY --from=rocsolver-builder /rocsolver-out/ /
+
+FROM math-builder AS rocsparse-builder
+COPY patches/rocsparse/build-rocsparse-10.2.sh patches/rocsparse/check-clang.sh /patches/rocsparse/
+RUN sh /patches/rocsparse/build-rocsparse-10.2.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/rocsparse/build-rocsparse-10.2.sh build
+RUN sh /patches/rocsparse/build-rocsparse-10.2.sh stage
 
 FROM scratch AS rocsparse-export
-COPY --from=rocsparse-builder /rsp-out/ /
+COPY --from=rocsparse-builder /rocsparse-out/ /
 
-FROM python-base AS migraphx-builder
-
-ARG ROCM_VERSION
-ARG ROCM_ARCH=gfx803
-ARG MIGRAPHX_REF
-ARG BUILD_PARALLEL_LEVEL
-
-# /opt/rocm here is the base image's ROCm with the gfx803 rocBLAS built over
-# it -- MIGraphX links rocBLAS, so it has to see the rebuilt one, not the
-# gfx900+ stock copy.
-COPY --from=rocblas-export /opt/rocm /opt/rocm
-
-# MIGraphX is configured with -DMIGRAPHX_USE_MIOPEN=On below and genuinely
-# links against libMIOpen.so at build time, not just a runtime dlopen -- so
-# it has to build against the gfx803-patched one from the start, same
-# reasoning as the rocBLAS copy above. Only the .so, not the whole /opt/rocm:
-# miopen-export builds straight off the base image (no COPY --from= at all),
-# so copying its /opt/rocm wholesale here would silently revert the gfx803
-# rocBLAS build the line above just installed. Same glob as the final
-# stage's own copy of this file.
-COPY --from=miopen-export /opt/rocm/lib/libMIOpen.so.1.0.* /opt/rocm/lib/
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache \
-        python3-pybind11 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Fresh rocm-cmake at the matching release tag: MIGraphX's CMakeLists.txt uses macros (rocm_add_version_resource)
-# that the bundled copy doesn't reliably carry.
-RUN git clone --branch "rocm-${ROCM_VERSION}" --depth 1 \
-        https://github.com/ROCm/rocm-cmake.git /rocm-cmake-src \
-    && cmake -S /rocm-cmake-src -B /rocm-cmake-src/build -DCMAKE_INSTALL_PREFIX=/opt/rocm \
-    && cmake --build /rocm-cmake-src/build --target install \
-    && rm -rf /rocm-cmake-src
-
-# rbuild builds every dependency listed in requirements.txt at the exact pinned
-# commit MIGraphX expects. Isolated venv so its `cget` dependency doesn't fight
-# the system interpreter's PEP 668 marking.
-RUN python3 -m venv /rbuild-venv \
-    && /rbuild-venv/bin/pip install --no-cache-dir \
-        https://github.com/RadeonOpenCompute/rbuild/archive/master.tar.gz
-
-# Fixes to MIGRAPHX_REF's pinned commit that upstream merged to develop but
-# never backported to this release branch. patches/ is grouped by what gets
-# patched (migraphx/, rocblas/) rather than by arch: this whole directory is
-# gfx803-exclusive. Each patch documents its own why/what in its header;
-# applied right after the clone so a patch that stops applying (e.g.
-# MIGRAPHX_REF moves) fails the build loudly instead of silently shipping
-# unpatched code.
-COPY patches/migraphx/ /migraphx-patches/
-# No SHELL ["/bin/bash", ...] override in this file (default /bin/sh), so
-# this loop uses the POSIX-portable "does the glob match anything" idiom
-# instead of bash's compgen: an unmatched glob falls through as its own
-# literal string, and `[ -e ... ]` on that fails, skipping it.
-RUN git clone --branch "${MIGRAPHX_REF}" --depth 1 \
-        https://github.com/ROCm/AMDMIGraphX.git /migraphx-src; \
-    for p in /migraphx-patches/*.patch; do \
-        [ -e "$p" ] || continue; \
-        echo "applying ${p}"; \
-        git -C /migraphx-src apply --verbose "${p}"; \
-    done
-# The loop above trusts only the exit code of git apply; these drivers also check their marker.
-RUN sh /migraphx-patches/dpp-int32-sum-gfx8.sh /migraphx-src \
-    && sh /migraphx-patches/parse-resize-fixes.sh /migraphx-src \
-    && sh /migraphx-patches/rocblas-compute-fp32-gfx803.sh /migraphx-src
-
-WORKDIR /migraphx-src
-# Drop composable_kernel and rocMLIR from requirements.txt before rbuild runs.
-# Turning them off via -DMIGRAPHX_USE_COMPOSABLEKERNEL=Off/-DMIGRAPHX_ENABLE_MLIR=Off
-# is necessary but NOT sufficient: rbuild builds everything requirements.txt
-# lists regardless of MIGraphX's own cmake options, so both would still be
-# compiled for gfx803 -- and neither supports gfx8 on any branch, so both fail.
-# Removing the lines is what actually keeps them out of the build.
-RUN sed -i '/composable_kernel/d; /rocMLIR/d' requirements.txt \
-    && ! grep -q 'composable_kernel\|rocMLIR' requirements.txt
-
-# src/targets/gpu/mlir.cpp includes <mlir-c/Dialect/RockEnums.h> above its
-# `#ifdef MIGRAPHX_MLIR` guard, and is compiled into migraphx_gpu unconditionally
-# (src/targets/gpu/CMakeLists.txt never gates it on MIGRAPHX_ENABLE_MLIR) --
-# so -DMIGRAPHX_ENABLE_MLIR=Off alone still fails to find the header once
-# rocMLIR itself is stripped from requirements.txt above. The header is just
-# two plain C enums with no further includes (rocMLIR
-# mlir/include/mlir-c/Dialect/RockEnums.h, unchanged since it was added), so
-# vendor that one file instead of building all of rocMLIR/LLVM for it.
-RUN mkdir -p /mlir-stub/mlir-c/Dialect \
-    && cat > /mlir-stub/mlir-c/Dialect/RockEnums.h <<'EOF'
-#ifndef MLIR_C_DIALECT_ROCK_ENUMS_H
-#define MLIR_C_DIALECT_ROCK_ENUMS_H
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-enum RocmlirTuningParamSetKind {
-  RocmlirTuningParamSetKindQuick = 0,
-  RocmlirTuningParamSetKindFull = 1,
-  RocmlirTuningParamSetKindExhaustive = 2
-};
-typedef enum RocmlirTuningParamSetKind RocmlirTuningParamSetKind;
-
-enum RocmlirSplitKSelectionLikelihood { never = 0, maybe = 1, always = 2 };
-typedef enum RocmlirSplitKSelectionLikelihood RocmlirSplitKSelectionLikelihood;
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif // MLIR_C_DIALECT_ROCK_ENUMS_H
-EOF
-
-# src/targets/gpu/jit/mlir.cpp calls is_module_fusible(), dump_mlir_to_mxr()
-# and dump_mlir_to_file() unconditionally (no MIGRAPHX_MLIR guard at all in
-# that file), but mlir.cpp only *defines* them inside its own
-# `#ifdef MIGRAPHX_MLIR` block -- the `#else` stub block right below it stubs
-# most other MLIR entry points (compile_mlir, insert_mlir,
-# get_tuning_config_mlir, the two dump_mlir(module[, shapes]) overloads) but
-# misses these three, so with MLIR off the symbols are declared, called, and
-# never defined: migraphx_gpu.so links fine but importing the python module
-# (which pulls in jit/mlir.cpp's translation unit) fails at runtime with
-# "undefined symbol ...". Add the missing stubs, consistent with the pattern
-# of their neighbors -- all three are only ever reached from the MLIR
-# compiler pass, otherwise unreachable with MLIR disabled, so the stub bodies
-# don't matter functionally.
-RUN sed -i \
-    's/std::string dump_mlir(module) { return {}; }/std::string dump_mlir(module) { return {}; }\n\nbool is_module_fusible(const module\&, const context\&, const value\&) { return false; }\n\nvoid dump_mlir_to_file(module, const std::vector<shape>\&, const fs::path\&) {}\n\nvoid dump_mlir_to_mxr(module, const std::vector<instruction_ref>\&, const fs::path\&) {}/' \
-    src/targets/gpu/mlir.cpp \
-    && grep -q 'bool is_module_fusible(const module&, const context&, const value&) { return false; }' src/targets/gpu/mlir.cpp \
-    && grep -q 'void dump_mlir_to_file(module, const std::vector<shape>&, const fs::path&) {}' src/targets/gpu/mlir.cpp \
-    && grep -q 'void dump_mlir_to_mxr(module, const std::vector<instruction_ref>&, const fs::path&) {}' src/targets/gpu/mlir.cpp
-
-# Jobs are capped at one per 4 GB of free memory: the MIGraphX TUs are multi-GB
-# each even without rocMLIR, which is stripped above so LLVM is not compiled.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-migraphx-ccache \
-    ulimit -s unlimited && \
-    jobs="${BUILD_PARALLEL_LEVEL}"; \
-    if [ "$jobs" = "auto" ]; then \
-        jobs=$(awk '/MemAvailable/{printf "%d", $2/1024/1024/4}' /proc/meminfo); \
-        cpu=$(nproc); [ "$jobs" -gt "$cpu" ] && jobs=$cpu; \
-        [ "$jobs" -lt 1 ] && jobs=1; \
-    fi; \
-    echo "MIGraphX build: using $jobs parallel jobs"; \
-    CMAKE_BUILD_PARALLEL_LEVEL=$jobs \
-    PATH=/rbuild-venv/bin:$PATH /rbuild-venv/bin/rbuild build -d /migraphx-deps -B build -G Ninja \
-        --cxx=/opt/rocm/llvm/bin/clang++ --cc=/opt/rocm/llvm/bin/clang \
-        "-DGPU_TARGETS=${ROCM_ARCH}" \
-        -DCMAKE_INSTALL_PREFIX=/opt/rocm \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DMIGRAPHX_ENABLE_PYTHON=On \
-        -DPython3_EXECUTABLE=/usr/bin/python3 \
-        -DMIGRAPHX_USE_COMPOSABLEKERNEL=Off \
-        -DMIGRAPHX_ENABLE_MLIR=Off \
-        -DMIGRAPHX_USE_HIPBLASLT=Off \
-        -DMIGRAPHX_USE_ROCBLAS=On \
-        -DMIGRAPHX_USE_MIOPEN=On \
-        -DBUILD_TESTING=Off \
-        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_C_FLAGS=-I/mlir-stub \
-        -DCMAKE_CXX_FLAGS=-I/mlir-stub \
-        -T install \
-    && rm -rf /migraphx-deps /mlir-stub
-
-# A version stamp, so downstream consumers can detect a
-# MIGraphX change and invalidate a compiled-model cache.
-RUN echo "${MIGRAPHX_REF} $(git -C /migraphx-src rev-parse HEAD)" > /opt/rocm/migraphx-version.txt
-
-FROM ${MIGRAPHX_IMAGE} AS migraphx-export
-
-FROM python-base AS pytorch-builder
-
-ARG ROCM_ARCH=gfx803
-ARG PYTORCH_REF
-ARG TORCHVISION_REF
-ARG TORCHAUDIO_REF
-ARG BUILD_PARALLEL_LEVEL
-
-# torch links rocBLAS but not MIGraphX, so this stage only needs the rocBLAS
-# rebuild; off the MIGraphX chain, BuildKit builds the two in parallel.
-COPY --from=rocblas-export /opt/rocm /opt/rocm
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache \
-        libopenblas-dev libdrm-dev libomp-dev \
-        ffmpeg libavcodec-dev libavformat-dev libavutil-dev libavdevice-dev \
-        libsndfile1-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Build venv rather than the bare system interpreter: torchvision/torchaudio
-# both import the just-built torch at their own build time, so all three need
-# one consistent site-packages, and Ubuntu's python3-yaml/python3-filelock
-# would otherwise shadow the versions torch's requirements.txt pins.
-RUN python3 -m venv /build-venv \
-    && /build-venv/bin/pip install --no-cache-dir -U pip wheel setuptools \
-    && /build-venv/bin/pip install --no-cache-dir numpy pyyaml typing_extensions requests six
-ENV PATH=/build-venv/bin:$PATH
-
-RUN git init -q /pytorch \
-    && git -C /pytorch fetch -q --depth 1 https://github.com/ROCm/pytorch.git "${PYTORCH_REF}" \
-    && git -C /pytorch checkout -q FETCH_HEAD \
-    && git -C /pytorch submodule update -q --init --recursive --depth 1
-
-# Ahead of the patches, so a patch change does not re-resolve these from the
-# network.
-WORKDIR /pytorch
-RUN pip install --no-cache-dir -r requirements.txt
-
-# torch._int_mm reaches hipBLASLt unconditionally, and hipBLASLt has no gfx803
-# kernels, so every int8 matmul fails; the first patch routes it to rocBLAS.
-# layer_norm sizes its launches by the hardware's 64-lane wavefront while its
-# kernels reduce over the 32 lanes C10_WARP_SIZE gives gfx803; the second
-# patch sizes them by the compiled value. The binary prefix scan behind
-# torch.topk votes over the whole 64-lane wavefront but numbers warps by those
-# 32 lanes, so top-k writes to wrong slots and its assert hangs the GPU; the
-# third patch numbers them by the hardware's width. rocSPARSE exports its own
-# copies of rocPRIM kernels under the names torch uses, without gfx803 code,
-# and its registration wins (nonzero, masked indexing, unique and large sorts
-# fail to launch); the fourth gives torch's rocPRIM a private namespace.
-# index_put's accumulate launch has layer_norm's mismatch (64-wide launch,
-# 32-lane kernels) and drops half of the repeated indices; the fifth sizes it
-# like layer_norm. embedding's backward lays out its shared-memory rows 32
-# wide while launched 64 wide, so rows overlap and overwrite its index batch;
-# the sixth sizes the rows by the launched width. Sparse coalesce visits only
-# features 0-159 of every 256-wide tile because its stride is the 32-lane
-# C10_WARP_SIZE while the block is 64 wide; the seventh strides by blockDim.x.
-# The block reductions and the persistent softmax are launched with the
-# hardware warp width but index their shared memory by 32; the eighth sizes
-# those launches by the logical width.
-# Applied to the CUDA source, before build_amd.py hipifies it.
-COPY patches/pytorch/ /pytorch-patches/
-RUN sh /pytorch-patches/gfx803-int8-gemm-rocblas.sh /pytorch \
-    && sh /pytorch-patches/gfx803-layer-norm-warp-size.sh /pytorch \
-    && sh /pytorch-patches/gfx803-topk-scan-warp-size.sh /pytorch \
-    && sh /pytorch-patches/gfx803-rocprim-private-namespace.sh /pytorch \
-    && sh /pytorch-patches/gfx803-index-put-warp-size.sh /pytorch \
-    && sh /pytorch-patches/gfx803-embedding-backward-row-width.sh /pytorch \
-    && sh /pytorch-patches/gfx803-sparse-coalesce-block-width.sh /pytorch \
-    && sh /pytorch-patches/gfx803-logical-warp-smem.sh /pytorch
-
-# setup.py does not hipify CUDA sources itself; build_amd.py has to run first
-# or CMake fails looking for .hip sources that don't exist yet.
-RUN python3 tools/amd_build/build_amd.py
-
-# The compiler with the callee implicit-argument fix: the remainder block of the mixed fp16/fp32 elementwise kernels
-# runs a non-inlined helper that reads the private aperture base from address 0xc0. After the hipify step so that a
-# compiler change reruns only the build below. torchvision and torchaudio are built with it too.
-COPY --from=llvm-export /clang-19 /opt/rocm/lib/llvm/bin/clang-19
-
-# USE_FLASH_ATTENTION/USE_MEM_EFF_ATTENTION: default on for ROCm and pull in
-# aotriton, which has no gfx803 support whatsoever (and configures its own
-# isolated venv that breaks this stage's build anyway).
-#
-# USE_DISTRIBUTED: pulls in NCCL/NVSHMEM paths that don't build under ROCm at
-# these tags, and a single Polaris card has no use for it.
-#
-# TORCH_BLAS_PREFER_HIPBLASLT=0 is baked into the final image rather than set
-# here -- it's a *runtime* dispatch preference. torch 2.8 links hipBLASLt
-# unconditionally (cmake/Dependencies.cmake), so it cannot be excluded at build
-# time; the env var is what keeps GEMMs off a library with no gfx803 kernels.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-pytorch-ccache \
-    ulimit -s unlimited && \
-    jobs="${BUILD_PARALLEL_LEVEL}"; \
-    if [ "$jobs" = "auto" ]; then \
-        jobs=$(awk '/MemAvailable/{printf "%d", $2/1024/1024/4}' /proc/meminfo); \
-        cpu=$(nproc); [ "$jobs" -gt "$cpu" ] && jobs=$cpu; \
-        [ "$jobs" -lt 1 ] && jobs=1; \
-    fi; \
-    echo "PyTorch build: using $jobs parallel jobs"; \
-    env USE_ROCM=1 USE_CUDA=0 ROCM_HOME=/opt/rocm \
-        "PYTORCH_ROCM_ARCH=${ROCM_ARCH}" \
-        MAX_JOBS=$jobs USE_MKLDNN=0 USE_CCACHE=1 USE_NINJA=1 \
-        USE_FLASH_ATTENTION=0 USE_MEM_EFF_ATTENTION=0 \
-        USE_DISTRIBUTED=0 \
-        BUILD_TEST=0 \
-        python3 setup.py bdist_wheel
-
-# torchvision and torchaudio both compile extensions against the installed
-# torch, so torch has to be importable before either configures -- install the
-# wheel just built, then build the other two in dependency order. Their wheels
-# are collected into /wheels alongside torch's so the final stage has one
-# directory to copy.
-RUN pip install --no-cache-dir dist/torch*.whl \
-    && mkdir -p /wheels && cp dist/torch*.whl /wheels/
-
-RUN git clone --recursive --branch "${TORCHVISION_REF}" --depth 1 --shallow-submodules \
-        https://github.com/pytorch/vision.git /vision
-WORKDIR /vision
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-vision-ccache \
-    env USE_ROCM=1 USE_CUDA=0 "PYTORCH_ROCM_ARCH=${ROCM_ARCH}" \
-        FORCE_CUDA=1 \
-        python3 setup.py bdist_wheel \
-    && pip install --no-cache-dir dist/torchvision-*.whl \
-    && cp dist/torchvision-*.whl /wheels/
-
-RUN git clone --recursive --branch "${TORCHAUDIO_REF}" --depth 1 --shallow-submodules \
-        https://github.com/pytorch/audio.git /audio
-WORKDIR /audio
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-audio-ccache \
-    env USE_ROCM=1 USE_CUDA=0 "PYTORCH_ROCM_ARCH=${ROCM_ARCH}" \
-        FORCE_CUDA=0 USE_FFMPEG=1 \
-        python3 setup.py bdist_wheel \
-    && cp dist/torchaudio*.whl /wheels/
-
-FROM ${PYTORCH_IMAGE} AS pytorch-export
-
-FROM python-base AS ort-builder
-
-ARG ROCM_ARCH=gfx803
-ARG ORT_VERSION
-
-COPY --from=migraphx-export /opt/rocm /opt/rocm
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build build-essential pkg-config ccache \
-        libprotobuf-dev protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN python3 -m venv /build-venv \
-    && /build-venv/bin/pip install --no-cache-dir -U pip wheel setuptools \
-    && /build-venv/bin/pip install --no-cache-dir numpy packaging cmake
-ENV PATH=/build-venv/bin:$PATH
-
-RUN git clone --recursive --branch "${ORT_VERSION}" --depth 1 \
-        https://github.com/microsoft/onnxruntime.git /onnxruntime
-
-# MultiHeadAttention's ROCm "Generic" pipeline (the only one available once
-# Composable Kernel is compiled out, see onnxruntime_USE_COMPOSABLE_KERNEL=OFF
-# below) refuses the plain three-tensor MHA call whenever query
-# sequence_length > 1 -- an ordinary shape, not an edge case -- because it was
-# never given the Q/K/V transpose its own GEMMs need. See the patch for the
-# full investigation; this is an ORT bug, not rocBLAS/MIOpen.
-COPY patches/onnxruntime/ /onnxruntime-patches/
-RUN sh /onnxruntime-patches/mha-basic-mode-no-viable-op.sh /onnxruntime
-
-# ROCm's generic TopK kernel picks a different winner among exactly-tied
-# candidates from run to run on identical input -- a hipCUB block-primitive
-# tie-break defect, not a gfx803-specific bug. Surfaced as beam search
-# decoding a different (but individually plausible) token sequence each run.
-# See the patch for the full investigation, including two fixes that looked
-# obvious and were rejected (one crashes, one can't safely cover this shape).
-RUN sh /onnxruntime-patches/topk-radix-tiebreak-nondeterministic.sh /onnxruntime
-
-# The unsorted-output route of the patch above launches SafeSmallKTopK with shared
-# memory that grows with K; above about 7800 the launch asks for more than the
-# workgroup's 64 KiB of LDS, runs nothing, and the op still returns success. The
-# patch sends those requests to RadixTopK.
-RUN sh /onnxruntime-patches/topk-safe-small-k-smem-bound.sh /onnxruntime
-
-# ORT's cmake/deps.txt fetches Eigen as a GitLab commit-archive zip and pins
-# its SHA1. Those archives aren't reproducible server-side (gitlab.com/
-# libeigen/eigen/-/issues/2744), so the hash drifts and FetchContent's
-# verification fails intermittently. Fetch the exact pinned commit via git
-# instead and point FetchContent at it directly (FETCHCONTENT_SOURCE_DIR_<name>
-# skips the download+hash-verify step for that dependency entirely).
-RUN eigen_commit=$(grep '^eigen;' /onnxruntime/cmake/deps.txt | cut -d';' -f2 | grep -oP '(?<=archive/)[0-9a-f]{40}') \
-    && mkdir /eigen-src && cd /eigen-src \
-    && git init -q \
-    && git remote add origin https://gitlab.com/libeigen/eigen.git \
-    && git fetch --depth 1 origin "$eigen_commit" \
-    && git checkout -q FETCH_HEAD
-
-WORKDIR /onnxruntime
-# This ORT release still has a real ROCm EP, so
-# both --use_rocm and --use_migraphx are passed: the MIGraphX EP handles what
-# MIGraphX can compile and the ROCm EP is the fallback for the rest. On gfx803
-# that fallback matters more than usual, since MIGraphX here has no CK and no
-# MLIR to fuse with.
-RUN --mount=type=cache,target=/root/.ccache,id=gfx803-ort-ccache \
-    python3 tools/ci_build/build.py \
-        --config Release \
-        --build_dir /onnxruntime/build \
-        --parallel \
-        --build_wheel \
-        --skip_tests \
-        --allow_running_as_root \
-        --compile_no_warning_as_error \
-        --use_rocm --rocm_home /opt/rocm \
-        --use_migraphx --migraphx_home /opt/rocm \
-        --cmake_extra_defines "CMAKE_HIP_ARCHITECTURES=${ROCM_ARCH}" \
-        --cmake_extra_defines "CMAKE_C_COMPILER_LAUNCHER=ccache" \
-        --cmake_extra_defines "CMAKE_CXX_COMPILER_LAUNCHER=ccache" \
-        --cmake_extra_defines "FETCHCONTENT_SOURCE_DIR_EIGEN=/eigen-src" \
-        --cmake_extra_defines "CMAKE_POLICY_VERSION_MINIMUM=3.5" \
-        --cmake_extra_defines "onnxruntime_USE_COMPOSABLE_KERNEL=OFF"
-
-# Tagging the wheel's version happens here, post-build, not by editing
-# VERSION_NUMBER before the C++ build above: onnxruntime_c_api.cc has a
-# compile-time static_assert comparing ORT_VERSION against a hardcoded
-# literal, which a PEP 440 local segment in VERSION_NUMBER trips. wheel
-# unpack/pack is the only safe way to add one -- PyPI's own onnxruntime can
-# otherwise report the exact same version this build does, which would make
-# an exact-version pin in the final image's constraints file (below)
-# unenforceable (PyPI could satisfy it too); a suffix no PyPI release will
-# ever carry closes that gap.
-RUN built_whl="$(ls /onnxruntime/build/Release/dist/*.whl)" \
-    && unpack_dir="/onnxruntime/build/Release/dist/unpacked" \
-    && python3 -m wheel unpack "$built_whl" -d "$unpack_dir" \
-    && old_dir="$(find "$unpack_dir" -mindepth 1 -maxdepth 1 -type d)" \
-    && old_name="$(basename "$old_dir")" \
-    && new_name="${old_name}+gfx803" \
-    && mv "$old_dir" "$unpack_dir/$new_name" \
-    && old_dist_info="$(find "$unpack_dir/$new_name" -maxdepth 1 -name '*.dist-info')" \
-    && new_dist_info="$unpack_dir/$new_name/${new_name}.dist-info" \
-    && mv "$old_dist_info" "$new_dist_info" \
-    && sed -i "s/^Version: .*/Version: ${old_name#*-}+gfx803/" "$new_dist_info/METADATA" \
-    && mkdir -p /onnxruntime/dist \
-    && python3 -m wheel pack "$unpack_dir/$new_name" -d /onnxruntime/dist
-
-FROM ${ORT_IMAGE} AS ort-export
-
-# The SGEMM shim every image built on this one preloads (see the shim's own
-# header for why rocBLAS's fp32 GEMMs need replacing on gfx803). It builds in
-# its own stage from its own directory: rocblas-builder copies all of
-# patches/rocblas/ before it compiles rocBLAS, and MIGraphX and ORT build on
-# top of that, so a shim kept under patches/rocblas/ would rebuild all three
-# on every edit.
-FROM python-base AS sgemm-shim-builder
-COPY patches/sgemm-shim-batched/ /sgemm-shim/
-RUN mkdir -p /out \
-    && hipcc -O2 -fPIC -shared --offload-arch=gfx803 -I/opt/rocm/include \
-        /sgemm-shim/sgemm_shim.cpp \
-        -o /out/libgfx803_sgemm_shim_batched.so \
-        -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lrocblas -ldl \
+# The SGEMM shim the image preloads (its header says why), and the first,
+# narrower shim, kept for A/B comparisons only. Their own stage, so that a
+# shim change rebuilds nothing else.
+FROM toolchain AS shim-builder
+COPY patches/sgemm-shim-batched/ /shim-src/batched/
+COPY patches/rocblas/sgemm-shim/ /shim-src/original/
+RUN mkdir -p /shim-out \
+    && hipcc -O2 -fPIC -shared --offload-arch=gfx803 /shim-src/batched/sgemm_shim.cpp \
+        -o /shim-out/libgfx803_sgemm_shim_batched.so -lrocblas -ldl \
+    && hipcc -O2 -fPIC -shared --offload-arch=gfx803 /shim-src/original/sgemm_shim.cpp \
+        -o /shim-out/libgfx803_sgemm_shim.so -lrocblas -ldl \
     && for sym in rocblas_sgemm rocblas_gemm_ex rocblas_sgemm_strided_batched rocblas_gemm_strided_batched_ex; do \
-        nm -D --defined-only /out/libgfx803_sgemm_shim_batched.so | grep -qw "$sym" \
-            || { echo "FATAL: shim does not export $sym" >&2; exit 1; }; \
-    done \
-    && echo "OK: libgfx803_sgemm_shim_batched.so exports all four intercepted entry points"
+        nm -D --defined-only /shim-out/libgfx803_sgemm_shim_batched.so | grep -qw "$sym" \
+            || { echo "FATAL: the shim does not export $sym" >&2; exit 1; }; \
+    done
 
-FROM python-base
-
-COPY --from=migraphx-export /opt/rocm /opt/rocm
-# Only the specific MIOpen files, not the whole /opt/rocm tree: miopen-builder
-# is an independent stage (doesn't chain from rocblas-export/migraphx-export),
-# so its own /opt/rocm never received the gfx803 rocBLAS/MIGraphX builds --
-# copying it wholesale here would silently revert those back to stock.
-#
-# migraphx-builder already copies this same file in before building itself
-# (see that stage), so what's sitting in /opt/rocm after the migraphx-export
-# copy above should already match -- this explicit copy is kept as the
-# independently-controllable, authoritative source (MIOPEN_IMAGE can point
-# it at another build), not as the only place this file reaches the final
-# image.
-COPY --from=miopen-export /opt/rocm/lib/libMIOpen.so.1.0.* /opt/rocm/lib/
-
-# Rebuilt rocSOLVER (gfx803 code object). Only the library file: copying the
-# builder's /opt/rocm would revert the other rebuilt libraries to stock.
-COPY --from=rocsolver-export /librocsolver.so.0.4.* /opt/rocm/lib/
-
-# Rebuilt rocSPARSE (gfx803 code object); same reasoning as rocSOLVER above.
-COPY --from=rocsparse-export /librocsparse.so.1.0.* /opt/rocm/lib/
-
-# libamdhip64 with the gfx8 cache-maintenance patch; same reasoning as rocSOLVER above. Only the library file:
-# libhiprtc and the other HIP libraries from the same tree stay as in the base image.
-COPY --from=clr-export /libamdhip64.so.6.* /opt/rocm/lib/
-
-# ockl.bc with the gfx8 signal-atomic patch: HIP code compiled in this image links it, so device printf and
-# assert() reach the host. Libraries built in the stages above keep the copy they were linked with.
-COPY --from=devlibs-export /ockl.bc /opt/rocm/amdgcn/bitcode/ockl.bc
-
-# rocm/dev-ubuntu-* doesn't register /opt/rocm/lib with the dynamic linker, so
-# libs are present on disk but unresolvable at runtime without this.
-RUN echo "/opt/rocm/lib" > /etc/ld.so.conf.d/rocm.conf && ldconfig
-
-# libdw1: rocprofv3's tool library links it, and the ROCm base image lacks it.
+# MIOpen and MIOpenDriver, from their own sparse checkout so that a MIOpen
+# patch rebuilds nothing else. The build links against the base image's
+# rocBLAS headers and SONAME; at run time the library loads the gfx803 rocBLAS
+# of the final stage. The stage starts from toolchain, not from the final
+# image, so that no build step runs with the preloaded SGEMM shim.
+FROM toolchain AS miopen-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libprotobuf-dev libopenblas0 libomp5 ffmpeg libsndfile1 locales libdw1 \
+        ca-certificates git cmake ninja-build pkgconf bzip2 \
+        libsqlite3-dev libbz2-dev libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
+ARG ROCM_LIBRARIES_COMMIT=8faffed0f978198ccf6fcfbd57e8db6afc83f35f
+RUN git init -q /rocm-libraries \
+    && cd /rocm-libraries \
+    && git remote add origin https://github.com/ROCm/rocm-libraries.git \
+    && git sparse-checkout set projects/miopen \
+    && git fetch -q --depth 1 --filter=blob:none origin "$ROCM_LIBRARIES_COMMIT" \
+    && git checkout -q FETCH_HEAD
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
+COPY patches/miopen/build-miopen-10.2.sh \
+     patches/miopen/reduce-prod-wrong-identity-10.2.sh patches/miopen/reduce-prod-wrong-identity-10.2.patch \
+     patches/miopen/conv-direct-fwd-grouped-oob-10.2.sh patches/miopen/conv-direct-fwd-grouped-oob-10.2.patch \
+     patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.sh patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.patch \
+     patches/miopen/miopendriver-bn-reference-epsilon-10.2.sh patches/miopen/miopendriver-bn-reference-epsilon-10.2.patch \
+     patches/miopen/winograd-f2x3-hip-gfx803-10.2.sh patches/miopen/winograd-f2x3-hip-gfx803-10.2.patch \
+     /patches/miopen/
+RUN sh /patches/miopen/build-miopen-10.2.sh prepare
+RUN sh /patches/miopen/build-miopen-10.2.sh configure
+ARG BUILD_PARALLEL_LEVEL
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/miopen/build-miopen-10.2.sh build
+RUN sh /patches/miopen/build-miopen-10.2.sh stage
 
-# ORT's StringNormalizer op constructs a std::locale by name (e.g.
-# "en_US.UTF-8") at runtime; Ubuntu's base images ship no locale data at all,
-# so that construction throws and the op fails for every caller, not just the
-# test suite. locale-gen writes the actual locale archive; update-locale sets
-# the default so it applies without callers having to pass a locale
-# explicitly.
-RUN locale-gen en_US.UTF-8 && update-locale LANG=en_US.UTF-8
-ENV LANG=en_US.UTF-8
-ENV LANGUAGE=en_US:en
-ENV LC_ALL=en_US.UTF-8
+FROM scratch AS miopen-export
+COPY --from=miopen-builder /miopen-out/ /
 
-# Polaris runtime environment. These are the difference between "the card is
-# enumerated" and "the stack actually dispatches to it":
-#
-#   HSA_OVERRIDE_GFX_VERSION=8.0.3 -- a real gfx803 card doesn't strictly need
-#     this, but the Polaris family also reports gfx800/gfx802/gfx805 on some
-#     boards, and the override collapses them onto the one ISA everything here
-#     was compiled for.
-#   ROC_ENABLE_PRE_VEGA=1 -- HIP/OpenCL refuse pre-Vega devices without it.
-#   TORCH_BLAS_PREFER_HIPBLASLT=0 -- torch links hipBLASLt unconditionally and
-#     hipBLASLt has no gfx803 kernels; without this, GEMMs dispatch into a
-#     library that can only fail. Forces the rocBLAS path rebuilt above.
-ENV HSA_OVERRIDE_GFX_VERSION=8.0.3
-ENV ROC_ENABLE_PRE_VEGA=1
-ENV TORCH_BLAS_PREFER_HIPBLASLT=0
+# PyTorch, torchvision and torchaudio as wheels, from AMD's forks at the
+# release branches' commits, with Python 3.12 from uv (Ubuntu 26.04 ships only
+# 3.14, and the rest of the stack stays on 3.12 for now). The stage starts
+# from toolchain, so the patched compiler builds the device code and no step
+# runs with the preloaded shim; it links against the base image's math
+# libraries, whose SONAMEs the gfx803 builds keep.
+FROM toolchain AS pytorch-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential pkg-config ccache python3-venv \
+        libopenblas-dev libomp-dev libdrm-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG UV_VERSION=0.13.10
+ARG PYTHON_VERSION=3.12.16
+ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1
+RUN python3 -m venv /opt/uv \
+    && /opt/uv/bin/pip install --no-cache-dir "uv==${UV_VERSION}" \
+    && /opt/uv/bin/uv python install "${PYTHON_VERSION}" \
+    && /opt/uv/bin/uv venv --seed -p "${PYTHON_VERSION}" --python-preference only-managed /build-venv
+ENV PATH=/build-venv/bin:$PATH
+ARG PYTORCH_COMMIT=59c089ffa3829716bd6c1347b09c5e9dd217e1d3
+ARG VISION_COMMIT=e42907033b8db78fb39fb1e6db072b7f1e0aafe8
+ARG AUDIO_COMMIT=5a0073f9485506b41f7fa9479d2019cb2a86ebca
+RUN set -e; for r in "pytorch $PYTORCH_COMMIT" "vision $VISION_COMMIT" "audio $AUDIO_COMMIT"; do \
+        set -- $r; \
+        git init -q "/$1"; \
+        git -C "/$1" fetch -q --depth 1 "https://github.com/ROCm/$1.git" "$2"; \
+        git -C "/$1" checkout -q FETCH_HEAD; \
+        git -C "/$1" submodule update -q --init --recursive --depth 1 --jobs 8; \
+    done
+RUN /opt/uv/bin/uv pip install -p /build-venv/bin/python -r /pytorch/requirements-build.txt build==1.6.1 wheel==0.48.0
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll /patches/llvm/
+COPY patches/pytorch/build-pytorch-2.15.sh \
+     patches/pytorch/gfx803-c10-warp-size-64-2.15.sh patches/pytorch/gfx803-c10-warp-size-64-2.15.patch \
+     patches/pytorch/gfx803-int8-gemm-rocblas-2.15.sh patches/pytorch/gfx803-int8-gemm-rocblas-2.15.patch \
+     /patches/pytorch/
+RUN sh /patches/pytorch/build-pytorch-2.15.sh prepare
+ARG BUILD_PARALLEL_LEVEL
+RUN --mount=type=cache,target=/root/.cache/ccache,id=gfx803-pytorch-2.15-ccache \
+    BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh torch
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh vision
+RUN BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL_LEVEL} sh /patches/pytorch/build-pytorch-2.15.sh audio
 
-# MIOpen's grouped-conv OOB fix is a source patch (miopen-builder, above,
-# via patches/miopen/conv-direct-fwd-grouped-oob.sh) rather than
-# MIOPEN_DEBUG_CONV_DIRECT_OCL_FWD=0: that switch disables the whole solver,
-# not just the broken grouped case, and moves unrelated non-grouped shapes onto
-# other MIOpen paths with their own unverified correctness. See
-# docs/KERNEL_BUGS.md for the root cause.
+FROM scratch AS pytorch-export
+COPY --from=pytorch-builder /wheels/ /
 
-ENV PYTHONPATH=/opt/rocm/lib
+FROM toolchain
+# The three libraries replace the stock files by name, as the runtime ones
+# above do; rocBLAS's Tensile files for gfx803 go into their own directory
+# under rocblas/library, which rocBLAS searches before the flat layout of the
+# stock files. Afterwards each SONAME link must resolve to the rebuilt file and
+# no other file of the family may exist in the image.
+COPY --from=rocblas-export / /tmp/rebuilt-math/
+COPY --from=rocsolver-export / /tmp/rebuilt-math/
+COPY --from=rocsparse-export / /tmp/rebuilt-math/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; \
+    soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }; \
+    [ ! -e "$lib/rocblas/library/gfx803" ] || { echo "FATAL: the base image already has $lib/rocblas/library/gfx803" >&2; exit 1; }; \
+    cp -r /tmp/rebuilt-math/lib/rocblas/library/gfx803 "$lib/rocblas/library/"; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    for so in librocblas.so.5 librocsolver.so.0 librocsparse.so.1; do \
+        stock=$(readlink -f "$lib/$so"); \
+        new=/tmp/rebuilt-math/lib/${stock##*/}; \
+        [ -f "$new" ] || { echo "FATAL: no rebuilt ${stock##*/} for $so" >&2; exit 1; }; \
+        [ "$(soname "$new")" = "$so" ] || { echo "FATAL: ${new##*/} has SONAME $(soname "$new"), expected $so" >&2; exit 1; }; \
+        cp "$new" "$stock"; \
+    done; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    for so in librocblas.so.5 librocsolver.so.0 librocsparse.so.1; do \
+        resolved=$(readlink -f "$lib/$so"); \
+        cmp "$resolved" "/tmp/rebuilt-math/lib/${resolved##*/}" || { echo "FATAL: $lib/$so resolves to $resolved, not the rebuilt file" >&2; exit 1; }; \
+        twins=$(find / -xdev -type f -name "${so%%.so*}.so*" ! -path "$resolved" ! -path '/tmp/rebuilt-math/*' 2>/dev/null); \
+        [ -z "$twins" ] || { echo "FATAL: other files of the $so family: $twins" >&2; exit 1; }; \
+        ldconfig -p | grep -q -F "$so (libc6,x86-64) => $lib/$so" || { echo "FATAL: no ldconfig entry $so in $lib" >&2; exit 1; }; \
+        objcopy -O binary --only-section=.hip_fatbin "$resolved" /tmp/fatbin.bin; \
+        grep -a -q 'amdgcn-amd-amdhsa--gfx803' /tmp/fatbin.bin || { echo "FATAL: $resolved has no gfx803 code object" >&2; exit 1; }; \
+    done; \
+    [ -f "$lib/rocblas/library/gfx803/TensileLibrary_lazy_gfx803.dat" ] \
+        || { echo "FATAL: no gfx803 Tensile library in $lib/rocblas/library/gfx803" >&2; exit 1; }; \
+    rm -rf /tmp/rebuilt-math /tmp/links-before /tmp/links-after /tmp/fatbin.bin
+# MIOpen replaces the stock library by name, with the same checks; the stock
+# MIOpenDriver goes as well, since its build matches the stock library. The
+# per-architecture Composable Kernel plugins (libMIOpenCKGroupedConv_gfx*)
+# stay: MIOpen loads one only for the GPU it runs on, and there is none for
+# gfx803.
+COPY --from=miopen-export / /tmp/rebuilt-miopen/
+RUN set -eu; \
+    lib=/opt/rocm/core-10.2/lib; so=libMIOpen.so.1; \
+    soname() { readelf -d "$1" | awk '/\(SONAME\)/ {gsub(/[][]/, "", $5); print $5}'; }; \
+    stock=$(readlink -f "$lib/$so"); \
+    new=/tmp/rebuilt-miopen/lib/${stock##*/}; \
+    [ -f "$new" ] || { echo "FATAL: no rebuilt ${stock##*/} for $so" >&2; exit 1; }; \
+    [ "$(soname "$new")" = "$so" ] || { echo "FATAL: ${new##*/} has SONAME $(soname "$new"), expected $so" >&2; exit 1; }; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-before; \
+    cp "$new" "$stock"; \
+    driver=$(readlink -f /opt/rocm/bin/MIOpenDriver); \
+    [ "$driver" = /opt/rocm/core-10.2/bin/MIOpenDriver ] || { echo "FATAL: MIOpenDriver resolves to $driver" >&2; exit 1; }; \
+    cp /tmp/rebuilt-miopen/bin/MIOpenDriver "$driver"; \
+    ldconfig; \
+    find "$lib" -maxdepth 1 -type l -printf '%f -> %l\n' | sort > /tmp/links-after; \
+    if ! diff /tmp/links-before /tmp/links-after; then echo "FATAL: ldconfig moved links in $lib" >&2; exit 1; fi; \
+    resolved=$(readlink -f "$lib/$so"); \
+    cmp "$resolved" "$new" || { echo "FATAL: $lib/$so resolves to $resolved, not the rebuilt file" >&2; exit 1; }; \
+    twins=$(find / -xdev -type f -name 'libMIOpen.so*' ! -path "$resolved" ! -path '/tmp/rebuilt-miopen/*' 2>/dev/null); \
+    [ -z "$twins" ] || { echo "FATAL: other files of the $so family: $twins" >&2; exit 1; }; \
+    n=$(find / -xdev -type f -name 'MIOpenDriver' ! -path '/tmp/rebuilt-miopen/*' ! -path '/var/lib/dpkg/alternatives/*' 2>/dev/null | wc -l); \
+    [ "$n" -eq 1 ] || { echo "FATAL: $n MIOpenDriver files in the image" >&2; exit 1; }; \
+    ldconfig -p | grep -q -F "$so (libc6,x86-64) => $lib/$so" || { echo "FATAL: no ldconfig entry $so in $lib" >&2; exit 1; }; \
+    for f in "$resolved" "$driver"; do \
+        missing=$(ldd "$f" | grep 'not found' || true); \
+        [ -z "$missing" ] || { echo "FATAL: $f: $missing" >&2; exit 1; }; \
+    done; \
+    loaded=$(ldd "$driver" | awk -v so="$so" '$1 == so {print $3}'); \
+    [ "$(readlink -f "$loaded")" = "$resolved" ] || { echo "FATAL: MIOpenDriver loads '$loaded', not $resolved" >&2; exit 1; }; \
+    for marker in miopenWinogradF2x3XformIn REDUCE_PROD_WRONG_IDENTITY_PATCH BN_SPATIAL_VARIANT1_UNALIGNED_HW; do \
+        grep -a -q -F "$marker" "$resolved" || { echo "FATAL: $resolved lacks $marker" >&2; exit 1; }; \
+    done; \
+    rm -rf /tmp/rebuilt-miopen /tmp/links-before /tmp/links-after
+# PyTorch, torchvision and torchaudio in a Python 3.12 virtual environment, the
+# interpreter copied from the build stage. PyTorch's CPU side links OpenBLAS
+# and LLVM's OpenMP runtime. Exactly one torch may exist in the image, its HIP
+# library must carry a gfx803 code object, and every library it needs must
+# resolve to the files above.
+RUN apt-get update && apt-get install -y --no-install-recommends libopenblas0 libomp5 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=pytorch-builder /opt/python /opt/python
+COPY --from=pytorch-export / /tmp/wheels/
+ARG PYTHON_VERSION=3.12.16
 ENV VIRTUAL_ENV=/opt/venv
-RUN python3 -m venv $VIRTUAL_ENV
-
-COPY --from=ort-export /onnxruntime/dist/*.whl /tmp/ort/
-COPY --from=pytorch-export /wheels/*.whl /tmp/torch/
-RUN "$VIRTUAL_ENV/bin/pip" install --no-cache-dir numpy /tmp/ort/*.whl /tmp/torch/*.whl \
-    && rm -rf /tmp/ort /tmp/torch \
-    && "$VIRTUAL_ENV/bin/python3" -c "import onnxruntime as ort; p=ort.get_available_providers(); print('ORT providers:', p); assert 'MIGraphXExecutionProvider' in p" \
-    && "$VIRTUAL_ENV/bin/python3" -c "import torch; print('torch', torch.__version__, 'HIP built:', torch.version.hip)" \
-    && "$VIRTUAL_ENV/bin/python3" -c "import torchvision; print('torchvision', torchvision.__version__)" \
-    && "$VIRTUAL_ENV/bin/python3" -c "import torchaudio; print('torchaudio', torchaudio.__version__)" \
-    && "$VIRTUAL_ENV/bin/python3" -c "import migraphx; print('migraphx python module OK')"
-
-# verify.py builds its MIGraphX test model with onnx, sd-scripts' WD14 tagger
-# reads its model's batch size with it, and most code that feeds ONNX Runtime
-# needs it.
-RUN "$VIRTUAL_ENV/bin/pip" install --no-cache-dir onnx==1.23.1 ml_dtypes==0.6.0
-
-# This image is a drop-in base for downstream Dockerfiles -- any of them can
-# `pip install`/`uv pip install` something that pulls in torch, torchvision,
-# torchaudio or onnxruntime as a transitive dependency (e.g. faster-whisper
-# via ctranslate2's onnxruntime dependency), and pip will silently swap this
-# image's MIGraphX-EP/gfx803 build for a generic PyPI wheel with neither --
-# no error, no warning. Pinning the exact already-installed version turns
-# that from a silent swap into a loud resolution failure: pip/uv can't
-# satisfy the pin from any index, only by reusing what's already installed.
-# Both env vars are set because pip reads PIP_CONSTRAINT and uv reads
-# UV_CONSTRAINT -- neither honors the other's.
-RUN "$VIRTUAL_ENV/bin/pip" list --format=freeze | grep -E '^(torch|torchvision|torchaudio|onnxruntime)==' > /opt/pip-constraints.txt \
-    && cat /opt/pip-constraints.txt
-ENV PIP_CONSTRAINT=/opt/pip-constraints.txt
-ENV UV_CONSTRAINT=/opt/pip-constraints.txt
-
-ENV PATH="$VIRTUAL_ENV/bin:${PATH}"
-
-# Python-level gfx803 workarounds (accelerate and torch.distributed on a build
-# without distributed support),
-# loaded into every Python process through sitecustomize; PYTHONPATH above puts
-# /opt/rocm/lib on the path. Each module's header says what it works around.
-COPY runtime/python/ /opt/rocm/lib/
-
-# clang-19 and libamd_comgr with the gfx8 code generation fixes: hipcc in images built on this one, and every kernel
-# that hipRTC, MIOpen and MIGraphX compile at run time. The other libraries built in the stages above keep AMD's
-# compiler; rocBLAS's and rocSOLVER's gfx803 code compiled with both differs only in M0 set-up that does not change
-# their results and in dynamic LDS offsets their accesses do not need. Late in the stage, with the shim, so a
-# compiler change rebuilds only these layers. The check
-# compiles through the installed libamd_comgr and needs no GPU.
-COPY --from=llvm-export /clang-19 /opt/rocm/lib/llvm/bin/clang-19
-COPY --from=llvm-export /libamd_comgr.so.3.0.60404 /opt/rocm/lib/
-COPY patches/llvm/check-comgr.sh /tmp/check-comgr.sh
-RUN sh /tmp/check-comgr.sh && rm /tmp/check-comgr.sh
-
-# rocBLAS/Tensile's fp32 GEMMs return wrong results on gfx803 (see
-# patches/sgemm-shim-batched/gfx803_sgemm.h); the shim runs the standard-algo
-# fp32 GEMMs, plain and strided-batched, on a replacement kernel instead. Set
-# for the whole image so every service built on it inherits it.
-# GFX803_SGEMM_SHIM_DISABLE=1 at runtime passes every call to stock rocBLAS
-# for A/B testing. Last in the stage, so the build steps above run without it
-# and a shim change rebuilds only these two layers.
-COPY --from=sgemm-shim-builder /out/libgfx803_sgemm_shim_batched.so /opt/rocm/lib/
-ENV LD_PRELOAD=/opt/rocm/lib/libgfx803_sgemm_shim_batched.so
+RUN set -eu; \
+    /opt/python/cpython-${PYTHON_VERSION}-linux-x86_64-gnu/bin/python3.12 -m venv /opt/venv; \
+    /opt/venv/bin/pip install --no-cache-dir /tmp/wheels/*.whl numpy==2.5.4; \
+    rm -rf /tmp/wheels; \
+    n=$(find / -xdev -path '*/site-packages/torch/__init__.py' 2>/dev/null | wc -l); \
+    [ "$n" -eq 1 ] || { echo "FATAL: $n torch packages in the image" >&2; exit 1; }; \
+    tl=/opt/venv/lib/python3.12/site-packages/torch/lib; \
+    objcopy -O binary --only-section=.hip_fatbin $tl/libtorch_hip.so /tmp/fatbin.bin; \
+    targets=$(/opt/rocm/core-10.2/lib/llvm/bin/clang-offload-bundler --list --type=o --input=/tmp/fatbin.bin | grep '^hip-' | sort -u | tr '\n' ' '); \
+    rm -f /tmp/fatbin.bin; \
+    [ "$targets" = "hip-amdgcn-amd-amdhsa--gfx803 " ] || { echo "FATAL: libtorch_hip.so has device code for '$targets', expected gfx803 only" >&2; exit 1; }; \
+    for f in $tl/libtorch_hip.so $tl/libc10_hip.so; do \
+        missing=$(ldd "$f" | grep 'not found' || true); \
+        [ -z "$missing" ] || { echo "FATAL: $f: $missing" >&2; exit 1; }; \
+        for so in librocblas.so.5 libMIOpen.so.1 libamdhip64.so.7; do \
+            loaded=$(ldd "$f" | awk -v so="$so" '$1 == so {print $3}'); \
+            [ -z "$loaded" ] || [ "$(readlink -f "$loaded")" = "$(readlink -f /opt/rocm/core-10.2/lib/$so)" ] \
+                || { echo "FATAL: $f loads $so from $loaded" >&2; exit 1; }; \
+        done; \
+    done; \
+    /opt/venv/bin/python -c "import torch, torchvision, torchaudio; assert torch.version.hip; print('torch', torch.__version__, 'HIP', torch.version.hip, 'torchvision', torchvision.__version__, 'torchaudio', torchaudio.__version__)"; \
+    /opt/venv/bin/pip list --format=freeze | grep -E '^(torch|torchvision|torchaudio)==' > /opt/pip-constraints.txt; \
+    [ "$(wc -l < /opt/pip-constraints.txt)" -eq 3 ] || { echo "FATAL: constraints: $(cat /opt/pip-constraints.txt)" >&2; exit 1; }
+# A package that depends on torch would otherwise let pip or uv replace this
+# build with a generic wheel without gfx803 code, silently; pinning the
+# installed versions turns that into a resolution error. pip reads
+# PIP_CONSTRAINT, uv UV_CONSTRAINT.
+ENV PIP_CONSTRAINT=/opt/pip-constraints.txt UV_CONSTRAINT=/opt/pip-constraints.txt
+ENV PATH=/opt/venv/bin:$PATH
+# PyTorch keeps archs outside hipBLASLt's list on rocBLAS by itself; the
+# variable makes rocBLAS the default BLAS backend explicitly.
+ENV TORCH_BLAS_PREFER_HIPBLASLT=0
+# After every build step above, so that none of them runs with it.
+COPY --from=shim-builder /shim-out/ /opt/rocm/core-10.2/lib/
+ENV LD_PRELOAD=/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so
+# This PyTorch has no torch.distributed backend, and accelerate, which
+# sd-scripts trains through, still calls into it in a single-process run;
+# runtime/python/ holds the start-up modules that answer those calls, each
+# explained in its own header. sitecustomize imports them in every Python
+# process.
+COPY runtime/python/ /opt/gfx803/python/
+ENV PYTHONPATH=/opt/gfx803/python
+# PyTorch extensions built on this image (pip packages with a HIP extension,
+# torch.utils.cpp_extension at run time) take their offload targets from this
+# variable, and without it from the cards visible to the build: in a docker
+# build there is none, and hipcc then compiles for its own default target,
+# which is not gfx803. The build gives no error, and the kernels fail only at
+# launch on the card.
+ENV PYTORCH_ROCM_ARCH=gfx803
+COPY runtime/check-image.sh /opt/gfx803/
+COPY patches/llvm/check-codegen-10.2.sh patches/llvm/check-codegen-10.2-remat.ll patches/llvm/check-codegen-10.2-fattn.ll patches/llvm/check-comgr-10.2.sh /opt/gfx803/checks/
+RUN /opt/gfx803/check-image.sh

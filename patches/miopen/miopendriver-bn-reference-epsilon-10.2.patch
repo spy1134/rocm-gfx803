@@ -1,0 +1,159 @@
+MIOpen 3.6.2 (rocm-libraries 8faffed0, projects/miopen): MIOpenDriver's
+host reference for batch-norm backward adds epsilon to the variance when it
+recomputes the statistics.
+
+WHY
+---
+MIOpenDriver bnorm -b 1 -V 1 -s 0 checks the GPU's batch-norm backward with
+recomputed statistics (no saved mean and inverse variance) against a host
+reference, batchNormSpatialHostBwdTrain and batchNormPerActHostBwdTrain in
+test/fusionHost.hpp. The GPU computes the inverse variance as
+1 / sqrt(variance + epsilon), with the driver's epsilon of 1e-3; the host
+reference computes 1 / sqrt(variance) when it has no saved statistics. Every
+-s 0 run therefore differs by about epsilon / 2 relative, on any GPU and any
+shape: dx and dscale at 4.6e-4 to 7.8e-4 against a tolerance of 1e-4, and the
+driver reports "verification FAILED" for a correct result. With saved
+statistics (-s 1) the reference takes the saved values and is right.
+
+WHAT
+----
+Both host functions take the epsilon and add it to the recomputed variance.
+MIOpenDriver passes its EPSILON; the gtest callers (test/gtest/
+test_operations.hpp) pass the test's epsilon, and they always pass saved
+statistics, where it is not used. MIOpen's library is not changed.
+
+Verified on an RX 590 (gfx803) with tools/a5-miopen/bn_drv.sh (the 30
+commands of tools/correctness-suite/miopen/bn_bwd_driver_cmds.txt), against
+MIOpen built from this tree in rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
+
+  without this patch : all 15 -s 0 commands fail, including H*W of 32x32,
+                       64x64 and 128x128 (dx 4.6e-4 to 5.6e-4); the 15 -s 1
+                       pass
+  with this patch    : 30 of 30 pass; -s 0 dx and dscale errors 1e-8 to
+                       1.4e-7
+
+The gtest files are not built by this repository; their two call sites were
+changed by hand and not compiled.
+
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+bn_drv.sh passes 30 of 30.
+
+diff --git a/driver/bn_driver.hpp b/driver/bn_driver.hpp
+index f76f161..c676a97 100644
+--- a/driver/bn_driver.hpp
++++ b/driver/bn_driver.hpp
+@@ -2000,7 +2000,8 @@ int BatchNormDriver<TInput, Tref, TAcc, TScaleBias, TOut>::RunBackwardCPU()
+                                         dScale_ref,
+                                         dBias_ref,
+                                         savedMean.GetTensor(),
+-                                        savedInvVar.GetTensor());
++                                        savedInvVar.GetTensor(),
++                                        EPSILON);
+         }
+         else
+         {
+@@ -2012,7 +2013,8 @@ int BatchNormDriver<TInput, Tref, TAcc, TScaleBias, TOut>::RunBackwardCPU()
+                                         dScale_ref,
+                                         dBias_ref,
+                                         empty_tensor,
+-                                        empty_tensor);
++                                        empty_tensor,
++                                        EPSILON);
+         }
+     }
+     else if(bn_mode == miopenBNSpatial)
+@@ -2031,7 +2033,8 @@ int BatchNormDriver<TInput, Tref, TAcc, TScaleBias, TOut>::RunBackwardCPU()
+                                          savedInvVar.GetTensor(),
+                                          activ_mode,
+                                          inflags.GetValueDouble("activ_beta"),
+-                                         inflags.GetValueDouble("activ_alpha"));
++                                         inflags.GetValueDouble("activ_alpha"),
++                                         EPSILON);
+         }
+         else
+         {
+@@ -2047,7 +2050,8 @@ int BatchNormDriver<TInput, Tref, TAcc, TScaleBias, TOut>::RunBackwardCPU()
+                                          empty_tensor,
+                                          activ_mode,
+                                          inflags.GetValueDouble("activ_beta"),
+-                                         inflags.GetValueDouble("activ_alpha"));
++                                         inflags.GetValueDouble("activ_alpha"),
++                                         EPSILON);
+         }
+     }
+     else
+diff --git a/test/fusionHost.hpp b/test/fusionHost.hpp
+index 7b33b54..516937f 100644
+--- a/test/fusionHost.hpp
++++ b/test/fusionHost.hpp
+@@ -308,7 +308,8 @@ void batchNormSpatialHostBwdTrain(const tensor<XDataType>& x_input,
+                                   const tensor<AccDataType>& savedInvVar,
+                                   miopenActivationMode_t activ_mode,
+                                   double activ_beta,
+-                                  double activ_alpha)
++                                  double activ_alpha,
++                                  double epsilon)
+ {
+     double activ_gamma = 0.;
+     int height, width, n_batch, channels;
+@@ -349,7 +350,7 @@ void batchNormSpatialHostBwdTrain(const tensor<XDataType>& x_input,
+                 variance_accum /= nhw;
+                 variance_accum += (-mean_accum * mean_accum);
+                 mean   = mean_accum;
+-                invVar = 1.0 / sqrt(variance_accum);
++                invVar = 1.0 / sqrt(variance_accum + epsilon);
+             }
+             for(int row = 0; row < height; row++)
+             { // via rows
+@@ -417,7 +418,7 @@ void batchNormSpatialHostBwdTrain(const tensor<XDataType>& x_input,
+             mean_accum /= nhw;
+             variance_accum /= nhw;
+             variance_accum += (-mean_accum * mean_accum);
+-            inv_Var = 1.0 / sqrt(variance_accum);
++            inv_Var = 1.0 / sqrt(variance_accum + epsilon);
+ 
+             mean   = mean_accum;
+             invVar = inv_Var;
+@@ -650,7 +651,8 @@ void batchNormPerActHostBwdTrain(const tensor<XDataType>& x_input,
+                                  tensor<RefDataType>& dscale,
+                                  tensor<RefDataType>& dbias,
+                                  const tensor<AccDataType>& savedMean,
+-                                 const tensor<AccDataType>& savedInvVar)
++                                 const tensor<AccDataType>& savedInvVar,
++                                 double epsilon)
+ {
+ 
+     int height, width, n_batch, channels;
+@@ -700,7 +702,7 @@ void batchNormPerActHostBwdTrain(const tensor<XDataType>& x_input,
+                     variance_accum += (-mean_accum * mean_accum);
+ 
+                     mean       = mean_accum;
+-                    elemInvVar = 1.0 / sqrt(variance_accum);
++                    elemInvVar = 1.0 / sqrt(variance_accum + epsilon);
+                 }
+ 
+                 for(int bidx = 0; bidx < n_batch; bidx++)
+diff --git a/test/gtest/test_operations.hpp b/test/gtest/test_operations.hpp
+index 8354d5a..80130ea 100644
+--- a/test/gtest/test_operations.hpp
++++ b/test/gtest/test_operations.hpp
+@@ -108,7 +108,8 @@ void ComputeCPUBNBwd(DLModule& dl_module)
+                                      dl_module.savedInvVar,
+                                      dl_module.activ_mode,
+                                      dl_module.activ_beta,
+-                                     dl_module.activ_alpha);
++                                     dl_module.activ_alpha,
++                                     dl_module.epsilon);
+     }
+     else if(dl_module.bn_mode == miopenBNPerActivation)
+     {
+@@ -119,7 +120,8 @@ void ComputeCPUBNBwd(DLModule& dl_module)
+                                     dl_module.dScale_ref,
+                                     dl_module.dBias_ref,
+                                     dl_module.savedMean,
+-                                    dl_module.savedInvVar);
++                                    dl_module.savedInvVar,
++                                    dl_module.epsilon);
+     }
+     else
+     {

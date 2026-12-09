@@ -16,6 +16,12 @@ the performance work, and `docs/KERNEL_BUGS.md` the earlier investigations from
 Schaka/rocm-gfx803, which this project started from. Work on another ROCm
 version goes on its own branch.
 
+This branch, `rocm10.2`, moves the stack to ROCm 10.2. Until that move is
+finished, `migration/ROADMAP.md` is the plan and the status record: read it
+before any work here, do one phase at a time, and stop at each gate. The
+images, pins and results that `README.md` and `docs/` describe are still
+those of the 6.4.4 stack on `main`.
+
 ## Standing philosophy
 
 ### Build locally. Push only on the user's word.

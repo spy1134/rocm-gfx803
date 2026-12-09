@@ -140,7 +140,13 @@ static bool run_one(int N, int C, int H, int W, bool saved)
 
     bool ok = true;
     printf("N=%d C=%d H=%d W=%d (HW%%4=%d) saved=%d\n", N, C, H, W, HW % 4, (int)saved);
-    if(es != miopenStatusSuccess)
+    if(es == miopenStatusBadParm && (size_t)N * HW == 1)
+    {
+        // Training batch norm over a single value per channel has no defined
+        // variance; MIOpen rejects it with miopenStatusBadParm, as PyTorch does.
+        printf("    rejected (N*H*W == 1), as expected\n");
+    }
+    else if(es != miopenStatusSuccess)
     {
         printf("    EXEC FAILED status=%d\n", (int)es);
         ok = false;

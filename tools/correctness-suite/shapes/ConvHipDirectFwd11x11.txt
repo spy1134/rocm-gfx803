@@ -1,0 +1,5 @@
+# ConvHipDirectFwd11x11 (ConvOclDirectFwd11x11 before MIOpen 3.5): excludes gfx8 in
+# IsApplicable, so every shape here reports SKIP on gfx803.
+3 224 224 64 11 11 1 4 0
+3 227 227 96 11 11 1 4 2
+16 224 224 32 11 11 1 4 5

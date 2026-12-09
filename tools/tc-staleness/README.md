@@ -17,7 +17,8 @@ load path (flat, scalar, buffer loads with bit 27 clear and set) and one column 
 kernel-entry invalidate, counting stale reads of a recycled buffer. With the fix
 off, only the buffer loads with bit 27 clear read stale data. `probe_rocblas.py` is
 the probe that fails without the fix through a real library: about 500 small rocBLAS calls that each allocate, copy in,
-compute, copy out and free, stopping at case 225 when the L1 is stale (and
+compute, copy out and free, stopping at the first wrong case when the L1 is stale (case 225 with
+ROCm 6.4.4's rocBLAS, case 61 with the ROCm 10.2 build) and
 passing all 511 with `NOFREE=1`, which proves the failure needs a recycled
 address). The PyTorch-level probes below are clean on ROCm 6.4.4 with the fix off
 as well, because PyTorch's kernels load through flat instructions, so a clean
@@ -37,7 +38,7 @@ You need a gfx803 card and a HIP stack, and nothing else.
 ```sh
 hipcc --offload-arch=gfx803 -O2 loadpaths.hip -o loadpaths
 CLR_GFX8_TC_INVALIDATE=0 ./loadpaths              # stale reads in the bit-27-clear rows only
-python3 -u probe_rocblas.py --max-n 64 --reps 6   # stops at case 225 with CLR_GFX8_TC_INVALIDATE=0
+python3 -u probe_rocblas.py --max-n 64 --reps 6   # stops early with CLR_GFX8_TC_INVALIDATE=0
 NOFREE=1 python3 -u probe_rocblas.py              # control: hipFree is a no-op, passes
 python3 probe.py --trials 40                      # default shape 2x128x64x128
 python3 probe.py --shape 4 256 128                # other bmm shapes
@@ -86,6 +87,8 @@ loadpaths      (on)  -> 0 in every cell
 probe_rocblas  (off) -> WRONG at case 225 (sgemm_strided_batched m=n=k=8 b=4, rel err 0.94)
 probe_rocblas  (on)  -> 511/511
 probe_rocblas  NOFREE=1, off -> 511/511
+probe_rocblas  ROCm 10.2 build (rocBLAS 5.8): (off) -> WRONG at case 61 (sscal n=3, rel err 1.9);
+                        (on) -> 511/511; NOFREE=1, off -> 511/511
 probe.py, soak.py, conbrace3.py, ms3.py, graphprobe.py
                      -> clean with the knob on and with it off (631 soak checks,
                         40 probe trials, 240 conbrace3/ms3 checks, 300 graph checks)

@@ -1,0 +1,59 @@
+MIOpen 3.6.2 (rocm-libraries 8faffed0, projects/miopen): the product
+reduction starts from 1, not 0.
+
+WHY
+---
+miopenReduceCalculationForward with MIOPEN_REDUCE_CALCULATION_PROD returns
+all zeros for every input. src/kernels/MIOpenReduceCalculation.cpp implements
+Sum and Prod with one kernel template; both kernels
+(CalculationFwdContiguous and CalculationParallelFwdContiguous, the second for
+long reductions split across threads) seed the accumulator with 0 and then
+apply the op, so a product never leaves 0. The kernels are the same as in
+MIOpen 3.4 (ROCm 6.4.4). The bug is in architecture-independent source and
+shows on every GPU.
+
+WHAT
+----
+Seed the accumulator with the op's identity element, 1 for Prod and 0 for
+Sum, in both kernels. op is a template parameter, so the choice is made at
+compile time.
+
+Verified on an RX 590 (gfx803) with tools/correctness-suite/reduce_sweep
+(Sum and Prod over the middle axis of a 3-D tensor, reduced length 1 to 1000,
+against a float64 host reference), MIOpen built from this tree with the
+image's compiler and bind-mounted into rocm-gfx803:rocm10.2-a4
+(cfe615bbad16):
+
+  without this patch : all 8 Prod cases return 0 (cosine 0); Sum right
+  with this patch    : 16 of 16 right
+
+In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+reduce_sweep is right on 16 of 16.
+
+diff --git a/src/kernels/MIOpenReduceCalculation.cpp b/src/kernels/MIOpenReduceCalculation.cpp
+index 88a2625..4d746f5 100644
+--- a/src/kernels/MIOpenReduceCalculation.cpp
++++ b/src/kernels/MIOpenReduceCalculation.cpp
+@@ -54,7 +54,10 @@ __device__ void calculationparallelfwdcontiguous(const TI* __restrict__ x,
+ 
+     uint64_t parallel_id = slice_local_id / inner_size;
+ 
+-    FLOAT_ACCUM calculation = static_cast<FLOAT_ACCUM>(0);
++    // REDUCE_PROD_WRONG_IDENTITY_PATCH: start from the op's identity element;
++    // a product seeded with 0 stays 0.
++    FLOAT_ACCUM calculation =
++        static_cast<FLOAT_ACCUM>(op == ReduceCalculationOp_t::Prod ? 1 : 0);
+     for(uint64_t k = parallel_id; k < reduce_size; k += parallelism_size)
+     {
+         FLOAT_ACCUM val = CVT_FLOAT2ACCUM(x[input_idx]);
+@@ -96,7 +99,9 @@ __device__ void calculationfwdcontiguous(const TI* __restrict__ x,
+ 
+     uint64_t input_idx = (gid / inner_size) * inner_size * reduce_size + gid % inner_size;
+ 
+-    FLOAT_ACCUM calculation = static_cast<FLOAT_ACCUM>(0);
++    // REDUCE_PROD_WRONG_IDENTITY_PATCH: the op's identity element, as above.
++    FLOAT_ACCUM calculation =
++        static_cast<FLOAT_ACCUM>(op == ReduceCalculationOp_t::Prod ? 1 : 0);
+     for(uint64_t k = 0; k < reduce_size; ++k)
+     {
+         FLOAT_ACCUM val = CVT_FLOAT2ACCUM(x[input_idx]);

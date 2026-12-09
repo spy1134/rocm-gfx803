@@ -53,8 +53,10 @@ inline double cos_sim(const std::vector<float>& a, const std::vector<float>& b)
     // reduction over many sub-1 values easily lands at 1e-20ish): 1e-12
     // dwarfs denom in that regime and crushes a correct near-1.0 cosine down
     // to ~0, misreported as WRONG. Only guard the actual 0/0 case.
-    if(denom == 0.0)
+    if(na == 0.0 && nb == 0.0)
         return 1.0; // both vectors exactly zero -- legitimate match
+    if(denom == 0.0)
+        return 0.0; // one vector all zeros and the other not: no match
     return dot / denom;
 }
 

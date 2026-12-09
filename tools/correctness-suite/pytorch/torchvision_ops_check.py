@@ -12,7 +12,8 @@ def chk(name, f, tol=1e-4):
     except Exception as e:
         print("ERROR", name, str(e).splitlines()[0][:100]); bad += 1; return
     errs = [float((x.cpu().double() - y.double()).abs().max()) for x, y in zip(a, b)]
-    ok = max(errs) <= tol
+    # all(), not max(): max() skips a NaN that is not the first error, and NaN <= tol is False.
+    ok = all(e <= tol for e in errs)
     bad += not ok
     print("ok   " if ok else "WRONG", name, " ".join(f"{e:.2e}" for e in errs))
 def mk(shape, d, rg=False):
