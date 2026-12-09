@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): patch 118's
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): patch 118's
 grouped fp32 GEMM also takes MoE experts in Q5_0 and Q8_0, which Gemma 4
 26B-A4B uses for its down projections.
 gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4), as 118.
@@ -88,8 +88,15 @@ plain-text stream (6 chunks of 2048 tokens, every patch of this set): KLD
 0.011192 +- 0.0010 for the build without this set (B2's patches only, where
 mmq rounds the activations to 8 bits as the CPU does).
 
+b12973
+------
+The diff carries over unchanged on top of 118. On b12973 Gemma 4's
+down experts (Q8_0 and Q5_0) carry per-expert weight scales; the
+dispatcher applies them after this GEMM, as for 118's types.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
-index 404db0300..3c2df0727 100644
 --- a/ggml/src/ggml-cuda/mmid-f32.cuh
 +++ b/ggml/src/ggml-cuda/mmid-f32.cuh
 @@ -1,6 +1,6 @@
