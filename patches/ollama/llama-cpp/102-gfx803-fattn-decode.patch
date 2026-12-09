@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a gfx803 kernel
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): a gfx803 kernel
 for token generation with a q8_0 KV cache and grouped-query attention.
 
 WHY
@@ -115,12 +115,31 @@ The same kernel without its own reductions (ggml's warp_reduce_* on the
 *_sync shuffles) spills and takes 1112 us at the Qwen3 shape and 8192 keys,
 4x the vec kernel.
 
+b12973
+------
+b12973 changed the flash-attention kernel interface: Q arrives as float2
+with strides in float2 units, the mask as half with strides in halves, the
+sinks as float, K/V strides in units of the type launch_fattn is given (char
+here, so the byte strides stay), and every kernel takes the indexed-bias
+descriptor (fattn_bias_indexed). The kernel takes these parameters; its
+arithmetic is unchanged.
+
+b12973 also adds an attention bias to FLASH_ATTN_EXT (src[6], src[7]). An
+indexed bias at head size 64 or 128 reaches the TILE and VEC cases this
+kernel hooks into, and the kernel does not add a bias, so the host check
+declines any bias and upstream's vec or tile kernel, which implements it,
+runs. K/V read through kv_rows (src[5]) stays declined; b12973 runs kv_rows
+flash attention on NVIDIA only. The kernel reads every key under the mask,
+so the n_kv_max hint of sparse attention (op param 4) needs nothing here.
+b12973's own kernels return zero for a fully masked row (fattn_normalize);
+this kernel's guard gives the same result.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 new file mode 100644
-index 000000000..b0d02b929
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,367 @@
 +#include "common.cuh"
 +#include "fattn-common.cuh"
 +
@@ -174,15 +193,15 @@ index 000000000..b0d02b929
 +template <int D, int ncols2> // D == head size, ncols2 == query heads per block
 +__launch_bounds__(fattn_gcn4_nwarps*fattn_gcn4_warp_size, 1)
 +static __global__ void flash_attn_gcn4_decode_q8_0(
-+        const char * Q_ptr,
-+        const char * K_ptr,
-+        const char * V_ptr,
-+        const char * mask_ptr,
-+        const char * sinks_ptr,
-+        const int  * KV_max_ptr,
-+        const int  * KV_rows_ptr,
-+        float      * dst_ptr,
-+        float2     * dst_meta_ptr,
++        const float2 * Q_ptr,
++        const char   * K_ptr,
++        const char   * V_ptr,
++        const half   * mask_ptr,
++        const float  * sinks_ptr,
++        const int    * KV_max_ptr,
++        const int    * KV_rows_ptr,
++        float        * dst_ptr,
++        float2       * dst_meta_ptr,
 +        const float scale,
 +        const float max_bias,
 +        const float m0,
@@ -190,12 +209,13 @@ index 000000000..b0d02b929
 +        const uint32_t n_head_log2,
 +        const float logit_softcap,
 +        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
++                            const int32_t s01,  const int32_t s02,  const int32_t s03,
 +        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
++                            const int32_t s11,  const int32_t s12,  const int64_t s13,
++                            const int32_t s21,  const int32_t s22,  const int64_t s23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
++                            const int32_t s31,  const int64_t s32,  const int64_t s33,
++        const fattn_bias_indexed bias) {
 +    ggml_cuda_pdl_lc();
 +#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +    constexpr int nblocks_row = D/QK8_0;                // q8_0 blocks per K/V row
@@ -214,9 +234,9 @@ index 000000000..b0d02b929
 +    const int head0        = head_KV*gqa_ratio + (zt - head_KV*ntiles_z_gqa)*ncols2;
 +    const int nheads       = min(ncols2, (head_KV + 1)*gqa_ratio - head0);
 +
-+    const char * K     = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-+    const char * V     = V_ptr + nb23*sequence + int64_t(nb22)*head_KV;
-+    const half * maskh = (const half *) (mask_ptr + nb33*(sequence % ne33));
++    const char * K     = K_ptr + s13*sequence + int64_t(s12)*head_KV;
++    const char * V     = V_ptr + s23*sequence + int64_t(s22)*head_KV;
++    const half * maskh = mask_ptr + s33*(sequence % ne33);
 +
 +    __shared__ float Q_s[ncols2][D];
 +    __shared__ float KQ_max_s[fattn_gcn4_nwarps][ncols2];
@@ -226,7 +246,7 @@ index 000000000..b0d02b929
 +    ggml_cuda_pdl_sync();
 +    for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols2*D; i += fattn_gcn4_rows) {
 +        const int c = i / D;
-+        const float * Q_c = (const float *) (Q_ptr + nb03*sequence + int64_t(nb02)*(head0 + c));
++        const float * Q_c = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*(head0 + c));
 +        Q_s[c][i % D] = c < nheads ? scale*Q_c[i % D] : 0.0f;
 +    }
 +    __syncthreads();
@@ -270,7 +290,7 @@ index 000000000..b0d02b929
 +        // 4-byte aligned and loads as 17 whole dwords: the first block's scale is the low
 +        // half of dword 0 and its quants start at byte 2, the second block's scale is the
 +        // high half of dword 8 and its quants are dwords 9-16.
-+        const int * K_row = (const int *) (K + int64_t(k)*nb11);
++        const int * K_row = (const int *) (K + int64_t(k)*s11);
 +#pragma unroll
 +        for (int ib = 0; ib < nblocks_row; ib += 2) {
 +            int w[17];
@@ -321,7 +341,7 @@ index 000000000..b0d02b929
 +
 +#pragma unroll 4
 +        for (int r = 0; r < fattn_gcn4_warp_size; ++r) {
-+            const block_q8_0 * V_r = (const block_q8_0 *) (V + int64_t(k0 + r)*nb21) + ib_V;
++            const block_q8_0 * V_r = (const block_q8_0 *) (V + int64_t(k0 + r)*s21) + ib_V;
 +            const float d = __half2float(V_r->d);
 +            int8_t qs[dims_lane];
 +            if constexpr (dims_lane == 1) {
@@ -398,7 +418,7 @@ index 000000000..b0d02b929
 +        float KQ_sum_c = KQ_sum_s[c];
 +        float val      = VKQ_s[c][i % D];
 +        if (sinks_ptr && blockIdx.y == 0) {
-+            const float sink        = ((const float *) sinks_ptr)[head0 + c];
++            const float sink        = sinks_ptr[head0 + c];
 +            const float KQ_max_new  = fmaxf(KQ_max_c, sink);
 +            const float KQ_max_scale = expf(KQ_max_c - KQ_max_new);
 +            KQ_max_c = KQ_max_new;
@@ -416,19 +436,19 @@ index 000000000..b0d02b929
 +    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
-+              nb01, nb02, nb03,
++              s01, s02, s03,
 +        ne10, ne11, ne12, ne13,
-+              nb11, nb12, nb13,
-+              nb21, nb22, nb23,
++              s11, s12, s13,
++              s21, s22, s23,
 +              ne31, ne32, ne33,
-+              nb31, nb32, nb33);
++              s31, s32, s33, bias);
 +    NO_DEVICE_CODE;
 +#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +}
 +
 +template <int D, int ncols2>
 +static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    launch_fattn<D, 1, ncols2>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2>, fattn_gcn4_nwarps, 0,
++    launch_fattn<D, 1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2>, fattn_gcn4_nwarps, 0,
 +        fattn_gcn4_rows, false, false, false, false, fattn_gcn4_warp_size);
 +}
 +
@@ -468,7 +488,7 @@ index 000000000..b0d02b929
 +
 +    // A block serves several query heads with one mask row, and K/V rows are read in order.
 +    const int gqa_ratio = Q->ne[2] / K->ne[2];
-+    if (Q->ne[1] != 1 || gqa_ratio < 2 || !mask || mask->ne[2] != 1 || dst->src[5] ||
++    if (Q->ne[1] != 1 || gqa_ratio < 2 || !mask || mask->ne[2] != 1 || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) ||
 +            max_bias != 0.0f || logit_softcap != 0.0f) {
 +        return false;
 +    }
@@ -488,7 +508,6 @@ index 000000000..b0d02b929
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index b37065c31..4403f1359 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -3,6 +3,7 @@
@@ -499,7 +518,7 @@ index b37065c31..4403f1359 100644
  #include "fattn.cuh"
  
  #if !defined(GGML_USE_MUSA)
-@@ -831,7 +832,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -928,7 +929,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              ggml_cuda_flash_attn_ext_tile(ctx, dst);
              break;
          case BEST_FATTN_KERNEL_VEC:
