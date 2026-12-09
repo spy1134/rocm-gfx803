@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 135): the gfx803 prompt flash-attention kernels for head sizes 96, 128 and
 256 (patches 130 and 131) start their blocks with the query heads of one
 K/V head side by side, instead of every query tile of one head in a row.
@@ -86,11 +86,15 @@ On b12734, test-backend-ops perf, f16 K/V, mask, ms per call, with 130 and
 It pays at 2048-query batches (Qwen3.6 35B-A3B reads prompts in 2048-token
 batches) and costs 3-6% at the two shapes in the last rows.
 
+b12973
+------
+Carries unchanged onto the b12973 interface of patches 130 and 131.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-index 697a106..d9a37a3 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -470,10 +470,18 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
+@@ -472,10 +472,18 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
      const int ty   = (lane >> 1) & (NG - 1);
  
      const int N        = ne01.z;
@@ -110,18 +114,18 @@ index 697a106..d9a37a3 100644
 -    const int q0       = blockIdx.x*BR;
 +    const int q0       = tile_x*BR;
  
-     const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
-     const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-@@ -554,7 +562,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
+     const float * Q = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*head);
+     const char  * K = K_ptr + s13*sequence + int64_t(s12)*head_KV;
+@@ -556,7 +564,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg(
          const int row = min(q0 + wave*WR + tx + NG*i, ne31 - 1);
-         mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
+         mask_row[i] = use_mask ? maskc + int64_t(row)*s31 : nullptr;
      }
 -    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + blockIdx.x], ne11) : ne11;
 +    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + tile_x], ne11) : ne11;
      const int num_tiles = (k_end + BC - 1) / BC;
  
      if (int(blockIdx.y) < num_tiles) {
-@@ -843,10 +851,15 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
+@@ -846,10 +854,15 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
      const int ty   = lane & (NG - 1);
  
      const int N        = ne01.z;
@@ -138,11 +142,11 @@ index 697a106..d9a37a3 100644
 -    const int q0       = blockIdx.x*BR;
 +    const int q0       = tile_x*BR;
  
-     const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
-     const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-@@ -927,7 +940,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
+     const float * Q = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*head);
+     const char  * K = K_ptr + s13*sequence + int64_t(s12)*head_KV;
+@@ -930,7 +943,7 @@ static __global__ void flash_attn_gcn4_prompt_qreg16(
          const int row = min(q0 + wave*WR + tx + NR*i, ne31 - 1);
-         mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
+         mask_row[i] = use_mask ? maskc + int64_t(row)*s31 : nullptr;
      }
 -    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + blockIdx.x], ne11) : ne11;
 +    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + tile_x], ne11) : ne11;
