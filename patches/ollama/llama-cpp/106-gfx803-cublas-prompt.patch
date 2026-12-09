@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803,
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803,
 prompt batches of quantized matmuls run as fp32 GEMMs on the image's gfx803
 SGEMM, with the weights dequantized into padded rows.
 
@@ -58,7 +58,8 @@ WHAT
    dequantizer that writes rows ld floats apart: one generic kernel for
    q4_0, q4_1, q5_0, q5_1 and q8_0, and one per QK_K super-block for the
    K-quants and IQ types (nullptr when QK_K does not divide ne00).
-2. ggml_cuda_mul_mat_cublas: quantized weights on GCN4 use fp32 compute.
+2. ggml_cuda_mul_mat_cublas: quantized and scaled weight types on GCN4 use
+   fp32 compute.
 3. ggml_cuda_mul_mat_cublas_impl, fp32 on GCN4 with a single contiguous
    weight matrix: dequantize into rows of ne00 + 16 floats and give src1 a
    copy with rows of ne10 + 16 floats.
@@ -75,12 +76,29 @@ cache, without -> with the patch: Qwen3.6 35B-A3B Q4_K_M, every expert in
 system RAM (-ncmoe 99), pp512 46.1 -> 156.5 tok/s (its dense projections;
 the expert matmuls are 118's).
 
+b12973
+------
+b12973 adds quantization scales to MUL_MAT (ggml_mul_mat_ext: a weight
+scale in src[2], an input scale in src[3]) and lets ggml_cuda_mul_mat
+report whether its kernel applied the weight scale; the dispatcher
+multiplies the result by it afterwards when not. The GCN4 cuBLAS branch
+returns "not applied", so a scaled weight still gets its scale. The fp32
+compute choice of item 2 covers the scaled types (ggml_needs_scale) as
+well, and those types (F8_E4M3, NVFP4) have no padded dequantizer
+(ggml_get_to_fp32_ld_cuda returns nullptr), so item 4 never takes them and
+they keep upstream's path. The input scale changes nothing here: neither
+the CPU backend nor the CUDA backend applies it to the product. A BF16
+src1, which b12973 now passes to the matmul paths, is converted to fp32
+before the padded copy. Qwen4 35B-A3B's dense Q4_K projections take
+item 4 in prompt batches of 128 tokens and more.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
-index 601c63232..af1a63dc1 100644
 --- a/ggml/src/ggml-cuda/convert.cu
 +++ b/ggml/src/ggml-cuda/convert.cu
-@@ -673,6 +673,88 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
-     }
+@@ -710,6 +710,88 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+     return nullptr;
  }
  
 +template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
@@ -169,7 +187,6 @@ index 601c63232..af1a63dc1 100644
      switch (type) {
          case GGML_TYPE_F32:
 diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
-index fb2a1b3bc..26cc52840 100644
 --- a/ggml/src/ggml-cuda/convert.cuh
 +++ b/ggml/src/ggml-cuda/convert.cuh
 @@ -28,6 +28,12 @@ typedef to_t_nc_cuda_t<half> to_fp16_nc_cuda_t;
@@ -186,10 +203,9 @@ index fb2a1b3bc..26cc52840 100644
  to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type);
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 878816d32..d94378955 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1947,8 +1947,31 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1952,8 +1952,31 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
      bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
  
@@ -221,7 +237,7 @@ index 878816d32..d94378955 100644
      } else {
          src0_alloc.alloc(ggml_nelements(src0));
  
-@@ -1997,6 +2020,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2002,6 +2025,15 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          src1_ptr = src1_alloc.get();
      }
  
@@ -237,10 +253,10 @@ index 878816d32..d94378955 100644
      ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
      char * dst_ptr;
      size_t nbd2 = dst->nb[2];
-@@ -2137,7 +2169,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+@@ -2132,7 +2164,9 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
      const ggml_prec prec = ggml_prec_get_acc(dst);
      ggml_type compute_type = src0->type;
-     if (ggml_is_quantized(compute_type) || compute_type == GGML_TYPE_F8_E4M3) {
+     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
 -        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 +        // gfx803 has no packed fp16 math, and the fp16 path here accumulates
 +        // in fp16; fp32 runs on the gfx803 SGEMM that the image preloads.
@@ -248,8 +264,8 @@ index 878816d32..d94378955 100644
          if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
              compute_type = GGML_TYPE_BF16;
          }
-@@ -2542,6 +2576,17 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
-     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
+@@ -2211,6 +2245,17 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     }
  }
  
 +// From this many src1 columns on, gfx803 runs quantized matmuls as fp32 GEMMs
@@ -263,19 +279,19 @@ index 878816d32..d94378955 100644
 +// output head over a 152k vocabulary would take 2.5 GB and keeps mmq.
 +#define GCN4_CUBLAS_MAX_SRC0_BYTES (512ull << 20)
 +
- static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-     GGML_TENSOR_BINARY_OP_LOCALS
- 
-@@ -2596,6 +2641,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
-         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
-         return;
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -2278,6 +2323,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+         return scale_fold;
      }
 +    if (cc == GGML_CUDA_CC_GCN4 && ne11 >= GCN4_CUBLAS_MIN_BATCH && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
 +            (uint64_t) (ne00 + 16) * ne01 * sizeof(float) <= GCN4_CUBLAS_MAX_SRC0_BYTES &&
 +            ggml_is_contiguous(src0) && ggml_get_to_fp32_ld_cuda(src0->type, ne00) != nullptr) {
 +        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
-+        return;
++        return false;
 +    }
      if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
-         return;
+         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+         return scale_fold;
