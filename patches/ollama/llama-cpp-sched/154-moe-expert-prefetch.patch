@@ -1,16 +1,16 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 140 and 151): with op offload, a MoE layer's experts in host memory are
 copied to the device on the compute stream, after the router, while the
 device waits. This patch carries this repository's b11232 patches 108
 (expert prefetch), 126 (three prefetch slots) and 143 (the slot inputs
-decided once, zeroed padding) over to b12734. Not gfx803-specific code;
+decided once, zeroed padding) over to this llama.cpp. Not gfx803-specific code;
 measured on gfx803.
 
 WHY
 ---
 When most experts stay in system RAM (Gemma 4 26B-A4B and Qwen3.6 35B-A3B
 on an 8 GB card), a prompt batch runs every MoE layer on the device, and
-the scheduler first copies the layer's experts there. b12734 copies them
+the scheduler first copies the layer's experts there. llama.cpp copies them
 in the copy callback (llama_context::sched_copy_experts), on the compute
 stream, after reading the router's selected ids back to the host: the
 device idles for the whole PCIe transfer of every MoE layer. That is about
@@ -101,12 +101,12 @@ with three slots (Gemma 4 26B-A4B: gate_up 272 MiB per layer; Qwen3.6
 
 Switches
 --------
-GGML_SCHED_EXPERT_PREFETCH=0 disables the prefetch (b12734's copies on
-the compute stream). GGML_SCHED_PREFETCH_SLOTS=2..4 sets the number of
+GGML_SCHED_EXPERT_PREFETCH=0 disables the prefetch (llama.cpp's own copies
+on the compute stream). GGML_SCHED_PREFETCH_SLOTS=2..4 sets the number of
 slots (default 3); 2 saves one slot of VRAM.
 
-VERIFIED ON REAL HARDWARE (RX 590, Ollama image built with this patch
-on the ROCm 6.4.4 base; Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M and
+Measured on real hardware with llama.cpp b12734 (RX 590, Ollama image
+built with this patch on the ROCm 6.4.4 base; Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M and
 Qwen3.6 35B-A3B heretic, llama-server with the arguments Ollama passes for
 their tags, MoE list cache with all misses on the CPU, no desktop):
 - test-backend-ops MUL_MAT_ID 1077/1077 and MUL_MAT 2724/2724; KL
@@ -133,11 +133,22 @@ slots, Gemma 4 not at all (359 -> 364). ROCR 10.2 has no SDMA engine for
 gfx8, so the copies run as blit kernels that take the CUs from the
 computation; the 6.4.4 base with HSA_ENABLE_SDMA=0 shows the same (Gemma 4
 360 -> 367). The overlap returns with a DMA engine, not with a change here.
+
+On b12973
+---------
+A MUL_MAT_ID can also read per-expert weight and input scales (its sources
+3 and 4). Only the expert tensor (source 0) goes into a slot; the scales
+are copied as ordinary inputs of the split. llama.cpp's own copy callback
+returns early for inkling2_loop models, whose loop passes select different
+experts from one device copy; the whole-tensor copy of a prefetched split
+holds every expert and comes before that check.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index a077e221e..4e8188f27 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -340,7 +340,8 @@ extern "C" {
+@@ -342,7 +342,8 @@ extern "C" {
      // the callback is called after all non-weight inputs of the split have been copied
      // `src` is the tensor in the previous split
      // `dst` is the copy of `src` in the split
@@ -148,7 +159,6 @@ index a077e221e..4e8188f27 100644
  
      // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index febd4528a..73916c866 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1183,6 +1183,15 @@ static bool ggml_is_view_op(enum ggml_op op) {
@@ -438,7 +448,7 @@ index febd4528a..73916c866 100644
  // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
  static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
      const int split_backend_id = split->backend_id;
-@@ -2368,10 +2634,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2373,10 +2639,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
      int prev_backend_id = -1;
  
@@ -457,7 +467,7 @@ index febd4528a..73916c866 100644
  
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
-@@ -2421,10 +2695,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2426,10 +2700,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          const int head_end = ggml_backend_sched_prefetch_inputs(sched, split_id);
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
@@ -473,7 +483,7 @@ index febd4528a..73916c866 100644
  
          if (head_end < split->graph.n_nodes) {
              struct ggml_cgraph head = ggml_graph_view(&split->graph, 0, head_end);
-@@ -2484,6 +2762,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2489,6 +2767,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -489,7 +499,7 @@ index febd4528a..73916c866 100644
          prev_backend_id = split_backend_id;
      }
  
-@@ -2514,6 +2801,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2519,6 +2806,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
          // GGML_SCHED_EARLY_HOST_INPUTS=0: inputs a split writes are copied when the next split starts, for measuring
          const char * e = getenv("GGML_SCHED_EARLY_HOST_INPUTS");
          sched->early_host_inputs = !(e != NULL && e[0] == '0');
@@ -505,7 +515,7 @@ index febd4528a..73916c866 100644
      }
  
      const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
-@@ -2590,7 +2886,21 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2595,7 +2891,21 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
          ggml_backend_event_free(sched->host_read_events[b]);
@@ -527,7 +537,7 @@ index febd4528a..73916c866 100644
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
      ggml_hash_set_free(&sched->hash_set);
-@@ -2635,8 +2945,14 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+@@ -2640,8 +2950,14 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
      ggml_backend_sched_synchronize(sched);
  
      ggml_backend_sched_split_graph(sched, measure_graph);
@@ -542,7 +552,7 @@ index febd4528a..73916c866 100644
  }
  
  bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
-@@ -2646,6 +2962,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2651,6 +2967,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      ggml_backend_sched_synchronize(sched);
  
      ggml_backend_sched_split_graph(sched, measure_graph);
@@ -550,7 +560,7 @@ index febd4528a..73916c866 100644
  
      if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
          return false;
-@@ -2665,6 +2982,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2670,6 +2987,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
      sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
  
      ggml_backend_sched_split_graph(sched, graph);
@@ -558,7 +568,7 @@ index febd4528a..73916c866 100644
  
      if (!ggml_backend_sched_alloc_splits(sched)) {
          return false;
-@@ -2700,6 +3018,9 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+@@ -2705,6 +3023,9 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      for (int i = 0; i < sched->n_backends; i++) {
          ggml_backend_synchronize(sched->backends[i]);
@@ -568,7 +578,7 @@ index febd4528a..73916c866 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2761,7 +3082,7 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
+@@ -2766,7 +3087,7 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
      int backend_index = ggml_backend_sched_backend_id(sched, backend);
      GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
  
@@ -578,10 +588,9 @@ index febd4528a..73916c866 100644
  
  void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 8d62e66d6..b9bebb617 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3138,6 +3138,32 @@ ggml_status llama_context::graph_compute(
+@@ -3185,6 +3185,32 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -615,10 +624,9 @@ index 8d62e66d6..b9bebb617 100644
      if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
          return true;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 595e54f25..d845c5394 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -884,7 +884,10 @@ struct llama_moe_cache::impl {
+@@ -990,7 +990,10 @@ struct llama_moe_cache::impl {
          }
          const binding & b = it->second;
          const group & g = groups[layers[b.il].ig];
@@ -631,10 +639,9 @@ index 595e54f25..d845c5394 100644
          }
  
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 2d8d177cd..1afed07bb 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
-@@ -60,6 +60,8 @@ public:
+@@ -69,6 +69,8 @@ public:
  
      // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
      // returns the number of experts copied, 0 if expert e is not in the cache
