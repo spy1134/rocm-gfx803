@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, a
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803, a
 prompt matmul that patch 106 sends through the fp32 SGEMM is computed over a
 token count rounded up to a multiple of 128, when that adds at most a
 sixteenth. The results are the same bits.
@@ -68,11 +68,16 @@ chunks, Qwen3.5 4B) are byte-identical with and without the patch. MUL_MAT
 2804/2804 against the CPU backend and the full test-backend-ops run
 21004/21004 on image b4-ollama:b12734 (a7ad8e9d2ffd).
 
+b12973
+------
+The diff carries over unchanged on top of 106 and 127.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a5ff424ef..cc2da9371 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2020,11 +2020,23 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2025,11 +2025,23 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          src1_ptr = src1_alloc.get();
      }
  
@@ -97,7 +102,7 @@ index a5ff424ef..cc2da9371 100644
          src1_ptr = src1_pad.get();
          s11 = ld;
      }
-@@ -2091,12 +2103,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2096,12 +2108,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // apart. The product goes to padded columns and a 2D copy (0.65 ms) moves
      // it to dst.
      if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 && gcn4_to_fp32_ld != nullptr && ne11 > 1 &&
