@@ -1,8 +1,7 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 9a50b4b..b414115 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -15249,6 +15249,38 @@ static void gcn4_fattn_extra_eval(std::vector<std::unique_ptr<test_case>> & tc)
+@@ -17001,6 +17001,38 @@ static void gcn4_fattn_extra_eval(std::vector<std::unique_ptr<test_case>> & tc)
      }
  }
  
@@ -41,7 +40,7 @@ index 9a50b4b..b414115 100644
  static void gcn4_fattn_extra_perf(std::vector<std::unique_ptr<test_case>> & tc) {
      const ggml_type q8 = GGML_TYPE_Q8_0, f16 = GGML_TYPE_F16;
      // 102: decode, Qwen3 shape (8 K/V heads x 4) and Qwen2.5 shape (4 x 7), head size 128
-@@ -15325,6 +15357,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+@@ -17077,6 +17109,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
              test_cases.clear();
              gcn4_fattn_extra_perf(test_cases);
          }
