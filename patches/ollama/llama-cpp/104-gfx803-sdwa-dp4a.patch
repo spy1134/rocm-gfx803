@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): a 4-byte
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): a 4-byte
 integer dot product for gfx803's decode kernels built from SDWA byte
 selects.
 
@@ -82,11 +82,20 @@ batches (the SDWA product is exact). MUL_MAT 4096x14336, us per run for
 One column gains up to 9%, 8 columns up to 1.9x (q2_K); at 2 columns q6_K
 and q3_K lose 16% and 23%, and q2_K at 4 columns 12%.
 
+b12973
+------
+The diff carries over unchanged. b12973's quantized dot products still
+reach the integer dot through ggml_cuda_dp4a, so every call site picks up
+the SDWA forms on gfx803; the call sites this patch switches to the plain
+form are unchanged upstream. Compiled for gfx803 with the ROCm 10.2
+compiler.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 5b3c32858..cb2a3fc44 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -789,6 +789,75 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+@@ -830,6 +830,75 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
          : "+v"(c), "=&v"(tmp1), "=&v"(tmp2)
          : "v"(a), "v"(b)
      );
@@ -162,7 +171,7 @@ index 5b3c32858..cb2a3fc44 100644
  #else
      const int8x4_t va = reinterpret_cast<const int8x4_t&>(a);
      const int8x4_t vb = reinterpret_cast<const int8x4_t&>(b);
-@@ -809,6 +878,32 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+@@ -850,6 +919,32 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
  #endif // defined(GGML_USE_HIP)
  }
  
@@ -196,7 +205,6 @@ index 5b3c32858..cb2a3fc44 100644
      acc += v*u;
  }
 diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-index a75dd046e..62e989ded 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 @@ -49,7 +49,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
@@ -227,7 +235,6 @@ index a75dd046e..62e989ded 100644
                       x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0], y_df[j*MMQ_TILE_Y_K + (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1)]);
              }
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d5ff93b91..aa21020e7 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -115,7 +115,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
