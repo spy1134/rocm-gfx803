@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, the
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803, the
 fp32 loop of mul_mat_vec_f is unrolled by 8. The results are the same bits.
 gfx803-specific: the pragma is compiled only for GCN4 (__gfx803__).
 
@@ -42,11 +42,18 @@ as the build without it; test-backend-ops 21,004 of 21,004; MUL_MAT f32
 4096x14336 at one column 1064 -> 1015 us per run (two rounds). The
 router's per-call time under rocprof was not repeated.
 
+b12973
+------
+The diff carries over unchanged. b12973's mul_mat_vec_f reads a BF16 src1
+only for BF16 and FP8 weights, so the fp32 loop this patch unrolls still
+reads f32 on both sides.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index dbc84c224..e3e2b8e63 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -157,6 +157,11 @@ static __global__ void mul_mat_vec_f(
+@@ -162,6 +162,11 @@ static __global__ void mul_mat_vec_f(
              }
          }
  
