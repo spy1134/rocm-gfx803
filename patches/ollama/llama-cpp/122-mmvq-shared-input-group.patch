@@ -1,5 +1,5 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-121; needs 103, 111 and 113): the single-token matrix-vector products that
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+119; needs 103, 111 and 113): the single-token matrix-vector products that
 read the same input run as one launch.
 gfx803 only: the grouped kernel uses the launch shape of 103's GCN4 table;
 other GPUs keep one launch per product.
@@ -71,17 +71,45 @@ adds it. On gfx803 the group kernel's floating-point instructions are
 those of the separate Q4_K and Q6_K kernels (v_mac and v_mad, no v_fma)
 plus the two bias adds, and it uses 31 VGPRs against 36-40.
 
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3574,6 +3574,207 @@
+b12973
+------
+b12973 moved the fusion code into fusion.cu. The grouping runs at the
+start of ggml_cuda_fusion_add_alloc_deps (graph_optimize, before the
+allocator and before upstream's shared-expert reorder) and the launch from
+ggml_cuda_try_fuse, after the Inkling 2 fusions. A product that carries a
+quantization scale is not a member (the dispatcher scales it after the
+product). The q8_1 copy follows patch 111 on b12973: keyed by src1's type
+too, quantized through the type-taking quantize_row_q8_1_cuda; members
+take only an f32 src1. The lane-0 reduction of the first row uses the
+same variant as b12973's mul_mat_vec_q (warp_reduce_sum with only lane 0
+used), which gives the same sum.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -3,8 +3,10 @@
+ #include "binbcast.cuh"
+ #include "dsv4-hc.cuh"
+ #include "fp8.cuh"
++#include "fwht.cuh"
+ #include "gated_delta_net.cuh"
+ #include "inkling2.cuh"
++#include "mmf.cuh"
+ #include "mmq.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+@@ -2020,6 +2022,210 @@ static int ggml_cuda_try_fuse_mm_reshape_add(ggml_backend_cuda_context * cuda_ct
      return 0;
  }
  
 +// One product of a shared-input group (ggml_cuda_try_fuse_mmvq_group): a single-token MUL_MAT that
 +// mul_mat_vec_q runs with the GCN4 two-row shape, alone (n_nodes 1) or as the MUL_MAT -> RESHAPE/VIEW -> ADD
 +// chain whose ADD the product performs as its bias epilogue (n_nodes 3, the conditions of
-+// ggml_cuda_try_fuse_mm_reshape_add). Products that another
-+// fusion takes (MUL_MAT -> ADD, the gate/up pair of a GLU) are not members: those fusions save more.
++// ggml_cuda_try_fuse_mm_reshape_add). Products that another fusion takes (MUL_MAT -> ADD, the gate/up pair of a
++// GLU) are not members: those fusions save more.
 +struct ggml_cuda_mmvq_group_member {
 +    ggml_tensor *       mm      = nullptr;
 +    const ggml_tensor * bias    = nullptr;
@@ -93,6 +121,10 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    ggml_tensor * mm = cgraph->nodes[j];
 +    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
 +            (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1) {
++        return false;
++    }
++    // a quantization scale (ggml_mul_mat_ext) is applied by a pass after the product, which the group kernel does not run
++    if (ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1)) {
 +        return false;
 +    }
 +    const ggml_tensor * src0 = mm->src[0];
@@ -114,9 +146,9 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    if (!ggml_cuda_mmvq_group_supported(src0->type, cc)) {
 +        return false;
 +    }
-+    if (ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, 1) ||
-+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, 1, false) ||
-+            !ggml_cuda_should_use_mmvq(src0->type, cc, 1)) {
++    if (ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, 1, /*mul_mat_id =*/ false) ||
++            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, 1, /*mul_mat_id =*/ false) ||
++            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) || !ggml_cuda_should_use_mmvq(src0->type, cc, 1)) {
 +        return false;
 +    }
 +
@@ -136,7 +168,7 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +            const ggml_tensor * bias = ggml_cuda_other_src(add, reshape);
 +            if (bias != nullptr && bias != reshape && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
 +                    ggml_is_contiguous(add) && ggml_node_has_n_uses(cgraph, j, 1) &&
-+                    ggml_cuda_node_use_count(cgraph, reshape) == 1 && !(reshape->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    ggml_node_get_use_count(cgraph, j + 1) == 1 && !(reshape->flags & GGML_TENSOR_FLAG_OUTPUT)) {
 +                m.bias    = bias;
 +                m.out     = add;
 +                m.n_nodes = 3;
@@ -165,11 +197,10 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    return t->view_src ? t->view_src : t;
 +}
 +
-+// graph_optimize, before the allocator sees the graph: moves every later group member that reads the same
-+// input as a member at i to right after it, so the evaluation loop finds the group adjacent. A product
-+// only reads its weights (leaf tensors) and the shared input, so it can run earlier as long as nothing
-+// between the two positions writes into the input or produces an operand of the moved nodes. The
-+// allocator places the moved outputs by the new order.
++// graph_optimize, before the allocator sees the graph: moves every later group member that reads the same input as
++// a member at i to right after it, so the evaluation loop finds the group adjacent. A product only reads its weights
++// (leaf tensors) and the shared input, so it can run earlier as long as nothing between the two positions writes into
++// the input or produces an operand of the moved nodes. The allocator places the moved outputs by the new order.
 +static void ggml_cuda_group_shared_input_products(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 +    // GGML_CUDA_GRAPH_OPT's stream interleaving of q/k/v expects the products in the builder's order
 +    static const bool graph_opt = getenv("GGML_CUDA_GRAPH_OPT") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_OPT")) == 1;
@@ -252,14 +283,14 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    // every output is written once by its own block range and is read by nothing in the group; the
 +    // shared input is read only through its q8_1 copy, made before the launch
 +    for (int a = 0; a < n; ++a) {
-+        if (ggml_cuda_bytes_overlap(members[a].out, src1)) {
++        if (ggml_cuda_tensors_overlap(members[a].out, src1)) {
 +            return 0;
 +        }
 +        for (int b = 0; b < n; ++b) {
-+            if (a != b && ggml_cuda_bytes_overlap(members[a].out, members[b].out)) {
++            if (a != b && ggml_cuda_tensors_overlap(members[a].out, members[b].out)) {
 +                return 0;
 +            }
-+            if (members[b].bias != nullptr && ggml_cuda_bytes_overlap(members[a].out, members[b].bias)) {
++            if (members[b].bias != nullptr && ggml_cuda_tensors_overlap(members[a].out, members[b].bias)) {
 +                return 0;
 +            }
 +        }
@@ -278,37 +309,34 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    return k - 1 - i;
 +}
 +
- // The MoE weighted reduction followed by ADD(shared expert), ADD(residual), RMS_NORM and MUL(norm
- // weight) of the next layer, at one token. With check_data the tensors' memory is known and
- // checked too; graph_optimize calls it without, to keep the inputs alive until the last node.
-@@ -3880,6 +4081,13 @@
+ // The MoE weighted reduction followed by ADD(shared expert), ADD(residual), RMS_NORM and MUL(norm weight) of the
+ // next layer, at one token; with split set, the reduction's experts are the ADD of a split layer's device and CPU
+ // halves at node_idx - 1. With check_data the tensors' memory is known and checked too; graph_optimize calls it
+@@ -2152,6 +2358,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
  
      ggml_tensor * node = cgraph->nodes[i];
  
 +    if (node->op == GGML_OP_MUL_MAT) {
-+        const int n_skip = ggml_cuda_try_fuse_mmvq_group(cuda_ctx, cgraph, i);
-+        if (n_skip > 0) {
++        if (int n_skip = ggml_cuda_try_fuse_mmvq_group(cuda_ctx, cgraph, i)) {
 +            return n_skip;
 +        }
 +    }
 +
-     if (node->op == GGML_OP_MUL) {
-         ggml_cuda_moe_weighted_reduction_match match;
-         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-@@ -5015,6 +5223,10 @@
+     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
  
-     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+@@ -2857,6 +3069,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+     };
  
-+    if (!disable_fusion) {
-+        ggml_cuda_group_shared_input_products(cuda_ctx, cgraph);
-+    }
-+
-     auto add_alloc_deps = [&](size_t start, size_t last_node) {
- 
-         for (size_t i = start; i < last_node; ++i) {
+     ggml_cuda_set_device(cuda_ctx->device);
++    ggml_cuda_group_shared_input_products(cuda_ctx, cgraph);
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         // a planned conv step reads the token's conv input at its SSM_CONV, later than the CONCAT would have
+         const int conv_idx = cgraph->nodes[i]->op == GGML_OP_CONCAT ? ggml_cuda_match_conv_step(cgraph, i, /*check_data=*/false, nullptr) : -1;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1622,3 +1622,162 @@
+@@ -1767,3 +1767,162 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
  }
@@ -363,7 +391,7 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +
 +#pragma unroll
 +    for (int i = 0; i < rows_per_cuda_block; ++i) {
-+        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
++        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
 +
 +        if (threadIdx.x == i && uint32_t(row0 + i) < nrows_dst) {
 +            float result = tmp[i];
@@ -408,7 +436,7 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +        return false;
 +    }
 +    const int nwarps = calc_nwarps(type, 1, MMVQ_PARAMETERS_GCN4);
-+    return nwarps == 1 && calc_rows_per_block(1, MMVQ_PARAMETERS_GCN4, false, nwarps) == 2;
++    return nwarps == 1 && calc_rows_per_block(type, 1, MMVQ_PARAMETERS_GCN4, false, nwarps) == 2;
 +}
 +
 +void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int n,
@@ -442,7 +470,7 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +    const size_t src1_q8_1_size = ne10_padded * sizeof(block_q8_1)/QK8_1;
 +    auto & cache = ctx.mmvq_src1;
 +    const bool cacheable = ctx.curr_stream_no == 0;
-+    const bool cached = cacheable && cache.data == src1->data && cache.q8_1 &&
++    const bool cached = cacheable && cache.data == src1->data && cache.type == src1->type && cache.q8_1 &&
 +        std::equal(cache.ne, cache.ne + GGML_MAX_DIMS, src1->ne) && std::equal(cache.nb, cache.nb + GGML_MAX_DIMS, src1->nb);
 +    ggml_cuda_pool_alloc<char> src1_q8_1_local(ctx.pool());
 +    char * src1_q8_1;
@@ -453,6 +481,7 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +            ctx.mmvq_src1_invalidate();
 +            cache.q8_1 = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), src1_q8_1_size);
 +            cache.data = src1->data;
++            cache.type = src1->type;
 +            cache.nbytes = ggml_nbytes(src1);
 +            std::copy(src1->ne, src1->ne + GGML_MAX_DIMS, cache.ne);
 +            std::copy(src1->nb, src1->nb + GGML_MAX_DIMS, cache.nb);
@@ -463,17 +492,17 @@ plus the two bias adds, and it uses 31 VGPRs against 36-40.
 +        const int64_t s11 = src1->nb[1] / sizeof(float);
 +        const int64_t s12 = src1->nb[2] / sizeof(float);
 +        const int64_t s13 = src1->nb[3] / sizeof(float);
-+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1, src0[0]->type, ne10, s11, s12, s13,
-+            ne10_padded, 1, 1, 1, stream);
++        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
 +    }
 +
 +    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 +    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(nblocks, 1, 1), dim3(warp_size, 1, 1), 0, stream);
 +    ggml_cuda_kernel_launch(mul_mat_vec_q_group, launch_params, args, (const void *) src1_q8_1, (uint32_t) ne10);
 +}
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -16,3 +16,23 @@
+@@ -16,3 +16,23 @@ void ggml_cuda_op_mul_mat_vec_q(
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
      const int64_t src1_padded_row_size, cudaStream_t stream);

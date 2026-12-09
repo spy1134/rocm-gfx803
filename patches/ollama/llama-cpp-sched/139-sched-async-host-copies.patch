@@ -1,177 +1,157 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-126): the hand-off between a device split and a host split runs on the
-device stream instead of in blocking copies, so the host waits once per
-hand-off instead of once per tensor. Not gfx803-specific code; measured on
-gfx803.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the hand-off
+from a host split to the device split after it no longer blocks the host
+until the device has copied the host split's results. Not gfx803-specific
+code; measured on gfx803.
 
 WHY
 ---
-With a MoE model's routed experts in system RAM, every layer of a
-generated token hands work from the GPU to the CPU and back: the CPU split
-reads the FFN input and the expert ids from the GPU, and the next GPU split
-reads the CPU's expert outputs. The scheduler copied each such tensor with
-a blocking copy: the CPU split waited for the head event (patch 112), then
-synchronized a separate device-to-host copy per input, and the GPU split
-after it waited for the whole device stream before a blocking
-host-to-device copy, and only then launched its kernels. On an RX 590 that
-is tens of microseconds per layer on the critical path, 40 layers per
-token, while both sides wait for each other.
+With a MoE model's routed experts in system RAM, every layer of a generated
+token hands work from the device to the CPU and back: the device split
+after a CPU split reads the CPU's expert outputs. The scheduler queues that
+host-to-device copy asynchronously on the device stream, then synchronizes
+the device before it launches the split's kernels, because the CPU's next
+split could overwrite the copy's source in host memory. The device has
+finished its earlier work long before; the host now waits for the copy and
+only then submits the split, so the device idles for the copy, the host's
+wake-up and the submission of the first kernels, once per MoE layer (30
+layers per Gemma 4 26B-A4B token, 40 per Qwen3.6 35B-A3B token).
 
 WHAT
 ----
-- Right after the head of a device split that is followed by a host split,
-  the host split's inputs that this device computed are queued as
-  asynchronous device-to-host copies on the device stream, before the
-  head's event is recorded. The host split then waits for that one event
-  and copies nothing itself. The CPU backend's compute buffer is the
-  device's pinned host buffer (llama_context picks it), so the copies are
-  truly asynchronous.
-- A device split's input computed by the CPU is queued as an asynchronous
-  host-to-device copy on the device stream, without waiting for the
-  device first: the stream orders the copy after the device's earlier use
-  of the destination and before the kernels that read it, and the CPU
-  wrote the source synchronously. An event is recorded after the copy, and
-  any later host split waits for it before it computes, because the
-  allocator may hand the copy's source memory to that split's tensors.
+When every asynchronously copied input of a split is a result of an
+earlier split (no input from the user), the scheduler records an event
+after the copies instead of synchronizing, and launches the split's kernels
+at once. The event is waited for before any later host split runs (it
+writes host memory) and before the graph evaluation returns. Inputs from
+the user are still waited for at once, since the caller may overwrite them
+after the call. GGML_SCHED_HOST_READ_EVENT=0 synchronizes as before.
 
-Nothing is computed differently. GGML_SCHED_ASYNC_HOST_COPY=0 restores the
-blocking copies.
+Nothing is computed differently: the same copies and kernels run in the
+same order on the device stream.
 
-VERIFIED ON REAL HARDWARE (RX 590, Qwen3.6 35B-A3B heretic Q4_K_M):
-- llama-perplexity, 2 chunks of 512 at -ub 1 (every token a one-token
-  decode), routed experts in system RAM: logits byte-identical to the
-  blocking copies, with and without hot experts (patch 140).
-- llama-server, ten chat prompts not used for anything else, 400 greedy
-  tokens each, generation tok/s (mean): with llama.cpp's fit placing whole
-  layers of experts in VRAM 31.5 -> 33.2; all experts in RAM (-ncmoe 99)
-  28.8 -> 30.9; with hot experts and HIP graphs off 36.6 -> 39.7. Per
-  token, the CPU's wait for its inputs fell from 9.0 to 7.5 ms and the
-  GPU's wait for the CPU's output from 3.4 to 2.7 ms.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+Measured on b12734 (RX 590, image b3-ollama:b12734 f193b22cb8e8, patch 140's
+list cache with CPU share 1, llama-server, six greedy prompts, one run each):
+generation 24.42 against 24.33 tok/s without the event (Gemma 4 26B-A4B),
+26.79 against 26.75 (Qwen3.6 35B-A3B), the same text with and without. The
+gain measured on b11232 (+5-8%) does not show here.
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -859,6 +859,15 @@
-     int                   host_inputs_split[GGML_SCHED_MAX_BACKENDS]; // split the event is recorded for, -1 = none
-     ggml_backend_event_t  tail_done[GGML_SCHED_MAX_BACKENDS];
-     bool                  tail_pending[GGML_SCHED_MAX_BACKENDS];      // tail_done follows the last work on the stream
+@@ -1265,6 +1265,12 @@ struct ggml_backend_sched {
+ 
+     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
+     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
 +
-+    // host split inputs already queued on the device stream after the head: split, and a bit per input
-+    bool                  async_host_copy;
-+    int                   early_copy_split;
-+    uint64_t              early_copy_mask;
-+    // device inputs queued for upload from host memory: a host split waits for them before it computes,
-+    // since it may reuse that memory
-+    ggml_backend_event_t  upload_done[GGML_SCHED_MAX_BACKENDS];
-+    bool                  upload_pending[GGML_SCHED_MAX_BACKENDS];
- };
- 
- #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
-@@ -1922,7 +1931,10 @@
-     for (int b = 0; b < sched->n_backends; b++) {
-         sched->host_inputs_split[b] = -1;
-         sched->tail_pending[b]      = false;
-+        sched->upload_pending[b]    = false;
++    // an asynchronous copy of a split's host inputs that are results of earlier host splits: recorded on the split's
++    // backend instead of waited for, waited for before the host writes memory again (see compute_splits)
++    ggml_backend_event_t host_read_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
++    bool                 host_read_tried [GGML_SCHED_MAX_BACKENDS];
++    int                  host_read_backend_id; // backend whose event is pending, -1 if none
+     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+@@ -2280,6 +2286,13 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
-+    sched->early_copy_split = -1;
-+    sched->early_copy_mask  = 0;
+ }
  
-     {
-         const int first = ggml_backend_sched_next_prefetch_split(sched, 0);
-@@ -1946,6 +1958,15 @@
++static void ggml_backend_sched_wait_host_read(ggml_backend_sched_t sched) {
++    if (sched->host_read_backend_id >= 0) {
++        ggml_backend_event_synchronize(sched->host_read_events[sched->host_read_backend_id]);
++        sched->host_read_backend_id = -1;
++    }
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+@@ -2301,18 +2314,38 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
-+        if (ggml_backend_buft_is_host(sched->bufts[split_backend_id])) {
-+            for (int b = 0; b < sched->n_backends; b++) {
-+                if (sched->upload_pending[b]) {
-+                    ggml_backend_event_synchronize(sched->upload_done[b]);
-+                    sched->upload_pending[b] = false;
-+                }
-+            }
++        // a host split writes host memory, which may be the source of a pending asynchronous copy
++        if (split_backend_id == sched->n_backends - 1) {
++            ggml_backend_sched_wait_host_read(sched);
 +        }
 +
          // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         bool host_read_pending = false;
++        bool user_read_pending = false;
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
-@@ -1956,6 +1977,23 @@
-                 continue; // copied by ggml_backend_sched_prefetch_split
+             struct ggml_tensor * input = split->inputs[input_id];
+             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
++                const bool async = ggml_backend_sched_copy_input(sched, split, input);
++                host_read_pending |= async;
++                user_read_pending |= async && (input->flags & GGML_TENSOR_FLAG_INPUT);
              }
- 
-+            if (split_id == sched->early_copy_split && input_id < 64 && (sched->early_copy_mask >> input_id) & 1) {
-+                ggml_backend_event_synchronize(sched->host_inputs_ready[ggml_backend_sched_backend_id(sched, input_backend)]);
-+                continue; // queued on the device stream after the head that computes it
+         }
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
++        // the results of host splits are only written again by a later host split, which waits for the event, so the
++        // device goes on with this split's kernels; inputs from the user are waited for at once
+         if (host_read_pending) {
+-            ggml_backend_synchronize(split_backend);
++            ggml_backend_sched_wait_host_read(sched);
++            if (!user_read_pending && !sched->host_read_tried[split_backend_id]) {
++                sched->host_read_tried[split_backend_id]  = true;
++                sched->host_read_events[split_backend_id] = ggml_backend_event_new(split_backend->device);
 +            }
-+
-+            // a device split's input computed by the CPU: queued on the device stream, which orders it after the
-+            // device's earlier use of the copy and before the device's next use; the CPU wrote it synchronously
-+            if (sched->async_host_copy && sched->upload_done[split_backend_id] && !(input->flags & GGML_TENSOR_FLAG_INPUT) &&
-+                input->buffer && ggml_backend_buffer_is_host(input->buffer) &&
-+                ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-+                split_backend->iface.set_tensor_async) {
-+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-+                ggml_backend_event_record(sched->upload_done[split_backend_id], split_backend);
-+                sched->upload_pending[split_backend_id] = true;
-+                continue;
++            if (!user_read_pending && sched->host_read_events[split_backend_id] != NULL) {
++                ggml_backend_event_record(sched->host_read_events[split_backend_id], split_backend);
++                sched->host_read_backend_id = split_backend_id;
++            } else {
++                ggml_backend_synchronize(split_backend);
 +            }
-+
-             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-@@ -2101,6 +2139,26 @@
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+@@ -2327,6 +2360,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
              if (ec != GGML_STATUS_SUCCESS) {
++                ggml_backend_sched_wait_host_read(sched);
                  return ec;
              }
-+            // the host split's inputs computed here go to it on the device stream: the host then waits for one
-+            // event instead of synchronizing a copy per input
-+            sched->early_copy_split = -1;
-+            sched->early_copy_mask  = 0;
-+            if (sched->async_host_copy && split_backend->iface.get_tensor_async) {
-+                const struct ggml_backend_sched_split * next = &splits[split_id + 1];
-+                for (int i = 0; i < next->n_inputs && i < 64; i++) {
-+                    struct ggml_tensor * in = next->inputs[i];
-+                    if ((in->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(in) ||
-+                        ggml_backend_sched_get_tensor_backend(sched, in) != split_backend) {
-+                        continue;
-+                    }
-+                    struct ggml_tensor * in_cpy = tensor_copy(in, next->backend_id, sched->cur_copy);
-+                    ggml_backend_tensor_get_async(split_backend, in, in_cpy->data, 0, ggml_nbytes(in));
-+                    sched->early_copy_mask |= (uint64_t) 1 << i;
-+                }
-+                if (sched->early_copy_mask) {
-+                    sched->early_copy_split = split_id + 1;
-+                }
-+            }
-             ggml_backend_event_record(sched->host_inputs_ready[split_backend_id], split_backend);
-             sched->host_inputs_split[split_backend_id] = split_id + 1;
-             ec = ggml_backend_graph_compute_async(split_backend, &tail);
-@@ -2218,6 +2276,10 @@
-     sched->splits_capacity = initial_splits_capacity;
+         } else {
+@@ -2349,6 +2383,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
-     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
-+    {
-+        const char * v = getenv("GGML_SCHED_ASYNC_HOST_COPY");
-+        sched->async_host_copy = v == nullptr || atoi(v) != 0;
-+    }
-     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
+                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
++                    ggml_backend_sched_wait_host_read(sched);
+                     return ec;
+                 }
  
-     for (int b = 0; b < n_backends; b++) {
-@@ -2235,6 +2297,11 @@
-         sched->tail_done[b]         = NULL;
-         sched->host_inputs_split[b] = -1;
-         sched->tail_pending[b]      = false;
-+        sched->upload_done[b]       = NULL;
-+        sched->upload_pending[b]    = false;
-+        if (!ggml_backend_buft_is_host(sched->bufts[b])) {
-+            sched->upload_done[b] = ggml_backend_event_new(backends[b]->device);
-+        }
-         const char * early = getenv("GGML_SCHED_EARLY_HOST_INPUTS");
-         if (!ggml_backend_buft_is_host(sched->bufts[b]) && !(early && early[0] == '0')) {
-             sched->host_inputs_ready[b] = ggml_backend_event_new(backends[b]->device);
-@@ -2291,6 +2358,7 @@
-         ggml_backend_free(sched->expert_copy_backend[b]);
-         ggml_backend_event_free(sched->host_inputs_ready[b]);
-         ggml_backend_event_free(sched->tail_done[b]);
-+        ggml_backend_event_free(sched->upload_done[b]);
+@@ -2371,6 +2406,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
      }
-     free(sched->expert_split_slot);
+ 
++    ggml_backend_sched_wait_host_read(sched);
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2386,6 +2423,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
+ 
+     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
++    sched->host_read_backend_id = -1;
++    {
++        // GGML_SCHED_HOST_READ_EVENT=0: wait for every asynchronous host-input copy at once, as before
++        const char * v = getenv("GGML_SCHED_HOST_READ_EVENT");
++        for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
++            sched->host_read_tried[b] = v != NULL && v[0] == '0';
++        }
++    }
+ 
+     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
+     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
+@@ -2460,6 +2505,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+             ggml_backend_event_free(sched->events[b][c]);
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
++        ggml_backend_event_free(sched->host_read_events[b]);
+     }
      ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);

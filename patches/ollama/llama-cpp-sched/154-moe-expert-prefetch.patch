@@ -1,0 +1,652 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+140 and 151): with op offload, a MoE layer's experts in host memory are
+copied to the device on the compute stream, after the router, while the
+device waits. This patch carries this repository's b11232 patches 108
+(expert prefetch), 126 (three prefetch slots) and 143 (the slot inputs
+decided once, zeroed padding) over to this llama.cpp. Not gfx803-specific code;
+measured on gfx803.
+
+WHY
+---
+When most experts stay in system RAM (Gemma 4 26B-A4B and Qwen3.6 35B-A3B
+on an 8 GB card), a prompt batch runs every MoE layer on the device, and
+the scheduler first copies the layer's experts there. llama.cpp copies them
+in the copy callback (llama_context::sched_copy_experts), on the compute
+stream, after reading the router's selected ids back to the host: the
+device idles for the whole PCIe transfer of every MoE layer. That is about
+10 GiB per 1024-token batch of Gemma 4 26B-A4B and 13.4 GiB per
+2048-token batch of Qwen3.6 35B-A3B, all of it exposed. The b11232 stack
+hid the same copies behind the computation with patches 108, 126 and 143
+(rocprof: 0.89 s of host-to-device copies per Gemma 4 batch, 0.03 s of it
+with no kernel running), and its prompts read faster: 2,000-token prompts
+at 450.6 tok/s (Gemma 4) and 596.9 tok/s (Qwen3.6 35B) against 376 and 472
+on b12734 with the ported patch set up to 153.
+
+For a batch large enough that almost every expert is used (tokens x
+experts per token >= 4 x experts, so under 2% go unused), copying all of
+them costs the same, needs no router output and can start one split
+early. Such expert tensors now get a device slot outside the graph
+allocator, the slots used in turn from one such split to the next, and a
+second backend instance on the same device, with its own stream, copies
+the next split's experts into its slot while the current split computes.
+Events order each copy after the slot's previous user and each compute
+after its copy. Smaller batches keep the router-filtered copy.
+
+Three slots by default. A split's copy is issued once the previous
+prefetched split is submitted and waits for the slot's previous user,
+three prefetched splits back. gfx803 needs ROC_CPU_WAIT_FOR_SIGNAL=1, so
+HIP waits for events on the host: with two slots the scheduler thread
+waits for a split that is still running and then for the copy, and the
+device queue never holds more than one split (on b11232: 2,048-token
+prompts of Qwen3.6 35B 565 tok/s with two slots, 599 with three). The
+overlap also needs the copy to run on a DMA engine, which the images get
+with HSA_ENABLE_SDMA=1.
+
+The two fixes of patch 143 come along, because both bugs return in any
+port of 108:
+
+1. The slot inputs are decided once per graph. The scheduler would skip
+   the normal copy of every input that ggml_backend_sched_is_host_weight()
+   accepts at compute time, but a view of a host weight gets its buffer
+   only when the graph allocator initializes views, after the slots are
+   assigned. The view then got no slot but lost its normal copy, and the
+   prefetch wrote it on the copy stream into a compute-buffer address that
+   other splits reuse (Gemma 4's per-expert down scales on b11232: wrong
+   logits whose damage depended on timing). Here only the expert tensors
+   that a MUL_MAT_ID of the split reads as its experts are prefetched, the
+   list is recorded when the slots are assigned, and the compute loop skips
+   exactly that list.
+2. The padding after a slot copy's last row is zeroed after every copy.
+   The CUDA/HIP buffer type pads a quantized tensor after its last row, and
+   MMQ reads that padding when a row is not a whole number of its K blocks
+   (Gemma 4's 704-wide Q5_0 and Q8_0 down projections). A slot is reused by
+   tensors of other layouts, so the padding would hold another tensor's
+   bytes; read as Q5_0 blocks some decode to inf or NaN scales, and their
+   product with the zero activations past the row is NaN.
+
+WHAT
+----
+- ggml_backend_sched_assign_expert_slots, called after every split of a
+  graph that is allocated or reserved, picks the inputs to prefetch: host
+  weights that a MUL_MAT_ID of their split reads as its experts with
+  tokens x experts per token >= 4 x experts, on a device split, without
+  pipeline parallelism (one copy of each input), with op offload. It places
+  their copies in the slots (the graph allocator skips tensors that already
+  have data) and an I8 tensor over each copy's padding.
+- ggml_backend_sched_prefetch_experts copies a split's listed tensors on
+  the copy backend and zeroes their padding from a host buffer of zeros,
+  then records the slot's copy event. compute_splits issues the first copy
+  before the first split, waits for a split's copy before computing it,
+  records the slot's compute event after it, and then issues the next
+  prefetched split's copy. With patch 151 a split computed as head and
+  tail waits before the head and records after the tail.
+- The copy goes through the copy callback with a NULL graph, which asks
+  for the whole tensor. llama_context::sched_copy_experts then copies the
+  experts a fixed MoE cache holds (a list with all misses on the CPU,
+  LLAMA_ARG_MOE_CACHE_LIST and LLAMA_ARG_MOE_CACHE_CPU_SHARE=1) from the
+  cache's banks, device to device on the copy stream, and uploads the rest.
+  A cache that changes during generation is read only from the compute
+  stream, which orders its reads after its uploads; for it, and without a
+  cache, the copy uploads the whole tensor.
+- ggml_backend_sched_get_buffer_size and ggml_backend_sched_reserve_size
+  count the slots, so llama.cpp's memory fitting sees them. The reserve
+  size also counts the slot-bound copies once in the graph allocator's
+  part, an overestimate by one split's experts that the one-token graphs
+  place there anyway.
+
+VRAM: N slots, each the largest one split's prefetched experts, in place
+of the one copy the graph allocator would place: two more expert tensors
+with three slots (Gemma 4 26B-A4B: gate_up 272 MiB per layer; Qwen3.6
+35B-A3B: 210 MiB), one more with two.
+
+Switches
+--------
+GGML_SCHED_EXPERT_PREFETCH=0 disables the prefetch (llama.cpp's own copies
+on the compute stream). GGML_SCHED_PREFETCH_SLOTS=2..4 sets the number of
+slots (default 3); 2 saves one slot of VRAM.
+
+Measured on real hardware with llama.cpp b12734 (RX 590, Ollama image
+built with this patch on the ROCm 6.4.4 base; Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M and
+Qwen3.6 35B-A3B heretic, llama-server with the arguments Ollama passes for
+their tags, MoE list cache with all misses on the CPU, no desktop):
+- test-backend-ops MUL_MAT_ID 1077/1077 and MUL_MAT 2724/2724; KL
+  divergence against the CPU backend's logits bit-identical with three
+  slots, two slots and prefetch off (Gemma 4 0.035550, Qwen3.6 35B
+  0.005155; Gemma 4 with one-token batches 0.030979).
+- Prompt reads, tok/s, prefetch off -> two slots -> three slots (mean of
+  two rounds):
+
+    model                2,000 tokens          8,000 tokens
+    Gemma 4 26B-A4B      378 -> 445 -> 455     362 -> 423 -> 427
+    Qwen3.6 35B-A3B      475 -> 547 -> 586     463 -> 536 -> 572
+
+  The b11232 stack with 108, 126 and 143 read the 2,000-token prompts at
+  450.6 and 596.9 tok/s.
+- Generation of short prompts runs up to 3% slower with the slots, which
+  take their VRAM from the MoE cache; two rounds of one setting differ by
+  as much.
+- No GPU fault in any run.
+
+On the ROCm 10.2 base the same patch is correct but the prompt reads gain
+little: Qwen3.6 35B 451 -> 493 tok/s at 2,000 tokens with two or three
+slots, Gemma 4 not at all (359 -> 364). ROCR 10.2 has no SDMA engine for
+gfx8, so the copies run as blit kernels that take the CUs from the
+computation; the 6.4.4 base with HSA_ENABLE_SDMA=0 shows the same (Gemma 4
+360 -> 367). The overlap returns with a DMA engine, not with a change here.
+
+On b12973
+---------
+A MUL_MAT_ID can also read per-expert weight and input scales (its sources
+3 and 4). Only the expert tensor (source 0) goes into a slot; the scales
+are copied as ordinary inputs of the split. llama.cpp's own copy callback
+returns early for inkling2_loop models, whose loop passes select different
+experts from one device copy; the whole-tensor copy of a prefetched split
+holds every expert and comes before that check.
+
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -342,7 +342,8 @@ extern "C" {
+     // the callback is called after all non-weight inputs of the split have been copied
+     // `src` is the tensor in the previous split
+     // `dst` is the copy of `src` in the split
+-    // `graph` is the compute graph of the split
++    // `graph` is the compute graph of the split, or NULL when the scheduler prefetches the whole of `src` on a copy stream
++    // of the split's device, ahead of the split (`backend` is then that stream's backend instance)
+     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
+ 
+     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1183,6 +1183,15 @@ static bool ggml_is_view_op(enum ggml_op op) {
+ #define GGML_SCHED_MAX_COPIES 4
+ #endif
+ 
++#define GGML_SCHED_EXPERT_MAX_SLOTS 4
++
++// an input of a split that the MoE expert prefetch copies into the split's slot
++struct ggml_backend_sched_expert_input {
++    int split;
++    int input;
++    struct ggml_tensor * pad; // the padding after the copy's last row, zeroed after every copy; NULL if none
++};
++
+ struct ggml_backend_sched_split {
+     int backend_id;
+     int i_start;
+@@ -1277,6 +1286,29 @@ struct ggml_backend_sched {
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
+     bool early_host_inputs; // GGML_SCHED_EARLY_HOST_INPUTS, see ggml_backend_sched_prefetch_inputs
++
++    // MoE expert prefetch: see ggml_backend_sched_assign_expert_slots
++    bool                  expert_prefetch; // GGML_SCHED_EXPERT_PREFETCH
++    int                   expert_n_slots;  // GGML_SCHED_PREFETCH_SLOTS
++    ggml_backend_t        expert_copy_backend[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_buffer_t expert_slot_buf[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_EXPERT_MAX_SLOTS];
++    size_t                expert_slot_size[GGML_SCHED_MAX_BACKENDS];
++    size_t                expert_slot_need[GGML_SCHED_MAX_BACKENDS];
++    ggml_backend_event_t  expert_copy_done[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_EXPERT_MAX_SLOTS];
++    ggml_backend_event_t  expert_compute_done[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_EXPERT_MAX_SLOTS];
++    bool                  expert_compute_recorded[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_EXPERT_MAX_SLOTS];
++    int                 * expert_split_slot;  // [expert_split_cap]: slot of each split, -1 = none
++    int                 * expert_split_first; // [expert_split_cap]: its first entry in expert_inputs
++    int                   expert_split_cap;
++    // the inputs placed in a slot, decided once per graph: a view of a host weight gets its buffer only when the graph
++    // allocator initializes views, after the slots are assigned, so testing the inputs again at compute time would
++    // answer differently for it, and its copy would go to a compute-buffer address that later splits reuse
++    struct ggml_backend_sched_expert_input * expert_inputs; // in split order
++    int                   n_expert_inputs;
++    int                   expert_inputs_cap;
++    struct ggml_context * expert_pad_ctx;
++    uint8_t             * expert_pad_zeros; // host zeros, as many as the largest padding
++    size_t                expert_pad_zeros_size;
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2164,6 +2196,240 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++// MoE expert prefetch.
++//
++// With op offload, a device split whose MUL_MAT_ID reads experts kept in host memory first copies them to the device.
++// The copy callback copies only the experts the batch selected, so the copy waits for the router output and runs on
++// the compute stream: the device idles for the whole PCIe transfer of every such layer, about 10 GiB per 1024-token
++// batch of Gemma 4 26B-A4B and 13.4 GiB per 2048-token batch of Qwen3.6 35B-A3B with most experts in host memory.
++// Once a batch is large enough that almost every expert is used (tokens x experts per token >= 4 x experts, so under
++// 2% go unused), copying all of them costs the same, needs no router output and can start early. Such inputs get a
++// device slot outside the graph allocator, the slots used in turn from one such split to the next, and a second
++// backend instance on the same device (its own stream) copies the next split's experts into its slot while the
++// current split computes. Events order each copy after the slot's previous user and each compute after its copy.
++//
++// N slots, 3 by default (GGML_SCHED_PREFETCH_SLOTS = 2..4). A split's copy is issued once the previous prefetched
++// split is submitted and waits for the slot's previous user, N prefetched splits back. When event waits block the
++// host (ROC_CPU_WAIT_FOR_SIGNAL=1), two slots make the scheduler thread wait for a split that is still running and
++// then for the copy, so the device queue holds one split; with three the previous user has normally finished.
++//
++// VRAM: N slots of the largest one split's prefetched experts, in place of the one copy the graph allocator would
++// place; the buffer size and the reserve size count them, so memory fitting sees them. GGML_SCHED_EXPERT_PREFETCH=0
++// disables it.
++
++static bool ggml_backend_sched_expert_input_prefetchable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++    if ((input->flags & GGML_TENSOR_FLAG_INPUT) || !ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
++        return false;
++    }
++    const struct ggml_tensor * input_cpy = tensor_copy(input, split->backend_id, 0);
++    for (int i = 0; i < split->graph.n_nodes; i++) {
++        const struct ggml_tensor * node = split->graph.nodes[i];
++        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == input_cpy && node->src[2]->ne[0] * node->src[2]->ne[1] >= 4 * input->ne[2]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static struct ggml_backend_sched_expert_input * ggml_backend_sched_expert_input_of(ggml_backend_sched_t sched, int split_id, int input_id) {
++    if (sched->expert_split_slot[split_id] < 0) {
++        return NULL;
++    }
++    for (int k = sched->expert_split_first[split_id]; k < sched->n_expert_inputs && sched->expert_inputs[k].split == split_id; k++) {
++        if (sched->expert_inputs[k].input == input_id) {
++            return &sched->expert_inputs[k];
++        }
++    }
++    return NULL;
++}
++
++static void ggml_backend_sched_disable_expert_prefetch(ggml_backend_sched_t sched, const char * why) {
++    GGML_LOG_WARN("%s: MoE expert prefetch disabled: %s\n", __func__, why);
++    sched->expert_prefetch = false;
++    for (int i = 0; i < sched->n_splits; i++) {
++        sched->expert_split_slot[i] = -1;
++    }
++    sched->n_expert_inputs = 0;
++}
++
++static void ggml_backend_sched_expert_sync(ggml_backend_sched_t sched) {
++    for (int b = 0; b < sched->n_backends; b++) {
++        ggml_backend_synchronize(sched->backends[b]);
++        if (sched->expert_copy_backend[b]) {
++            ggml_backend_synchronize(sched->expert_copy_backend[b]);
++        }
++    }
++}
++
++// Picks the inputs to prefetch and, with allocate, places their copies in the slots, growing the slots if needed.
++// Without allocate only the needed slot size is recorded, for ggml_backend_sched_reserve_size.
++static void ggml_backend_sched_assign_expert_slots(ggml_backend_sched_t sched, bool allocate) {
++    if (sched->expert_split_cap < sched->n_splits) {
++        sched->expert_split_cap   = sched->splits_capacity;
++        sched->expert_split_slot  = (int *) realloc(sched->expert_split_slot,  sched->expert_split_cap * sizeof(int));
++        sched->expert_split_first = (int *) realloc(sched->expert_split_first, sched->expert_split_cap * sizeof(int));
++        GGML_ASSERT(sched->expert_split_slot != NULL && sched->expert_split_first != NULL);
++    }
++    for (int i = 0; i < sched->n_splits; i++) {
++        sched->expert_split_slot[i]  = -1;
++        sched->expert_split_first[i] = 0;
++    }
++    sched->n_expert_inputs = 0;
++    for (int b = 0; b < sched->n_backends; b++) {
++        sched->expert_slot_need[b] = 0;
++    }
++    if (!sched->expert_prefetch || sched->n_copies != 1 || !sched->op_offload) {
++        return;
++    }
++
++    int count[GGML_SCHED_MAX_BACKENDS] = { 0 };
++    for (int i = 0; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++        const int b = split->backend_id;
++        sched->expert_split_first[i] = sched->n_expert_inputs;
++        if (b == sched->n_backends - 1) {
++            continue;
++        }
++        ggml_backend_buffer_type_t buft = sched->bufts[b];
++        const size_t align = ggml_backend_buft_get_alignment(buft);
++        size_t offset = 0;
++        for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * input = split->inputs[j];
++            if (!ggml_backend_sched_expert_input_prefetchable(sched, split, input)) {
++                continue;
++            }
++            if (sched->n_expert_inputs == sched->expert_inputs_cap) {
++                sched->expert_inputs_cap = std::max(2*sched->expert_inputs_cap, 64);
++                sched->expert_inputs = (struct ggml_backend_sched_expert_input *) realloc(sched->expert_inputs,
++                    sched->expert_inputs_cap * sizeof(struct ggml_backend_sched_expert_input));
++                GGML_ASSERT(sched->expert_inputs != NULL);
++            }
++            sched->expert_inputs[sched->n_expert_inputs++] = { i, j, NULL };
++            offset = GGML_PAD(offset, align) + ggml_backend_buft_get_alloc_size(buft, tensor_copy(input, b, 0));
++        }
++        if (offset > 0) {
++            sched->expert_split_slot[i] = count[b]++ % sched->expert_n_slots;
++            sched->expert_slot_need[b]  = std::max(sched->expert_slot_need[b], offset);
++        }
++    }
++    if (!allocate) {
++        return;
++    }
++
++    for (int b = 0; b < sched->n_backends; b++) {
++        if (sched->expert_slot_need[b] <= sched->expert_slot_size[b]) {
++            continue;
++        }
++        ggml_backend_sched_expert_sync(sched);
++        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
++        if (!sched->expert_copy_backend[b]) {
++            sched->expert_copy_backend[b] = ggml_backend_dev_init(dev, NULL);
++            for (int s = 0; s < sched->expert_n_slots; s++) {
++                sched->expert_copy_done[b][s]    = ggml_backend_event_new(dev);
++                sched->expert_compute_done[b][s] = ggml_backend_event_new(dev);
++            }
++        }
++        bool usable = sched->expert_copy_backend[b] != NULL && sched->expert_copy_backend[b]->iface.set_tensor_async != NULL;
++        for (int s = 0; s < sched->expert_n_slots; s++) {
++            usable = usable && sched->expert_copy_done[b][s] != NULL && sched->expert_compute_done[b][s] != NULL;
++        }
++        if (!usable) {
++            ggml_backend_sched_disable_expert_prefetch(sched, "no second stream, asynchronous upload or events on this device");
++            return;
++        }
++        for (int s = 0; s < sched->expert_n_slots; s++) {
++            ggml_backend_buffer_free(sched->expert_slot_buf[b][s]);
++            sched->expert_slot_buf[b][s] = NULL;
++        }
++        sched->expert_slot_size[b] = 0;
++        for (int s = 0; s < sched->expert_n_slots; s++) {
++            sched->expert_slot_buf[b][s] = ggml_backend_buft_alloc_buffer(sched->bufts[b], sched->expert_slot_need[b]);
++            if (!sched->expert_slot_buf[b][s]) {
++                ggml_backend_sched_disable_expert_prefetch(sched, "slot allocation failed");
++                return;
++            }
++            sched->expert_compute_recorded[b][s] = false;
++        }
++        sched->expert_slot_size[b] = sched->expert_slot_need[b];
++    }
++
++    ggml_free(sched->expert_pad_ctx);
++    struct ggml_init_params pad_params = {
++        /* .mem_size   = */ (size_t) std::max(sched->n_expert_inputs, 1) * ggml_tensor_overhead(),
++        /* .mem_buffer = */ NULL,
++        /* .no_alloc   = */ true,
++    };
++    sched->expert_pad_ctx = ggml_init(pad_params);
++
++    for (int i = 0; i < sched->n_splits; i++) {
++        const int s = sched->expert_split_slot[i];
++        if (s < 0) {
++            continue;
++        }
++        const int b = sched->splits[i].backend_id;
++        ggml_backend_buffer_t buf = sched->expert_slot_buf[b][s];
++        const size_t align = ggml_backend_buft_get_alignment(sched->bufts[b]);
++        size_t offset = 0;
++        for (int k = sched->expert_split_first[i]; k < sched->n_expert_inputs && sched->expert_inputs[k].split == i; k++) {
++            struct ggml_backend_sched_expert_input * ei = &sched->expert_inputs[k];
++            struct ggml_tensor * input_cpy = tensor_copy(sched->splits[i].inputs[ei->input], b, 0);
++            offset = GGML_PAD(offset, align);
++            ggml_backend_tensor_alloc(buf, input_cpy, (char *) ggml_backend_buffer_get_base(buf) + offset);
++            const size_t alloc_size = ggml_backend_buft_get_alloc_size(sched->bufts[b], input_cpy);
++            const size_t pad_size   = alloc_size - ggml_nbytes(input_cpy);
++            // the slot's earlier users left their own bytes in this padding; MMQ reads it when a row is not a whole
++            // number of its K blocks (Gemma 4's 704-wide down projections), and stale bytes decode as inf or NaN block
++            // scales, whose product with the zero activations past the row is NaN
++            if (pad_size > 0) {
++                ei->pad = ggml_new_tensor_1d(sched->expert_pad_ctx, GGML_TYPE_I8, (int64_t) pad_size);
++                ggml_backend_tensor_alloc(buf, ei->pad, (char *) input_cpy->data + ggml_nbytes(input_cpy));
++                if (pad_size > sched->expert_pad_zeros_size) {
++                    // a queued copy may still read the old zeros
++                    ggml_backend_sched_expert_sync(sched);
++                    free(sched->expert_pad_zeros);
++                    sched->expert_pad_zeros      = (uint8_t *) calloc(pad_size, 1);
++                    sched->expert_pad_zeros_size = pad_size;
++                    GGML_ASSERT(sched->expert_pad_zeros != NULL);
++                }
++            }
++            offset += alloc_size;
++        }
++    }
++}
++
++// Starts copying split k's prefetched experts into its slot on the copy stream, after the slot's previous user.
++static void ggml_backend_sched_prefetch_experts(ggml_backend_sched_t sched, int k) {
++    struct ggml_backend_sched_split * split = &sched->splits[k];
++    const int b = split->backend_id;
++    const int s = sched->expert_split_slot[k];
++    ggml_backend_t copy_backend = sched->expert_copy_backend[b];
++    if (sched->expert_compute_recorded[b][s]) {
++        ggml_backend_event_wait(copy_backend, sched->expert_compute_done[b][s]);
++    }
++    for (int i = sched->expert_split_first[k]; i < sched->n_expert_inputs && sched->expert_inputs[i].split == k; i++) {
++        const struct ggml_backend_sched_expert_input * ei = &sched->expert_inputs[i];
++        struct ggml_tensor * input     = split->inputs[ei->input];
++        struct ggml_tensor * input_cpy = tensor_copy(input, b, 0);
++        // a NULL graph asks the callback for the whole tensor, e.g. the experts in a MoE cache from device memory
++        if (sched->callback_copy == NULL || !sched->callback_copy(copy_backend, input, input_cpy, NULL, sched->callback_copy_user_data)) {
++            ggml_backend_tensor_set_async(copy_backend, input_cpy, input->data, 0, ggml_nbytes(input));
++        }
++        if (ei->pad) {
++            ggml_backend_tensor_set_async(copy_backend, ei->pad, sched->expert_pad_zeros, 0, ggml_nbytes(ei->pad));
++        }
++    }
++    ggml_backend_event_record(sched->expert_copy_done[b][s], copy_backend);
++}
++
++static int ggml_backend_sched_next_expert_split(ggml_backend_sched_t sched, int from) {
++    for (int k = from; k < sched->n_splits; k++) {
++        if (sched->expert_split_slot[k] >= 0) {
++            return k;
++        }
++    }
++    return -1;
++}
++
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+@@ -2373,10 +2639,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+     int prev_backend_id = -1;
+ 
++    {
++        const int first = ggml_backend_sched_next_expert_split(sched, 0);
++        if (first >= 0) {
++            ggml_backend_sched_prefetch_experts(sched, first);
++        }
++    }
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const int expert_slot = sched->expert_split_slot[split_id];
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2426,10 +2700,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         const int head_end = ggml_backend_sched_prefetch_inputs(sched, split_id);
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+-            if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
++            if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)] &&
++                    ggml_backend_sched_expert_input_of(sched, split_id, input_id) == NULL) {
+                 ggml_backend_sched_copy_input(sched, split, input);
+             }
+         }
++        if (expert_slot >= 0) {
++            ggml_backend_event_wait(split_backend, sched->expert_copy_done[split_backend_id][expert_slot]);
++        }
+ 
+         if (head_end < split->graph.n_nodes) {
+             struct ggml_cgraph head = ggml_graph_view(&split->graph, 0, head_end);
+@@ -2489,6 +2767,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
++        if (expert_slot >= 0) {
++            ggml_backend_event_record(sched->expert_compute_done[split_backend_id][expert_slot], split_backend);
++            sched->expert_compute_recorded[split_backend_id][expert_slot] = true;
++            const int next = ggml_backend_sched_next_expert_split(sched, split_id + 1);
++            if (next >= 0) {
++                ggml_backend_sched_prefetch_experts(sched, next);
++            }
++        }
++
+         prev_backend_id = split_backend_id;
+     }
+ 
+@@ -2519,6 +2806,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
+         // GGML_SCHED_EARLY_HOST_INPUTS=0: inputs a split writes are copied when the next split starts, for measuring
+         const char * e = getenv("GGML_SCHED_EARLY_HOST_INPUTS");
+         sched->early_host_inputs = !(e != NULL && e[0] == '0');
++        // GGML_SCHED_EXPERT_PREFETCH=0: host experts are copied by the copy callback on the compute stream, as without it
++        const char * p = getenv("GGML_SCHED_EXPERT_PREFETCH");
++        sched->expert_prefetch = !(p != NULL && p[0] == '0');
++        const char * n = getenv("GGML_SCHED_PREFETCH_SLOTS");
++        sched->expert_n_slots = n != NULL ? atoi(n) : 3;
++        if (sched->expert_n_slots < 2 || sched->expert_n_slots > GGML_SCHED_EXPERT_MAX_SLOTS) {
++            GGML_LOG_WARN("%s: GGML_SCHED_PREFETCH_SLOTS=%s is outside 2..%d, using 3\n", __func__, n, GGML_SCHED_EXPERT_MAX_SLOTS);
++            sched->expert_n_slots = 3;
++        }
+     }
+ 
+     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
+@@ -2595,7 +2891,21 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+         ggml_backend_event_free(sched->host_read_events[b]);
++        if (sched->expert_copy_backend[b]) {
++            ggml_backend_synchronize(sched->expert_copy_backend[b]);
++        }
++        for (int s = 0; s < GGML_SCHED_EXPERT_MAX_SLOTS; s++) {
++            ggml_backend_buffer_free(sched->expert_slot_buf[b][s]);
++            ggml_backend_event_free(sched->expert_copy_done[b][s]);
++            ggml_backend_event_free(sched->expert_compute_done[b][s]);
++        }
++        ggml_backend_free(sched->expert_copy_backend[b]);
+     }
++    free(sched->expert_split_slot);
++    free(sched->expert_split_first);
++    free(sched->expert_inputs);
++    free(sched->expert_pad_zeros);
++    ggml_free(sched->expert_pad_ctx);
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+@@ -2640,8 +2950,14 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+     ggml_backend_sched_synchronize(sched);
+ 
+     ggml_backend_sched_split_graph(sched, measure_graph);
++    ggml_backend_sched_assign_expert_slots(sched, false);
+ 
+     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
++    // the slot-bound copies stay unallocated here, so the graph allocator counts them once on top of the slots: an
++    // overestimate by one split's experts, which the one-token graphs place in the compute buffer anyway
++    for (int b = 0; b < sched->n_backends; b++) {
++        sizes[b] += sched->expert_n_slots * sched->expert_slot_need[b];
++    }
+ }
+ 
+ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+@@ -2651,6 +2967,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+     ggml_backend_sched_synchronize(sched);
+ 
+     ggml_backend_sched_split_graph(sched, measure_graph);
++    ggml_backend_sched_assign_expert_slots(sched, true);
+ 
+     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+         return false;
+@@ -2670,6 +2987,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+ 
+     ggml_backend_sched_split_graph(sched, graph);
++    ggml_backend_sched_assign_expert_slots(sched, true);
+ 
+     if (!ggml_backend_sched_alloc_splits(sched)) {
+         return false;
+@@ -2705,6 +3023,9 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     for (int i = 0; i < sched->n_backends; i++) {
+         ggml_backend_synchronize(sched->backends[i]);
++        if (sched->expert_copy_backend[i]) {
++            ggml_backend_synchronize(sched->expert_copy_backend[i]);
++        }
+     }
+     if (!sched->is_alloc) {
+         // if the graph is not already allocated, always use copy 0 after a synchronization
+@@ -2766,7 +3087,7 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
+     int backend_index = ggml_backend_sched_backend_id(sched, backend);
+     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+ 
+-    return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
++    return ggml_gallocr_get_buffer_size(sched->galloc, backend_index) + sched->expert_n_slots * sched->expert_slot_size[backend_index];
+ }
+ 
+ void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3185,6 +3185,32 @@ ggml_status llama_context::graph_compute(
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
++    // all experts, prefetched on a copy stream: the ones the MoE cache holds come from its banks
++    if (graph == nullptr) {
++        if (!lctx->moe_cache) {
++            return false;
++        }
++        const int64_t n_expert    = src->ne[2];
++        const size_t  expert_size = src->nb[2];
++        int64_t next = 0;
++        for (int64_t e = 0; e < n_expert; ) {
++            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, n_expert - 1);
++            if (n == 0) {
++                e++;
++                continue;
++            }
++            if (next < e) {
++                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
++            }
++            e   += n;
++            next = e;
++        }
++        if (next < n_expert) {
++            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (n_expert - next)*expert_size);
++        }
++        return true;
++    }
++
+     // the slot maps of the MoE cache
+     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+         return true;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -990,7 +990,10 @@ struct llama_moe_cache::impl {
+         }
+         const binding & b = it->second;
+         const group & g = groups[layers[b.il].ig];
+-        if (backend != devices[g.id].backend) {
++        // another backend instance of the device copies on its own stream, which nothing orders after the uploads into
++        // the banks; a fixed cache uploads only while loading
++        if (backend != devices[g.id].backend &&
++                (!fixed || ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend))) {
+             return 0;
+         }
+ 
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -69,6 +69,8 @@ public:
+ 
+     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+     // returns the number of experts copied, 0 if expert e is not in the cache
++    // backend is the cache's device backend; a fixed cache (a list, all misses on the CPU) also copies on another backend
++    // instance of that device
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;

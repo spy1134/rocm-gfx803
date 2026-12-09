@@ -1,7 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-118): the router-weighted sum of the expert outputs (moe_weighted_reduction)
-loads all of a token's expert rows before it accumulates, four columns per
-thread.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the
+router-weighted sum of the expert outputs (moe_weighted_reduction) loads all
+of a token's expert rows before it accumulates, four columns per thread.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
 
 WHY
@@ -34,10 +33,29 @@ two alternating rounds (+2.6 %). llama-perplexity at 512-token batches
 gives the same per-chunk perplexity, KL divergence and top-token agreement
 as a run without the patch, line for line.
 
+Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94):
+llama-perplexity at full batches (Qwen3.6 35B-A3B, 2 x 2048 tokens; Gemma
+4 26B-A4B, 6 x 2048) gives the same per-chunk perplexity, KL divergence and
+top-token agreement as the build without it; test-backend-ops 21,004 of
+21,004. Qwen3.6 35B-A3B prompts of 2k / 8k tokens through llama-server
+30.0 / 27.3 -> 30.5 / 27.7 tok/s with the rest of this set (one run each;
+this build lacks the prompt kernels the 2.6% was measured with); rocprof
+of one 2048-token chunk at the default batch: 0.72 -> 0.23 ms per call
+(198 calls, 143 -> 45 ms), perplexity 5.2665 both ways.
+
+b12973
+------
+The diff carries over unchanged. b12973's moe_weighted_reduction_f32
+computes the same expression ((x * scale) * w, summed in expert order) and
+its match still allows up to 15 experts; this kernel takes only 8, and
+the others keep the scalar kernel.
+
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-@@ -24,6 +24,49 @@
+@@ -24,6 +24,49 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
      dst[token * n_embd + col] = sum;
  }
  
@@ -87,7 +105,7 @@ diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/m
  static void launch_moe_weighted_reduction(const float * experts,
                                            const float * expert_scale,
                                            const float * weights,
-@@ -33,6 +76,16 @@
+@@ -33,6 +76,16 @@ static void launch_moe_weighted_reduction(const float * experts,
                                            int           n_expert_used,
                                            cudaStream_t  stream) {
      constexpr int threads = 256;

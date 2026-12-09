@@ -1,6 +1,8 @@
-Ollama v0.35.1 (commit b0c1ca4f): give the free-memory refresh as long as the
+Ollama v0.40.19 (commit 8ae8acb8): give the free-memory refresh as long as the
 GPU library takes to start, so slow-starting GPUs stop running on stale
 free-memory values.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE
 
 WHY
 ---

@@ -1,5 +1,5 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-114): the decode step of a Gated DeltaNet convolution, with its state read
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+113; needs 111): the decode step of a Gated DeltaNet convolution, with its state read
 from and written to the cache, runs as one kernel.
 Generic (all GPUs): not gfx803-specific code; measured on gfx803.
 
@@ -14,13 +14,13 @@ token with the routed experts in system RAM issues about 1,425 dispatches,
 about 1,064 of them on the critical path.
 
 At one token the causal convolution of a Gated DeltaNet layer (Qwen3.5/3.6,
-Qwen3-Next) is four dispatches: GET_ROWS copies the conv state (d_conv - 1
-= 3 columns per channel) out of the cache, CONCAT appends the token's
-column of the qkv projection, CPY stores the last 3 columns of the window
-back into the cache, and SSM_CONV (with SILU fused) convolves the 4-column
+Qwen3-Next) is three dispatches: CONCAT appends the token's column of the
+qkv projection to the conv state (d_conv - 1 = 3 columns per channel, read
+in place from the cache), CPY stores the last 3 columns of the window back
+into the cache, and SSM_CONV (with SILU fused) convolves the 4-column
 window. None touches more than 128 KiB (8192 channels x 4 columns of f32 on
 Qwen3.6 35B-A3B), so the chain is almost all dispatch cost, and one kernel
-can do all of it: 90 dispatches per token fewer on Qwen3.6 35B-A3B (30
+can do all of it: 60 dispatches per token fewer on Qwen3.6 35B-A3B (30
 DeltaNet layers).
 
 Alone, with HIP graphs off (tg128 x5, two rounds): 26.30 -> 27.00 tok/s (+2.7%).
@@ -36,234 +36,292 @@ gives mean KLD 0 and the same perplexity in every digit.
 
 WHAT
 ----
-For one sequence and one token, ggml_cuda_try_defer_state_rows matches the
-conv-state GET_ROWS whose RESHAPE feeds a dim-0 CONCAT(state, new input),
-together with the CONCAT's two users: the view of its last d_conv - 1
-columns that a CPY stores into the same cache, and SSM_CONV followed by
-SILU. The plan is recorded in the context's conv_step_plans, and GET_ROWS,
-CONCAT and CPY are not run. At the SSM_CONV, ssm_conv_step_silu_f32 (one
-thread per channel) reads the channel's state from cache row ids[0] and its
-new input, writes the shifted window to the CPY's cache row, and computes
-the convolution and SILU with the expressions and summation order of
-ssm_conv_f32 at one token. When both rows are the same row, the in-place
-update is safe because a thread writes only values it has already read.
-The match refuses when any node in between writes the cache, the row ids
+For one sequence and one token, ggml_cuda_try_conv_step matches the dim-0
+CONCAT(state, new input) of build_conv_state, together with the CONCAT's
+two users: the view of its last d_conv - 1 columns that a CPY stores into
+the cache cell, and SSM_CONV followed by SILU. The plan is recorded in the
+context's conv_step_plans, and CONCAT and CPY are not run. At the
+SSM_CONV, ssm_conv_step_silu_f32 (one thread per channel) reads the
+channel's state and its new input, writes the shifted window to the CPY's
+cell, and computes the convolution and SILU with the expressions and
+summation order of ssm_conv_f32 at one token. The state is the cell itself
+when it is read in place; that update is safe because a thread writes only
+values it has already read, and any other overlap of state and cell
+refuses. The match also refuses when any node in between writes the cache
 or the new input, or reads the cache, and when the SILU output overlaps
-anything the kernel reads; graph_optimize keeps the row ids and the new
-input allocated until the SSM_CONV. d_conv 3 or 4, f32 only, main stream
-only; every other case runs the four kernels as before, and
-GGML_CUDA_DISABLE_FUSION=1 turns this off.
+anything the kernel reads; graph_optimize keeps the new input allocated
+until the SSM_CONV. d_conv 3 or 4, f32 only, main stream only; every other
+case runs the three kernels as before, and GGML_CUDA_DISABLE_FUSION=1 turns
+this off.
 
 Numerics are unchanged: same expressions and summation order as
 ssm_conv_f32 (the taps compile to the same v_mac sequence on gfx803), no
 new fma.
 
+b12973
+------
+b12973 reads the recurrent states in place: build_rs views the cache at
+the sequence's cell instead of gathering rows with GET_ROWS (upstream
+7b74cb92d, which also makes patch 114 unnecessary). The conv chain is
+therefore three dispatches, not four, and this patch saves two of them per
+DeltaNet layer (60 per token on Qwen3.6 35B-A3B). The match starts at the
+CONCAT and needs no row ids; the state and the CPY's cell are the same
+bytes, which the kernel's read-before-write order allows. Models that
+replay the conv state for speculative decoding (rs_replay: the Qwen3.5,
+Qwen3.6 and Qwen4 graphs when a draft model or MTP head is used) build
+the window through build_conv_state_replay instead and run unfused. The
+match is in fusion.cu, called from the evaluation loop before
+ggml_cuda_try_fuse.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index b2ae494..ae37450 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1697,6 +1697,22 @@ struct ggml_backend_cuda_context {
-     };
-     std::vector<gdn_state_rows> deferred_state_rows;
- 
-+    // decode conv-state chains (GET_ROWS, CONCAT, CPY) that the evaluation loop does not run because
-+    // their SSM_CONV reads and writes the cache rows itself. Filled while walking one graph, cleared
-+    // before the next.
+@@ -1663,6 +1663,20 @@ struct ggml_backend_cuda_context {
+             mmvq_src1_invalidate();
+         }
+     }
++
++    // decode-step conv chains (CONCAT, the CPY into the cache cell) that the evaluation loop does not run
++    // because their SSM_CONV reads the state and writes the cell itself. Filled while walking one graph,
++    // cleared before the next.
 +    struct ssm_conv_step_plan {
-+        const ggml_tensor * ssm_conv;    // the SSM_CONV that runs the whole chain
-+        const ggml_tensor * concat;      // not run
-+        const ggml_tensor * cpy;         // not run
-+        const float *       cache;       // row 0 of the conv-state cache view
-+        const int32_t *     ids;
-+        int64_t             row_stride;  // floats between cache rows
-+        float *             state_out;   // cache row the CPY writes
-+        const float *       x_new;       // the token's conv input (CONCAT src1)
-+        int64_t             x_new_stride;// floats between channels of x_new
++        const ggml_tensor * ssm_conv;     // runs the whole chain
++        const ggml_tensor * concat;       // not run
++        const ggml_tensor * cpy;          // not run
++        const float *       state_in;     // the d_conv - 1 past columns per channel (CONCAT src0)
++        float *             state_out;    // the cache cell the CPY writes
++        const float *       x_new;        // the token's conv input (CONCAT src1)
++        int64_t             x_new_stride; // floats between channels of x_new
 +    };
 +    std::vector<ssm_conv_step_plan> conv_step_plans;
-+
-     const gdn_state_rows * deferred_state_rows_find(const ggml_tensor * rows) const {
-         for (const gdn_state_rows & r : deferred_state_rows) {
-             if (r.rows == rows) {
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1bd0528..09b3f71 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3665,8 +3665,90 @@ static bool ggml_cuda_try_defer_gdn_state(ggml_backend_cuda_context * ctx, const
-     return true;
+ };
+ 
+ struct ggml_cuda_mm_fusion_args_host {
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2557,6 +2557,148 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     return 0;
  }
  
--// Runs before ggml_cuda_try_fuse for every node. Returns true when the node is a recurrent-state
--// GET_ROWS that is not run because the GATED_DELTA_NET reading it reads the cache row itself.
-+static bool ggml_cuda_try_plan_conv_step(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
-+    const ggml_tensor * reshape = nullptr;
-+    const int concat_idx = ggml_cuda_match_state_rows(cgraph, i, GGML_OP_CONCAT, &reshape);
-+    if (concat_idx < 0) {
-+        return false;
++static bool ggml_cuda_bytes_overlap(const void * a, size_t na, const void * b, size_t nb) {
++    const char * a0 = (const char *) a;
++    const char * b0 = (const char *) b;
++    return a0 < b0 + nb && b0 < a0 + na;
++}
++
++// true when no node in (i0, i1) other than those in skip writes the given bytes, and with reads none reads them
++// either (needed when a store to them moves later)
++static bool ggml_cuda_bytes_untouched(const ggml_cgraph * cgraph, int i0, int i1, const void * data, size_t nbytes,
++        bool reads, std::initializer_list<const ggml_tensor *> skip) {
++    for (int j = i0 + 1; j < i1; ++j) {
++        const ggml_tensor * n = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(n) || std::find(skip.begin(), skip.end(), n) != skip.end()) {
++            continue;
++        }
++        if (ggml_cuda_bytes_overlap(n->data, ggml_nbytes(n), data, nbytes)) {
++            return false;
++        }
++        if (reads) {
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * t = n->src[s];
++                if (t != nullptr && std::find(skip.begin(), skip.end(), t) == skip.end() &&
++                        ggml_cuda_bytes_overlap(t->data, ggml_nbytes(t), data, nbytes)) {
++                    return false;
++                }
++            }
++        }
 +    }
-+    const ggml_tensor * rows   = cgraph->nodes[i];
-+    const ggml_tensor * concat = cgraph->nodes[concat_idx];
-+    const ggml_tensor * x_new  = concat->src[1];
++    return true;
++}
++
++// The decode step of a Gated DeltaNet convolution (build_conv_state without rollback slots, one sequence, one
++// token): CONCAT(state, token input) with its two users, the view of the last d_conv - 1 columns that one CPY
++// stores into the cache cell and SSM_CONV -> SILU. Returns the SSM_CONV's index and fills plan, or -1. Other
++// nodes may sit between them (the recurrent state's build_rs): none of them may touch the conv cache or write
++// the token input, because CONCAT and CPY move to the SSM_CONV. With check_data the tensors' memory is known and
++// checked too; graph_optimize calls it without, before the allocator has placed them.
++static int ggml_cuda_match_conv_step(const ggml_cgraph * cgraph, int i, bool check_data,
++                                     ggml_backend_cuda_context::ssm_conv_step_plan * plan) {
++    const ggml_tensor * concat = cgraph->nodes[i];
++    if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32 ||
++            !ggml_is_contiguous(concat) || concat->ne[2] != 1 || concat->ne[3] != 1 ||
++            (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 2) {
++        return -1;
++    }
++    const ggml_tensor * past  = concat->src[0];
++    const ggml_tensor * x_new = concat->src[1];
 +    const int64_t d_conv   = concat->ne[0];
 +    const int64_t channels = concat->ne[1];
-+    if (concat->src[0] != reshape || ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32 ||
-+            !ggml_is_contiguous(concat) || concat->ne[2] != 1 || concat->ne[3] != 1 ||
-+            reshape->ne[0] != d_conv - 1 || reshape->ne[1] != channels || x_new->type != GGML_TYPE_F32 ||
-+            x_new->ne[0] != 1 || x_new->ne[1] != channels || ggml_nrows(x_new) != channels ||
-+            (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_node_use_count(cgraph, concat) != 2) {
-+        return false;
++    if (past->type != GGML_TYPE_F32 || !ggml_is_contiguous(past) || past->ne[0] != d_conv - 1 || past->ne[1] != channels ||
++            x_new->type != GGML_TYPE_F32 || x_new->ne[0] != 1 || x_new->ne[1] != channels || ggml_nrows(x_new) != channels) {
++        return -1;
 +    }
 +
-+    // the two users of the window: the view of its last d_conv-1 columns that one CPY stores into the
-+    // cache, and the SSM_CONV (+ SILU)
-+    const ggml_tensor * last = nullptr;
++    int last_idx = -1;
 +    int cpy_idx  = -1;
 +    int conv_idx = -1;
-+    for (int j = concat_idx + 1; j < cgraph->n_nodes && (cpy_idx < 0 || conv_idx < 0); ++j) {
++    for (int j = i + 1; j < cgraph->n_nodes && (cpy_idx < 0 || conv_idx < 0); ++j) {
 +        const ggml_tensor * n = cgraph->nodes[j];
 +        if (n->op == GGML_OP_VIEW && n->src[0] == concat) {
-+            last = n;
-+        } else if (n->op == GGML_OP_CPY && last != nullptr && n->src[0] == last) {
++            last_idx = j;
++        } else if (n->op == GGML_OP_CPY && last_idx >= 0 && n->src[0] == cgraph->nodes[last_idx]) {
 +            cpy_idx = j;
 +        } else if (n->op == GGML_OP_SSM_CONV && n->src[0] == concat) {
 +            conv_idx = j;
 +        }
 +    }
 +    if (cpy_idx < 0 || conv_idx < 0 || conv_idx + 1 >= cgraph->n_nodes) {
-+        return false;
++        return -1;
 +    }
-+    const ggml_tensor * cpy      = cgraph->nodes[cpy_idx];
-+    const ggml_tensor * conv     = cgraph->nodes[conv_idx];
-+    const ggml_tensor * silu     = cgraph->nodes[conv_idx + 1];
-+    const ggml_tensor * cache_wr = cpy->src[1];
++    const ggml_tensor * last = cgraph->nodes[last_idx];
++    const ggml_tensor * cpy  = cgraph->nodes[cpy_idx];
++    const ggml_tensor * conv = cgraph->nodes[conv_idx];
++    const ggml_tensor * silu = cgraph->nodes[conv_idx + 1];
++    const ggml_tensor * cell = cpy->src[1];
 +    if (last->view_offs != sizeof(float) || last->ne[0] != d_conv - 1 || last->ne[1] != channels ||
-+            last->nb[1] != concat->nb[1] || ggml_cuda_node_use_count(cgraph, last) != 1 ||
-+            cache_wr->type != GGML_TYPE_F32 || !ggml_is_contiguous(cache_wr) ||
-+            ggml_nelements(cache_wr) != (d_conv - 1) * channels || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-+            ggml_cuda_node_use_count(cgraph, cpy) != 0) {
-+        return false;
++            last->nb[1] != concat->nb[1] || ggml_node_get_use_count(cgraph, last_idx) != 1 ||
++            cell->type != GGML_TYPE_F32 || !ggml_is_contiguous(cell) || ggml_nelements(cell) != (d_conv - 1) * channels ||
++            (cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, cpy_idx) != 0) {
++        return -1;
 +    }
 +    if (!ggml_cuda_can_fuse(cgraph, conv_idx, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) ||
-+            conv->src[1]->ne[0] != d_conv || conv->src[0]->ne[1] != channels ||
-+            !ggml_cuda_ssm_conv_step_supported(conv, silu)) {
-+        return false;
++            conv->src[1]->ne[0] != d_conv || !ggml_cuda_ssm_conv_step_supported(conv, silu)) {
++        return -1;
++    }
++    if (!check_data) {
++        return conv_idx;
 +    }
 +
-+    const ggml_tensor * src   = rows->src[0];
-+    const ggml_tensor * cache = src->view_src ? src->view_src : src;
-+    const ggml_tensor * cache_wr_root = cache_wr->view_src ? cache_wr->view_src : cache_wr;
-+    if (cache_wr_root != cache) {
-+        return false;
++    // a thread reads its channel's state before it writes the same elements of the cell, so the cell may be the
++    // state itself, but no other overlap
++    const size_t state_bytes = ggml_nbytes(past);
++    if (past->data != cell->data && ggml_cuda_bytes_overlap(past->data, state_bytes, cell->data, ggml_nbytes(cell))) {
++        return -1;
 +    }
-+    // the state, the row ids and the new input are read, and the cache row written, when the SSM_CONV
-+    // runs: nothing in between may write any of them or read the cache
-+    const ggml_tensor * ids = rows->src[1];
-+    const int last_idx = std::max(cpy_idx, conv_idx);
-+    if (!ggml_cuda_bytes_untouched(cgraph, i, last_idx, cache->data, ggml_nbytes(cache), true, { concat, cpy }) ||
-+            !ggml_cuda_bytes_untouched(cgraph, i, last_idx, ids->data, ggml_nbytes(ids), false, { concat, cpy }) ||
-+            !ggml_cuda_bytes_untouched(cgraph, concat_idx, last_idx, x_new->data, ggml_nbytes(x_new), false, { cpy })) {
-+        return false;
++    const ggml_tensor * cache = cell->view_src ? cell->view_src : cell;
++    const int end_idx = std::max(cpy_idx, conv_idx);
++    if (!ggml_cuda_bytes_untouched(cgraph, i, end_idx, cache->data, ggml_nbytes(cache), true, { concat, cpy }) ||
++            !ggml_cuda_bytes_untouched(cgraph, i, end_idx, past->data, state_bytes, false, { concat, cpy }) ||
++            !ggml_cuda_bytes_untouched(cgraph, i, conv_idx, x_new->data, ggml_nbytes(x_new), false, { cpy })) {
++        return -1;
 +    }
-+    // the deferred window and the conv output must not share bytes with what the step kernel reads
-+    if (ggml_cuda_bytes_overlap(silu, cache) || ggml_cuda_bytes_overlap(silu, x_new) || ggml_cuda_bytes_overlap(silu, conv->src[1])) {
-+        return false;
++    if (ggml_cuda_bytes_overlap(silu->data, ggml_nbytes(silu), past->data, state_bytes) ||
++            ggml_cuda_bytes_overlap(silu->data, ggml_nbytes(silu), cell->data, ggml_nbytes(cell)) ||
++            ggml_cuda_bytes_overlap(silu->data, ggml_nbytes(silu), x_new->data, ggml_nbytes(x_new)) ||
++            ggml_cuda_bytes_overlap(silu->data, ggml_nbytes(silu), conv->src[1]->data, ggml_nbytes(conv->src[1]))) {
++        return -1;
 +    }
 +
-+    ctx->conv_step_plans.push_back({ conv, concat, cpy, (const float *) src->data, (const int32_t *) rows->src[1]->data,
-+                                    (int64_t) (src->nb[1] / sizeof(float)), (float *) cache_wr->data,
-+                                    (const float *) x_new->data, (int64_t) (x_new->nb[1] / sizeof(float)) });
-+    return true;
++    if (plan != nullptr) {
++        *plan = { conv, concat, cpy, (const float *) past->data, (float *) cell->data,
++                  (const float *) x_new->data, (int64_t) (x_new->nb[1] / sizeof(float)) };
++    }
++    return conv_idx;
 +}
 +
-+// Runs before ggml_cuda_try_fuse for every node. Returns true when the node was handled here: a
-+// recurrent-state GET_ROWS (for the conv state also its CONCAT and CPY) that is not run because its
-+// consumer reads and writes the cache rows itself, or the SSM_CONV that runs a planned conv step (then
-+// *skip is the SILU fused into it).
- static bool ggml_cuda_try_defer_state_rows(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, int * skip) {
-     *skip = 0;
-     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
-@@ -3675,12 +3757,27 @@ static bool ggml_cuda_try_defer_state_rows(ggml_backend_cuda_context * ctx, ggml
-     }
- 
-     const ggml_tensor * node = cgraph->nodes[i];
++bool ggml_cuda_try_conv_step(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, int * skip) {
++    *skip = 0;
++    const ggml_tensor * node = cgraph->nodes[i];
 +    for (const ggml_backend_cuda_context::ssm_conv_step_plan & plan : ctx->conv_step_plans) {
 +        if (node == plan.concat || node == plan.cpy) {
 +            return true;
 +        }
 +        if (node == plan.ssm_conv) {
-+            ggml_cuda_op_ssm_conv_step(*ctx, plan.ssm_conv, cgraph->nodes[i + 1], plan.cache, plan.ids, plan.row_stride,
-+                                       plan.x_new, plan.x_new_stride, plan.state_out);
++            ggml_cuda_op_ssm_conv_step(*ctx, plan.ssm_conv, cgraph->nodes[i + 1], plan.state_in, plan.x_new,
++                                       plan.x_new_stride, plan.state_out);
++            ctx->mmvq_src1_invalidate_if_written(plan.cpy);
 +            *skip = 1;
 +            return true;
 +        }
 +    }
-+
-     if (node->op != GGML_OP_GET_ROWS || ctx->curr_stream_no != 0 || !ctx->stream_context().concurrent_events.empty()) {
-         return false;
-     }
-     if (ggml_cuda_try_defer_gdn_state(ctx, cgraph, i)) {
-         return true;
-     }
-+    if (ggml_cuda_try_plan_conv_step(ctx, cgraph, i)) {
-+        return true;
++    if (node->op != GGML_OP_CONCAT || ctx->curr_stream_no != 0 || !ctx->stream_context().concurrent_events.empty()) {
++        return false;
 +    }
-     return false;
- }
++    ggml_backend_cuda_context::ssm_conv_step_plan plan;
++    if (ggml_cuda_match_conv_step(cgraph, i, /*check_data=*/true, &plan) < 0) {
++        return false;
++    }
++    ctx->conv_step_plans.push_back(plan);
++    return true;
++}
++
+ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+     auto add_alloc_deps = [&](size_t start, size_t last_node) {
  
-@@ -4702,6 +4799,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2572,6 +2714,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+     };
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        // a planned conv step reads the token's conv input at its SSM_CONV, later than the CONCAT would have
++        const int conv_idx = cgraph->nodes[i]->op == GGML_OP_CONCAT ? ggml_cuda_match_conv_step(cgraph, i, /*check_data=*/false, nullptr) : -1;
++        if (conv_idx >= 0) {
++            const ggml_tensor * x_new = cgraph->nodes[i]->src[1];
++            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x_new->view_src ? x_new->view_src : x_new),
++                                  cgraph->nodes[conv_idx]);
++        }
++    }
+     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -9,5 +9,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+ // try and fuse nodes starting at node i and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+ 
++// the decode step of a Gated DeltaNet convolution as one kernel at its SSM_CONV: returns true when node i was
++// handled here (a CONCAT or CPY that is not run, or the SSM_CONV that runs the chain; *skip is then the fused SILU)
++bool ggml_cuda_try_conv_step(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, int * skip);
++
+ // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
+ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3488,6 +3488,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+ 
+                 cuda_ctx->mmvq_src1_invalidate_if_written(node);
++                int conv_step_skip = 0;
++                if (!ggml_cuda_fusion_disabled() && ggml_cuda_try_conv_step(cuda_ctx, cgraph, i, &conv_step_skip)) {
++                    for (int j = 1; j <= conv_step_skip; j++) {
++                        cuda_ctx->mmvq_src1_invalidate_if_written(cgraph->nodes[i + j]);
++                    }
++                    i += conv_step_skip;
++                    continue;
++                }
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                 for (int j = 1; j <= nodes_to_skip; j++) {
+                     cuda_ctx->mmvq_src1_invalidate_if_written(cgraph->nodes[i + j]);
+@@ -3584,6 +3592,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      cuda_ctx->mmvq_src1_invalidate();
-     cuda_ctx->deferred_state_rows.clear();
 +    cuda_ctx->conv_step_plans.clear();
  
      ggml_cuda_set_device(cuda_ctx->device);
  
-@@ -4877,8 +4975,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
-     }
- 
-     if (!disable_fusion) {
--        // a GATED_DELTA_NET whose state GET_ROWS is not run reads the row ids itself, later than the
--        // GET_ROWS would have: keep them allocated until it runs
-+        // a GATED_DELTA_NET whose state GET_ROWS is not run reads the row ids itself, and a planned conv
-+        // step reads the ids and the token's conv input at its SSM_CONV, later than the GET_ROWS and the
-+        // CONCAT would have: keep them allocated until the consumer runs
-         auto root = [](const ggml_tensor * t) { return const_cast<ggml_tensor *>(t->view_src ? t->view_src : t); };
-         for (int i = 0; i < cgraph->n_nodes; ++i) {
-             if (cgraph->nodes[i]->op != GGML_OP_GET_ROWS) {
-@@ -4889,6 +4988,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
-             int j = -1;
-             if ((j = ggml_cuda_match_state_rows(cgraph, i, GGML_OP_GATED_DELTA_NET, &reshape)) >= 0) {
-                 params->add_alloc_dep(params->user_data, ids, cgraph->nodes[j]);
-+            } else if ((j = ggml_cuda_match_state_rows(cgraph, i, GGML_OP_CONCAT, &reshape)) >= 0) {
-+                const ggml_tensor * concat = cgraph->nodes[j];
-+                for (int k = j + 1; k < cgraph->n_nodes; ++k) {
-+                    if (cgraph->nodes[k]->op == GGML_OP_SSM_CONV && cgraph->nodes[k]->src[0] == concat) {
-+                        params->add_alloc_dep(params->user_data, ids, cgraph->nodes[k]);
-+                        params->add_alloc_dep(params->user_data, root(concat->src[1]), cgraph->nodes[k]);
-+                        break;
-+                    }
-+                }
-             }
-         }
-     }
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
-index 1463169..f8c9990 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cu
 +++ b/ggml/src/ggml-cuda/ssm-conv.cu
-@@ -204,3 +204,81 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+@@ -206,3 +206,78 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                            out->nb[2], nc, nr, n_t, n_s, stream);
      }
  }
 +
-+// One decode step of the conv chain GET_ROWS(conv state) -> CONCAT(state, x) ->
-+// CPY(last d_conv-1 columns -> cache row) -> SSM_CONV -> SILU, for one sequence and one token. Each
-+// thread owns one channel: it reads that channel's d_conv-1 state values from the cache row the row ids
-+// name and the channel's new input, writes the shifted window to the cache row of this step, and
-+// computes the convolution with the same expressions and summation order as ssm_conv_f32 at n_t == 1.
-+// The in-place case (both rows the same) is safe because a thread writes only the values it read.
++// One decode step of the conv chain CONCAT(state, x) -> CPY(last d_conv-1 columns -> cache cell) -> SSM_CONV ->
++// SILU, for one sequence and one token. Each thread owns one channel: it reads that channel's d_conv-1 state
++// values and its new input, writes the shifted window to the cache cell, and computes the convolution with the
++// same expressions and summation order as ssm_conv_f32 at n_t == 1. The in-place case (the state is the cell)
++// is safe because a thread writes only the values it read.
 +template <size_t d_conv>
-+static __global__ void ssm_conv_step_silu_f32(const float * cache, const int32_t * ids, const int64_t row_stride,
-+                                              const float * x_new, const int64_t x_new_stride,
++static __global__ void ssm_conv_step_silu_f32(const float * state_in, const float * x_new, const int64_t x_new_stride,
 +                                              const float * w_ptr, const int w_nb1, float * state_out,
 +                                              float * dst, const int nr) {
 +    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -271,7 +329,7 @@ index 1463169..f8c9990 100644
 +        return;
 +    }
 +
-+    const float * state_in = cache + (int64_t) ids[0] * row_stride + (int64_t) tid * (d_conv - 1);
++    const float * s_in     = state_in + (int64_t) tid * (d_conv - 1);
 +    const int     stride_w = w_nb1 / sizeof(float);
 +
 +    float x[d_conv] = { 0.0f };
@@ -286,7 +344,7 @@ index 1463169..f8c9990 100644
 +
 +#pragma unroll
 +    for (size_t j = 0; j < d_conv - 1; j++) {
-+        x[j] = state_in[j];
++        x[j] = s_in[j];
 +    }
 +    x[d_conv - 1] = x_new[tid * x_new_stride];
 +
@@ -313,8 +371,7 @@ index 1463169..f8c9990 100644
 +}
 +
 +void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * ssm_conv, ggml_tensor * silu,
-+                                const float * cache, const int32_t * ids, int64_t row_stride,
-+                                const float * x_new, int64_t x_new_stride, float * state_out) {
++                                const float * state_in, const float * x_new, int64_t x_new_stride, float * state_out) {
 +    const ggml_tensor * w  = ssm_conv->src[1];
 +    const int64_t       nc = w->ne[0];
 +    const int           nr = (int) silu->ne[0];
@@ -324,27 +381,25 @@ index 1463169..f8c9990 100644
 +    const dim3   blocks((nr + threads - 1) / threads, 1, 1);
 +    cudaStream_t stream  = ctx.stream();
 +    if (nc == 4) {
-+        ssm_conv_step_silu_f32<4><<<blocks, threads, 0, stream>>>(cache, ids, row_stride, x_new, x_new_stride,
++        ssm_conv_step_silu_f32<4><<<blocks, threads, 0, stream>>>(state_in, x_new, x_new_stride,
 +            (const float *) w->data, (int) w->nb[1], state_out, (float *) silu->data, nr);
 +    } else {
-+        ssm_conv_step_silu_f32<3><<<blocks, threads, 0, stream>>>(cache, ids, row_stride, x_new, x_new_stride,
++        ssm_conv_step_silu_f32<3><<<blocks, threads, 0, stream>>>(state_in, x_new, x_new_stride,
 +            (const float *) w->data, (int) w->nb[1], state_out, (float *) silu->data, nr);
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
-index 8514ca8..a9c7b22 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cuh
 +++ b/ggml/src/ggml-cuda/ssm-conv.cuh
-@@ -1,3 +1,11 @@
+@@ -1,3 +1,10 @@
  #include "common.cuh"
  
  void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
 +
-+// (see ggml_cuda_try_defer_state_rows in ggml-cuda.cu) the decode-step conv chain with the state read from and
-+// written to the cache directly
++// the decode-step conv chain with the state read and the cache cell written in the same kernel
++// (ggml_cuda_try_conv_step in fusion.cu)
 +bool ggml_cuda_ssm_conv_step_supported(const ggml_tensor * ssm_conv, const ggml_tensor * silu);
 +
 +void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * ssm_conv, ggml_tensor * silu,
-+                                const float * cache, const int32_t * ids, int64_t row_stride,
-+                                const float * x_new, int64_t x_new_stride, float * state_out);
++                                const float * state_in, const float * x_new, int64_t x_new_stride, float * state_out);

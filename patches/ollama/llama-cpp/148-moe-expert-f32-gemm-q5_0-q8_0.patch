@@ -1,6 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232, applied after
-118): patch 118's grouped fp32 GEMM also takes MoE experts in Q5_0 and
-Q8_0, which Gemma 4 26B-A4B uses for its down projections.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): patch 118's
+grouped fp32 GEMM also takes MoE experts in Q5_0 and Q8_0, which Gemma 4
+26B-A4B uses for its down projections.
 gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4), as 118.
 
 WHY
@@ -69,8 +69,34 @@ which the CPU's own repacked and plain code paths differ on this model.
 Greedy chat answers over a 2,000-token passage differ in wording from
 mmq's and state the same facts.
 
+Re-verified on an RX 590 with llama.cpp b12734, development build on top of
+the B2 set, 106, 127, 137 and 118 (libggml-hip.so md5 eb6160c6465c) in image
+b2-ollama:b12734 (32e23e2b7e94). b12734's mmq is faster at this shape than
+b11232's, so the gain at 512 tokens is smaller. test-backend-ops perf at
+Gemma 4's down shape, without -> with the patch: Q5_0 11.67 -> 5.28 ms at
+512 tokens and 32.82 -> 13.46 ms at 2048, Q8_0 11.72 -> 5.14 ms and 36.88 ->
+13.28 ms; the Q4_K gate/up call unchanged (10.35 / 10.50 ms). MUL_MAT_ID
+passes 1160/1160 against the CPU backend with every patch of this set (83
+added cases, among them Gemma 4's down shape at 300-2048 tokens in Q5_0 and
+Q8_0) and the full test-backend-ops run 21004/21004 on image
+b4-ollama:b12734 (a7ad8e9d2ffd). Gemma 4 26B-A4B with every expert in system
+RAM (llama-bench -ncmoe 99, pp2048 in 512-token batches): 87.6 -> 93.2 tok/s
+(+6.5%, with other jobs loading the host; every expert crosses PCIe per
+batch, so the GEMM is a small share there). Against CPU logits on the
+plain-text stream (6 chunks of 2048 tokens, every patch of this set): KLD
+0.012253 +- 0.0018, the same as the old stack with this patch, against
+0.011192 +- 0.0010 for the build without this set (B2's patches only, where
+mmq rounds the activations to 8 bits as the CPU does).
+
+b12973
+------
+The diff carries over unchanged on top of 118. On b12973 Gemma 4's
+down experts (Q8_0 and Q5_0) carry per-expert weight scales; the
+dispatcher applies them after this GEMM, as for 118's types.
+
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
-index db6ea75..7b44884 100644
 --- a/ggml/src/ggml-cuda/mmid-f32.cuh
 +++ b/ggml/src/ggml-cuda/mmid-f32.cuh
 @@ -1,6 +1,6 @@
@@ -90,7 +116,7 @@ index db6ea75..7b44884 100644
  
  // Below this many tokens per expert on average most tiles hold one partly
  // filled wave of 16 tokens, so the dequantization, done once per tile, is
-@@ -79,8 +79,9 @@ static __device__ __forceinline__ void mmid_f32_put4(float * v, const int i, con
+@@ -44,8 +44,9 @@ static __device__ __forceinline__ void mmid_f32_put4(float * v, const int i, con
  // The weight operand of one stage for one thread: VPT consecutive K values of
  // one row, starting at value VPT*part of the 32-value stage. load() issues the
  // global loads; dequant() runs after the stage's multiply-adds, when they have
@@ -102,7 +128,7 @@ index db6ea75..7b44884 100644
  template <ggml_type type, int VPT> struct mmid_f32_wq;
  
  template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q4_K, VPT> {
-@@ -173,6 +174,78 @@ template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q6_K, VPT> {
+@@ -138,6 +139,78 @@ template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q6_K, VPT> {
      }
  };
  
@@ -181,7 +207,7 @@ index db6ea75..7b44884 100644
  // dst[ids_dst[j], mt*BM + r] = sum_k W_e[r, k] * src1[ids_src1[j], k] for the
  // tokens j of one tile entry. A block of NW waves computes 128 weight rows x
  // 16*NW tokens. A wave takes one group of 16 tokens for all 128 rows, each
-@@ -365,8 +438,10 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+@@ -330,8 +403,10 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
          return false;
      }
  
@@ -194,18 +220,18 @@ index db6ea75..7b44884 100644
          ne03 == 1 && ne13 == 1 && ne1 == n_expert_used && ids->nb[0] == sizeof(int32_t) &&
          src1->type == GGML_TYPE_F32 && nb10 == sizeof(float) && nb11 % 16 == 0 && nb12 % nb11 == 0 &&
          (uintptr_t) src1->data % 16 == 0 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
-@@ -407,12 +482,15 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+@@ -369,12 +444,15 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
      const char * y = (const char *) src1->data;
      float      * d = (float *) dst->data;
      const int64_t s1 = nb1 / sizeof(float);
 -    if (src0->type == GGML_TYPE_Q4_K) {
 -        mmid_f32_gemm<GGML_TYPE_Q4_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
--            ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
+-            ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles);
 -    } else {
 -        mmid_f32_gemm<GGML_TYPE_Q6_K><<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
 +    auto launch = [&](auto kernel) {
 +        kernel<<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
-             ids_src1.get(), ids_dst.get(), tiles.get(), n_tiles.get(), d, s1, ne00, m_tiles);
+             ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles);
 +    };
 +    switch (src0->type) {
 +        case GGML_TYPE_Q4_K: launch(mmid_f32_gemm<GGML_TYPE_Q4_K>); break;

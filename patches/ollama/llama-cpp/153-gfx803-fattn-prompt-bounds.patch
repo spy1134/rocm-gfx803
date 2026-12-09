@@ -1,0 +1,104 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+129, 130, 131 and 133): new lower bounds (min_rows) for the gfx803 prompt
+attention kernels of patches 129-131, from a crossover run against
+b12734's tile kernel.
+gfx803-specific: the bounds are read only on the GCN4 path of patch 129.
+
+WHY
+---
+Patches 129-131 send a prompt batch to their kernels only from a number of
+query rows on, below which the tile kernel was faster on llama.cpp b11232.
+On b12734 the tile kernel is a different build (patches 101, 128 and 133's
+reductions change its register allocation), and the bounds no longer sit
+at the crossover. A run of test-backend-ops perf on an RX 590 (4 K/V
+heads, 4,096 keys, head 64 with an f16 cache, heads 128 and 256 with a
+q8_0 cache, 2-256 query rows, GQA 1, 2, 4, 6 and 8, both kernels forced
+per case through a measuring switch) found, for the tile kernel b12734
+runs with patch 133 (3% margin):
+
+    head   GQA        tile kernel wins up to   prompt kernel wins from   bound before
+    256    1-8        (2 rows: equal)          3 rows                    1 / 24 / 32
+    128    1          (2 rows: equal)          3 rows                    24
+    128    2          8 rows                   16 rows                   64
+    128    4, 8       4 rows                   8 rows                    64
+    128    6          8 rows                   12 rows                   64
+    64     1          32 rows                  48 rows                   48
+    64     2          32 rows                  96 rows                   96
+    64     4, 6, 8    64 rows                  96 rows                   192 / 96 / 384
+
+Between 3 rows and the old bounds, the tile kernel took up to 22x the time
+at head 256 (GQA 8, 24 rows: 39.9 against 1.79 ms). Batches of that size
+are short prompts and follow-up chat turns, MTP verify batches with two or
+more drafts, and parallel requests. At two rows both settings read the
+same time: those batches go to patch 102's decode kernel.
+
+WHAT
+----
+ggml_cuda_flash_attn_ext_gcn4_prompt: head 64 from 48 rows where the tile
+kernel would serve one query head per K/V head, else from 96; head 96 as
+before (24 / 8); head 128 from 3 rows for one head, 12 for two (GQA 2 and
+6), 8 for four or eight; head 256 at any batch for one head, else from 3
+rows. The other head sizes keep 48 rows per head served together. The
+comment above the bounds states the new crossovers.
+
+Only which kernel serves a batch changes; both are verified against the
+CPU backend by test-backend-ops (patches 129-131 and 101).
+
+Verified on an RX 590 (correctness only): test-backend-ops
+FLASH_ATTN_EXT 4370/4370 (stock cases) and 6421/6421 (the gfx803 kernel
+cases, also with fully masked rows). Qwen3.6 35B-A3B (head 256, GQA 8;
+its 16-token batches go to the prompt kernel with this patch, to the tile
+kernel without), llama-perplexity against the CPU backend at 16-token
+batches: KL divergence 0.005611 +- 0.000204, same top token 96.33%;
+without the patch 0.005427 +- 0.000205, 96.53% (within one standard
+error); default batch 0.005155.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE for speed (the head-128 bounds were
+measured with patch 133's reductions in the head-128 tiles, which the
+reworked 133 keeps; a crossover run with the final library is owed).
+
+b12973
+------
+The bounds were set against b12734's tile kernel. b12973 rewrote that
+kernel's data loading and its sum reduction (see patch 133), so the
+crossovers may have moved; the bounds carry unchanged.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
+--- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
++++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
+@@ -1179,11 +1179,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+ 
+     // The kernels above pad a batch to whole blocks of query rows, so for small batches the tile
+     // kernel is faster, above all where it serves the query heads of one K/V head together.
+-    // Crossovers on an RX 590 (8 or 4 K/V heads, 1024-16384 keys): head sizes 40-80 at about 48
+-    // query rows per head the tile kernel serves; 96 and 128 at 24 query rows where it serves one
+-    // head, else at 64 for 128 and at 8 for 96, whose grouped tiles are 10-20x slower; 256 at any
+-    // batch where it serves one head (2-12x faster), else at 24 query rows for two heads and 32
+-    // for four or eight.
++    // Crossovers against b12734's tile kernel on an RX 590 (4 K/V heads, 4,096 keys): head sizes 40, 72 and 80 at
++    // about 48 query rows per head the tile kernel serves; 64 at 48 rows for one head, else at 96; 96 at 24 rows for
++    // one head, else at 8; 128 at 3 rows for one head, 12 for two (GQA 2 and 6), 8 for four or eight; 256 at any
++    // batch for one head, else at 3 rows (the grouped head-256 tile kernel is 2-22x slower at 3-31 rows).
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
+     int tile_heads = 1;
+     if (mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
+@@ -1196,10 +1195,14 @@ static bool ggml_cuda_flash_attn_ext_gcn4_prompt(ggml_backend_cuda_context & ctx
+         return false;
+     }
+     int min_rows = 48*tile_heads;
+-    if (K->ne[0] == 256) {
+-        min_rows = tile_heads == 1 ? 1 : tile_heads == 2 ? 24 : 32;
+-    } else if (K->ne[0] >= 96) {
+-        min_rows = tile_heads == 1 ? 24 : K->ne[0] == 96 ? 8 : 64;
++    if (K->ne[0] == 64) {
++        min_rows = tile_heads == 1 ? 48 : 96;
++    } else if (K->ne[0] == 96) {
++        min_rows = tile_heads == 1 ? 24 : 8;
++    } else if (K->ne[0] == 128) {
++        min_rows = tile_heads == 1 ? 3 : tile_heads == 2 ? 12 : 8;
++    } else if (K->ne[0] == 256) {
++        min_rows = tile_heads == 1 ? 1 : 3;
+     }
+     if (Q->ne[1] < min_rows || max_bias != 0.0f || logit_softcap != 0.0f || sinks || K->ne[0] != V->ne[0]) {
+         return false;

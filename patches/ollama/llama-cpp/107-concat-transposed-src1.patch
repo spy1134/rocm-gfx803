@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): CONCAT along
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): CONCAT along
 dim 0 with a transposed second operand goes through shared-memory tiles.
 
 WHY
@@ -38,11 +38,24 @@ when src1's ne[1] is its contiguous index and dst is contiguous along dim
 0; the first ne00 columns of each dst row come from src0 in the same
 launch. Every other case keeps the existing kernels.
 
+Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734
+(32e23e2b7e94): test-backend-ops CONCAT passes, including upstream's
+transposed cases (v=16 and the DeltaNet conv-input shapes); rocprof of one
+2048-token Qwen3.6 35B-A3B chunk (llama-perplexity, default batch): the
+transposed concat 2.14 ms -> 0.29 ms per call (150 calls, 321 -> 43 ms),
+perplexity 5.2665 both ways.
+
+b12973
+------
+The diff carries over unchanged; concat.cu's dim-0 path is the same in
+b12973.
+
+Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+
 diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
-index 6df89013c..e085d0275 100644
 --- a/ggml/src/ggml-cuda/concat.cu
 +++ b/ggml/src/ggml-cuda/concat.cu
-@@ -139,6 +139,63 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+@@ -229,6 +229,63 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
      }
  }
  
@@ -106,7 +119,7 @@ index 6df89013c..e085d0275 100644
  template <typename T>
  static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
      if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
-@@ -160,6 +217,16 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+@@ -250,6 +307,16 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
  
          CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
          CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));

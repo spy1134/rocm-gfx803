@@ -1,5 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): reserve a
-multimodal projector's memory on the device it runs on when fitting the model.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): reserve a
+multimodal projector's memory on the device it runs on when fitting the
+model.
 
 WHY
 ---
@@ -29,15 +30,40 @@ The projector's per-device memory is matched against the model's device list:
 --device when given, otherwise the order the model uses (RPC servers, then
 discrete GPUs, then integrated GPUs only when there is no discrete one).
 Memory on a device outside that list, such as the CPU, has no fit target and
-is not added. Same model and 8k context on the RX 590: projector on the GPU,
+is not added. The model's own selection has two more rules that this list
+does not repeat: a GPU whose device id an earlier GPU already reported is
+skipped, and integrated GPUs are kept from one backend only. Both matter
+only with several GPUs; there a projector on such a skipped device gets no
+target, as before. Same model and 8k context on the RX 590: projector on the GPU,
 the margin becomes 1024 + 1149 MiB and 30 of 33 layers are offloaded;
 projector on the CPU, the margin stays 1024 MiB and all 33 are offloaded.
 
+Re-verified on an RX 590 with llama.cpp b12734 inside Ollama 0.40.19
+(image b2-ollama:b12734, 32e23e2b7e94, against the same build without
+it): Qwen3.5 4B with its 0.9 GB F16 projector on the GPU, Ollama's fit
+target 525 MiB. Without the patch the fit keeps 549 MiB free: the
+projector's 865 MiB on ROCm0 go to the registry index of the GPU, which is
+no device, and the 25 MiB it keeps in host memory go to index 0, the GPU.
+With the patch it keeps 1,389 MiB (525 + 865). Run directly from a build
+directory, where the HIP backend is registered before the CPU, both
+builds keep 1,888 MiB (1024 + 865), so the patch changes nothing there.
+
+On b12973
+---------
+The fit block is unchanged: fit_params_target is still indexed by the
+backend registry, and the block now runs only on the first load (on a
+resume the target already holds the projector), which the patch keeps.
+Ollama 0.40.21 also adds the projector's size plus 1 GiB to
+LLAMA_ARG_FIT_TARGET when it starts llama-server, unless that variable is
+already in its environment; with it unset the projector is counted twice,
+once by Ollama and once here.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 611e82a..37fd0f1 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1083,16 +1083,42 @@ private:
+@@ -1314,16 +1314,42 @@ private:
                  }
                  SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
                  GGML_ASSERT(!params_base.fit_params_target.empty());

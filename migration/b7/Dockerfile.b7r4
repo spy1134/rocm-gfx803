@@ -1,0 +1,260 @@
+# syntax=docker/dockerfile:1
+# B7's patch set (migration/b7/Dockerfile.b7: B6's merged set plus 151, 152, 153 and the reworked 133, the same
+# marker checks) built with A8's ROCm 10.2 recipe (migration/a8/Dockerfile.a8: the 10.2 toolchain and base, the
+# HIP_DEVICE_FLAGS of variant c, the bundled ROCm libraries removed). Against a8-ollama on the same base only B7's
+# patch changes differ.
+#
+# HIP_DEVICE_FLAGS and the stripped ROCm libraries: see Dockerfile.a8, whose reasons hold here unchanged.
+#
+# Changes against a plain Ollama build, for measuring only: test targets on; llama-perplexity parses special tokens;
+# test-backend-ops carries migration/m1/tbo-m1-cases.patch (extra cases behind environment variables), so the stock
+# run is unchanged.
+#
+#   docker build --build-arg JOBS=8 -t b7-ollama:b12734-r4 -f migration/b7/Dockerfile.b7r4 .
+# (context = the repository root, for patches/ and migration/m1/)
+ARG BASE_IMAGE=rocm-gfx803:rocm10.2-r4
+ARG BUILDER_IMAGE=rocm-gfx803:rocm10.2-r4-toolchain
+
+FROM ${BUILDER_IMAGE} AS b7-builder
+ARG OLLAMA_REF=8ae8acb81afba9c3c67adf08190964eb7d1207ef
+ARG ROCM_ARCH=gfx803
+ARG JOBS=6
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git curl ca-certificates cmake ninja-build build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/ollama/ollama.git /ollama \
+    && git -C /ollama checkout "$OLLAMA_REF" \
+    && [ "$(cat /ollama/LLAMA_CPP_VERSION)" = b12734 ]
+WORKDIR /ollama
+
+RUN curl -fsSL "https://go.dev/dl/go$(awk '/^go / { print $2 }' go.mod).linux-amd64.tar.gz" \
+    | tar xz -C /usr/local
+ENV PATH=/usr/local/go/bin:$PATH
+
+RUN sed -i 's/set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)/set(LLAMA_BUILD_TESTS ON CACHE BOOL "" FORCE)/' \
+        llama/server/CMakeLists.txt \
+    && grep -q 'set(LLAMA_BUILD_TESTS ON CACHE BOOL "" FORCE)' llama/server/CMakeLists.txt
+
+# Ollama applies every *.patch under llama/compat to each llama.cpp fetch, in
+# filename order. The server and scheduler-side patches go in before the CPU
+# build, because the CPU build provides llama-server, libllama, libllama-common
+# and libggml-base; the HIP patches after it.
+COPY patches/ollama/llama-cpp-server/090-mmproj-fit-target-device.patch llama/compat/gfx803-server/
+COPY patches/ollama/llama-cpp-sched/112-moe-shared-expert-overlap.patch \
+     patches/ollama/llama-cpp-sched/139-sched-async-host-copies.patch \
+     patches/ollama/llama-cpp-sched/140-moe-hot-experts.patch \
+     patches/ollama/llama-cpp-sched/146-gemma4-dense-mlp-overlap.patch \
+     patches/ollama/llama-cpp-sched/149-moe-expert-scales-in-vram.patch \
+     patches/ollama/llama-cpp-sched/151-sched-early-host-inputs.patch \
+     patches/ollama/llama-cpp-sched/152-moe-down-scale-after-merge.patch \
+     llama/compat/gfx803-sched/
+COPY migration/m1/tbo-m1-cases.patch /tmp/tbo-m1-cases.patch
+ARG S=build/llama-server-cpu/_deps/llama_cpp-src
+RUN cmake -S llama/server --preset cpu \
+    && [ "$(git -C $S rev-parse HEAD)" = 52f6e0247a5a7b0aecaa8e70ac128f6942899c4c ] \
+    && sed -i 's/common_tokenize(ctx, params.prompt, true);/common_tokenize(ctx, params.prompt, true, true);/' $S/tools/perplexity/perplexity.cpp \
+    && [ "$(grep -c 'common_tokenize(ctx, params.prompt, true, true);' $S/tools/perplexity/perplexity.cpp)" = 2 ] \
+    && git -C $S apply /tmp/tbo-m1-cases.patch \
+    && grep -q gcn4_fattn_extra_eval $S/tests/test-backend-ops.cpp \
+    && grep -q B3_SKIP_IDS_MMVQ $S/tests/test-backend-ops.cpp \
+    && grep -q TBO_MASKED_ROWS $S/tests/test-backend-ops.cpp \
+    && { grep -q fit_devs $S/tools/server/server-context.cpp \
+         || { echo "090-mmproj-fit-target-device.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF 'exps(?!\\.scale)' $S/common/common.h \
+         && [ "$(grep -cF 'exps(?!\\.scale)' $S/common/fit.cpp)" = 2 ] \
+         || { echo "149-moe-expert-scales-in-vram.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q 'mutable ggml_tensor \* moe_overlap' $S/src/llama-graph.h \
+         && grep -q 'moe_overlap = ffn_shexp;' $S/src/models/qwen35moe.cpp \
+         && grep -q 'moe_overlap = ffn_shexp;' $S/src/models/qwen3next.cpp \
+         && grep -q LLAMA_MOE_OVERLAP $S/src/llama-graph.cpp \
+         || { echo "112-moe-shared-expert-overlap.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q GGML_SCHED_HOST_READ_EVENT $S/ggml/src/ggml-backend.cpp \
+         || { echo "139-sched-async-host-copies.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q slot_map_fixed $S/src/llama-moe-cache.cpp \
+         && grep -q 'so it lives on the device with the banks' $S/src/llama-moe-cache.cpp \
+         && grep -q -- '--moe-cache-list' $S/common/arg.cpp \
+         && grep -q 'a MoE cache of' $S/common/fit.cpp \
+         || { echo "140-moe-hot-experts.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q 'moe_overlap = cur_mlp;' $S/src/models/gemma4.cpp \
+         || { echo "146-gemma4-dense-mlp-overlap.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q GGML_SCHED_EARLY_HOST_INPUTS $S/ggml/src/ggml-backend.cpp \
+         || { echo "151-sched-early-host-inputs.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q 'down_scales = build_expert_scales(down_exps_s, selected_experts);' $S/src/llama-graph.cpp \
+         || { echo "152-moe-down-scale-after-merge.patch was not applied" >&2; exit 1; }; } \
+    && nice -n 15 cmake --build build/llama-server-cpu --parallel "$JOBS" \
+    && cmake --install build/llama-server-cpu --component llama-server --strip \
+    && { grep -qF 'exps(?!' dist/lib/ollama/libllama-common.so.1.* \
+         || { echo "the installed libllama-common.so lacks 149-moe-expert-scales-in-vram.patch" >&2; exit 1; }; } \
+    && { grep -q moe-cache-list dist/lib/ollama/libllama-common.so.1.* \
+         && grep -q slot_map_fixed dist/lib/ollama/libllama.so.1.* \
+         || { echo "the installed libraries lack 140-moe-hot-experts.patch" >&2; exit 1; }; } \
+    && { grep -q GGML_SCHED_HOST_READ_EVENT dist/lib/ollama/libggml-base.so.1.* \
+         || { echo "the installed libggml-base.so lacks 139-sched-async-host-copies.patch" >&2; exit 1; }; } \
+    && { grep -q GGML_SCHED_EARLY_HOST_INPUTS dist/lib/ollama/libggml-base.so.1.* \
+         || { echo "the installed libggml-base.so lacks 151-sched-early-host-inputs.patch" >&2; exit 1; }; }
+
+COPY patches/ollama/llama-cpp/100-gfx803-mmq-tile-table.patch \
+     patches/ollama/llama-cpp/101-gfx803-fattn-tile.patch \
+     patches/ollama/llama-cpp/102-gfx803-fattn-decode.patch \
+     patches/ollama/llama-cpp/103-gfx803-mmvq-two-rows.patch \
+     patches/ollama/llama-cpp/104-gfx803-sdwa-dp4a.patch \
+     patches/ollama/llama-cpp/105-gfx803-q5k-decode.patch \
+     patches/ollama/llama-cpp/106-gfx803-cublas-prompt.patch \
+     patches/ollama/llama-cpp/107-concat-transposed-src1.patch \
+     patches/ollama/llama-cpp/111-mmvq-reuse-quantized-src1.patch \
+     patches/ollama/llama-cpp/113-mmv-fuse-add-through-reshape.patch \
+     patches/ollama/llama-cpp/114-gdn-state-from-cache-row.patch \
+     patches/ollama/llama-cpp/115-ssm-conv-decode-step.patch \
+     patches/ollama/llama-cpp/116-moe-tail-norm-q8_1.patch \
+     patches/ollama/llama-cpp/117-gdn-prefill-column-kernel.patch \
+     patches/ollama/llama-cpp/118-moe-expert-f32-gemm.patch \
+     patches/ollama/llama-cpp/119-moe-weighted-reduction-x4.patch \
+     patches/ollama/llama-cpp/122-mmvq-shared-input-group.patch \
+     patches/ollama/llama-cpp/127-gcn4-cublas-dst-pad.patch \
+     patches/ollama/llama-cpp/128-gfx803-fattn-tile-ncols2-1.patch \
+     patches/ollama/llama-cpp/129-gfx803-fattn-prompt.patch \
+     patches/ollama/llama-cpp/130-gfx803-fattn-prompt-d128.patch \
+     patches/ollama/llama-cpp/131-gfx803-fattn-prompt-d256.patch \
+     patches/ollama/llama-cpp/132-gcn4-cublas-fp16-f32-compute.patch \
+     patches/ollama/llama-cpp/133-gcn4-dpp-butterfly.patch \
+     patches/ollama/llama-cpp/135-gcn4-mmvf-f32-unroll.patch \
+     patches/ollama/llama-cpp/136-gcn4-fattn-prompt-head-order.patch \
+     patches/ollama/llama-cpp/137-gcn4-prompt-gemm-pad-tokens.patch \
+     patches/ollama/llama-cpp/138-fattn-combine-masked-row.patch \
+     patches/ollama/llama-cpp/141-mmvq-skip-unselected-expert.patch \
+     patches/ollama/llama-cpp/144-gfx803-fattn-decode-d512.patch \
+     patches/ollama/llama-cpp/145-gfx803-fattn-prompt-d512-gemm.patch \
+     patches/ollama/llama-cpp/148-moe-expert-f32-gemm-q5_0-q8_0.patch \
+     patches/ollama/llama-cpp/153-gfx803-fattn-prompt-bounds.patch \
+     llama/compat/gfx803/
+ARG H=build/llama-server-rocm_v7_2/_deps/llama_cpp-src/ggml/src/ggml-cuda
+# Declared here and not at the top of the stage: a build argument is part of the cache key of every later step, so a
+# new value rebuilds only the HIP tree.
+ARG HIP_DEVICE_FLAGS="-mllvm -amdgpu-sched-spill-area-revert=1 -Xarch_device -fno-slp-vectorize"
+RUN CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ \
+    cmake -S llama/server --preset rocm_v7_2_user_arch \
+        -DAMDGPU_TARGETS="$ROCM_ARCH" -DCMAKE_PREFIX_PATH=/opt/rocm \
+        -DCMAKE_HIP_FLAGS="-parallel-jobs=4 $HIP_DEVICE_FLAGS" \
+    && h=$(sed -n 's/^CMAKE_HIP_FLAGS:STRING=//p' build/llama-server-rocm_v7_2/CMakeCache.txt) \
+    && { [ "$(echo $h)" = "$(echo -parallel-jobs=4 $HIP_DEVICE_FLAGS)" ] \
+         || { echo "HIP_DEVICE_FLAGS did not reach CMAKE_HIP_FLAGS (cache: $h)" >&2; exit 1; }; } \
+    && { grep -q "v_mul_i32_i24 %1, sext(%3), sext(%4)" $H/common.cuh \
+         && grep -q "vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMQ, true>" $H/mmq-vec-dot.cuh \
+         || { echo "104-gfx803-sdwa-dp4a.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q "meta = \*(const int4 \* __restrict__)bq5_K" $H/vecdotq.cuh \
+         || { echo "105-gfx803-q5k-decode.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q concat_dim0_src1_transposed $H/concat.cu \
+         || { echo "107-concat-transposed-src1.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF moe_weighted_reduction_f32_x4 $H/moe-weighted-reduction.cu \
+         || { echo "119-moe-weighted-reduction-x4.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF 'cc == GGML_CUDA_CC_GCN4 && !prefer_f32_output' $H/ggml-cuda.cu \
+         || { echo "132-gcn4-cublas-fp16-f32-compute.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "#pragma unroll 8" $H/mmvf.cu \
+         || { echo "135-gcn4-mmvf-f32-unroll.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "VKQ_denominator > 0.0f ? VKQ_numerator / VKQ_denominator : 0.0f" $H/fattn-common.cuh \
+         || { echo "138-fattn-combine-masked-row.patch was not applied" >&2; exit 1; }; } \
+    && { [ "$(grep -c 'this expert runs on another device' $H/mmvq.cu)" = 2 ] \
+         || { echo "141-mmvq-skip-unselected-expert.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "return ggml_cuda_mmq_get_config_gcn4(type, J, fallback);" $H/mmq.cuh \
+         && [ "$(grep -cF 'return ggml_cuda_mmq_get_config_gcn4(type, J, fallback);' $H/mmq.cuh)" = 2 ] \
+         && grep -qF "ggml_cuda_mmq_get_config_gcn4(ggml_type type, int J, bool fallback)" $H/mmq-config-gcn4.cuh \
+         || { echo "100-gfx803-mmq-tile-table.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "uint32_t ggml_cuda_fattn_tile_get_config_amd_gcn4(const int DKQ, const int DV, const int ncols)" $H/fattn-tile.cuh \
+         || { echo "101-gfx803-fattn-tile.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "ggml_cuda_fattn_tile_gcn4_ncols2_1_max_ncols(DKQ) < 32" $H/fattn-tile.cuh \
+         || { echo "128-gfx803-fattn-tile-ncols2-1.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "to_fp32_ld_cuda_t ggml_get_to_fp32_ld_cuda(ggml_type type, int64_t ne00)" $H/convert.cu \
+         && grep -qF "ne11 >= GCN4_CUBLAS_MIN_BATCH" $H/ggml-cuda.cu \
+         && grep -qF "fast_fp16_hardware_available(cc) && cc != GGML_CUDA_CC_GCN4" $H/ggml-cuda.cu \
+         || { echo "106-gfx803-cublas-prompt.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "gated_delta_net_col_cuda<KDA, keep_rs_t>" $H/gated_delta_net.cu \
+         || { echo "117-gdn-prefill-column-kernel.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "if (!fusion && ggml_cuda_mmid_f32(ctx, src0, src1, ids, dst))" $H/mmq.cu \
+         && grep -qF "mmid_f32_gemm<GGML_TYPE_Q4_K>" $H/mmid-f32.cuh \
+         || { echo "118-moe-expert-f32-gemm.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "ggml_cuda_pool_alloc<float> gcn4_dst_pad" $H/ggml-cuda.cu \
+         || { echo "127-gcn4-cublas-dst-pad.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "ne11_gemm = ne11_up;" $H/ggml-cuda.cu \
+         || { echo "137-gcn4-prompt-gemm-pad-tokens.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "launch(mmid_f32_gemm<GGML_TYPE_Q5_0>)" $H/mmid-f32.cuh \
+         || { echo "148-moe-expert-f32-gemm-q5_0-q8_0.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_flash_attn_ext_gcn4_decode $H/fattn.cu \
+         || { echo "102-gfx803-fattn-decode.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_flash_attn_ext_gcn4_prompt $H/fattn.cu \
+         || { echo "129-gfx803-fattn-prompt.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q split_kv_for_tail $H/fattn-common.cuh \
+         && grep -q flash_attn_gcn4_prompt_qreg $H/fattn-gcn4-prompt.cuh \
+         || { echo "130-gfx803-fattn-prompt-d128.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q flash_attn_gcn4_prompt_qreg16 $H/fattn-gcn4-prompt.cuh \
+         || { echo "131-gfx803-fattn-prompt-d256.patch was not applied" >&2; exit 1; }; } \
+    && { [ "$(grep -c 'const int tile_x   = (lin/gqa) % gridDim.x;' $H/fattn-gcn4-prompt.cuh)" = 2 ] \
+         || { echo "136-gcn4-fattn-prompt-head-order.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q 'ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<512>' $H/fattn-gcn4-decode.cuh \
+         || { echo "144-gfx803-fattn-decode-d512.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_flash_attn_ext_gcn4_gemm_applies $H/fattn.cu \
+         || { echo "145-gfx803-fattn-prompt-d512-gemm.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "KQ_sum[j_VKQ] > 0.0f ? dst_val/KQ_sum[j_VKQ] : 0.0f" $H/fattn-vec.cuh \
+         && grep -qF "KQ_sum[jc0] > 0.0f ? 1.0f/KQ_sum[jc0] : 0.0f" $H/fattn-tile.cuh \
+         || { echo "138-fattn-combine-masked-row.patch (vector and tile kernels) was not applied" >&2; exit 1; }; } \
+    && { grep -qF "KQ_sum_c > 0.0f ? val/KQ_sum_c : 0.0f" $H/fattn-gcn4-decode.cuh \
+         || { echo "102-gfx803-fattn-decode.patch (masked-row guard) was not applied" >&2; exit 1; }; } \
+    && { [ "$(grep -c mmvq_gcn4_two_rows $H/mmvq.cu)" = 2 ] \
+         || { echo "103-gfx803-mmvq-two-rows.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q invalidate_if_written $H/common.cuh \
+         || { echo "111-mmvq-reuse-quantized-src1.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_try_fuse_mm_reshape_add $H/ggml-cuda.cu \
+         || { echo "113-mmv-fuse-add-through-reshape.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_gated_delta_net_state_from_rows_ok $H/gated_delta_net.cu \
+         || { echo "114-gdn-state-from-cache-row.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ssm_conv_step_silu_f32 $H/ssm-conv.cu \
+         || { echo "115-ssm-conv-decode-step.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q "template <int block_size, bool has_split, bool has_scale>" $H/norm.cu \
+         || { echo "116-moe-tail-norm-q8_1.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q mul_mat_vec_q_group $H/mmvq.cu \
+         || { echo "122-mmvq-shared-input-group.patch was not applied" >&2; exit 1; }; } \
+    && { grep -q ggml_cuda_butterfly_xor $H/common.cuh \
+         && grep -q flash_attn_tile_shuffle_reduce $H/fattn-tile.cuh \
+         || { echo "133-gcn4-dpp-butterfly.patch was not applied" >&2; exit 1; }; } \
+    && { grep -qF "min_rows = tile_heads == 1 ? 3 : tile_heads == 2 ? 12 : 8;" $H/fattn-gcn4-prompt.cuh \
+         || { echo "153-gfx803-fattn-prompt-bounds.patch was not applied" >&2; exit 1; }; } \
+    && nice -n 15 cmake --build build/llama-server-rocm_v7_2 --parallel "$JOBS" \
+    && cmake --install build/llama-server-rocm_v7_2 --component llama-server --strip
+
+RUN find dist/lib/ollama/rocm_v7_2 -mindepth 1 -maxdepth 1 ! -name libggml-hip.so -exec rm -rf {} + \
+    && [ "$(ls dist/lib/ollama/rocm_v7_2)" = libggml-hip.so ] \
+    && { ! find dist/lib/ollama -name 'lib*bl*s*.so*' -o -name 'libamdhip64*' -o -name 'libhsa-runtime64*' \
+             -o -name 'librocsolver*' -o -name 'libhipblaslt*' | grep -q . \
+         || { echo "ROCm libraries are still bundled in the Ollama tree" >&2; exit 1; }; }
+
+RUN mkdir -p /opt/b1/bin \
+    && cp -a build/llama-server-cpu/bin/. /opt/b1/bin/ \
+    && cp -a dist/lib/ollama/rocm_v7_2/libggml-hip.so /opt/b1/bin/ \
+    && ls /opt/b1/bin/test-backend-ops /opt/b1/bin/llama-perplexity /opt/b1/bin/llama-bench /opt/b1/bin/llama-server \
+    && grep -q flash_attn_gcn4_prompt_qreg16 build/llama-server-rocm_v7_2/bin/libggml-hip.so \
+    && grep -q mmid_f32_gemm build/llama-server-rocm_v7_2/bin/libggml-hip.so \
+    && grep -q TBO_MASKED_ROWS /opt/b1/bin/test-backend-ops \
+    || { echo "the installed tools lack the merged changes" >&2; exit 1; }
+
+COPY patches/ollama/ollama/gpu-refresh-timeout.patch /tmp/ollama-patches/
+RUN git apply /tmp/ollama-patches/gpu-refresh-timeout.patch \
+    && { grep -q 'func refreshTimeout' discover/runner.go \
+         || { echo "gpu-refresh-timeout.patch was not applied" >&2; exit 1; }; } \
+    && go test ./discover/ -run 'TestRefreshTimeout' -count=1
+
+ARG OLLAMA_VERSION=0.40.19
+RUN go build -trimpath -buildmode=pie -o /ollama/dist/bin/ollama \
+    -ldflags="-w -s -X=github.com/ollama/ollama/version.Version=$OLLAMA_VERSION -X=github.com/ollama/ollama/server.mode=release" .
+
+FROM ${BASE_IMAGE}
+COPY --from=b7-builder /ollama/dist/bin/ollama /usr/bin/ollama
+COPY --from=b7-builder /ollama/dist/lib/ollama /usr/lib/ollama
+COPY --from=b7-builder /opt/b1/bin /opt/b1/bin
+ENV OLLAMA_HOST=0.0.0.0:11434
+ENV OLLAMA_KV_CACHE_TYPE=q8_0
+ENV HSA_ENABLE_SDMA=1
+ENV ROC_CPU_WAIT_FOR_SIGNAL=1
+ENV GGML_CUDA_DISABLE_GRAPHS=1
+ENTRYPOINT ["/usr/bin/ollama"]
+CMD ["serve"]

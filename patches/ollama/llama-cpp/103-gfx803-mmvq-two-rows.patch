@@ -1,5 +1,6 @@
-llama.cpp (as fetched by Ollama v0.35.1, llama.cpp b11232): faster single-token
-matmuls for K-quant and low-bit IQ models on gfx803.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+102): faster single-token matmuls for K-quant and low-bit IQ models on
+gfx803.
 
 WHY
 ---
@@ -38,29 +39,38 @@ Checked against the CPU backend with test-backend-ops: MUL_MAT 1301/1301,
 MUL_MAT_ID 931/931 (the forced two-row shape for every type passes the same
 suites).
 
+b12973
+------
+The GCN4 table entry and the type list carry over: b12973's mmvq keeps
+the launch helpers (calc_nwarps, calc_rows_per_block) and the
+get_device_table_id split this patch extends; only the surrounding context
+changed. Compiled for gfx803 with the ROCm 10.2 compiler.
+
+The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12734 or b12973.
+
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index a851553..bff8439 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -97,6 +97,7 @@ enum mmvq_parameter_table_id {
-     MMVQ_PARAMETERS_GENERIC = 0,
+@@ -94,6 +94,7 @@ enum mmvq_parameter_table_id {
+     MMVQ_PARAMETERS_PASCAL_DP4A,
      MMVQ_PARAMETERS_TURING,
      MMVQ_PARAMETERS_GCN,
 +    MMVQ_PARAMETERS_GCN4,
+     MMVQ_PARAMETERS_RDNA1,
      MMVQ_PARAMETERS_RDNA2,
      MMVQ_PARAMETERS_RDNA3_0,
-     MMVQ_PARAMETERS_RDNA4,
-@@ -110,6 +111,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
-     return MMVQ_PARAMETERS_RDNA3_0;
- #elif defined(RDNA2) || defined(RDNA3_5)
+@@ -111,6 +112,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+     return MMVQ_PARAMETERS_RDNA1;
+ #elif defined(RDNA2) || defined(RDNA3_5) || defined(RDNA4_M)
      return MMVQ_PARAMETERS_RDNA2;
 +#elif defined(GCN4)
 +    return MMVQ_PARAMETERS_GCN4;
  #elif defined(GCN) || defined(CDNA)
      return MMVQ_PARAMETERS_GCN;
- #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
-@@ -131,6 +134,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
-     if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+ #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+@@ -139,6 +142,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
          return MMVQ_PARAMETERS_RDNA2;
      }
 +    if (cc == GGML_CUDA_CC_GCN4) {
@@ -69,16 +79,16 @@ index a851553..bff8439 100644
      if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
          return MMVQ_PARAMETERS_GCN;
      }
-@@ -449,6 +455,33 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -483,6 +489,33 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
  #endif
  }
  
 +// gfx803 has no integer dot product instructions, so the K-quant and low-bit IQ dot products are
 +// long ALU sequences and single-token decode is instruction-bound rather than bandwidth-bound for
 +// them (Q4_K reaches 127-160 GB/s of the RX 590's ~225, against 222 for q8_0). One warp walking two
-+// rows halves the per-row reduction and launch overhead and keeps more loads in flight per wave:
-+// 11-31% faster per matmul for these types on an RX 590. The other types are at the bandwidth
-+// limit already, and q5_K, q8_0, iq4_xs and q5_1 measured 2-7% slower with two rows.
++// rows halves the per-row reduction and launch overhead and keeps more loads in flight per wave.
++// The other types are at the bandwidth limit already, and q5_K, q8_0, iq4_xs and q5_1 measured
++// 2-7% slower with two rows.
 +static constexpr __host__ __device__ bool mmvq_gcn4_two_rows(ggml_type type) {
 +    switch (type) {
 +        case GGML_TYPE_Q2_K:
@@ -101,9 +111,9 @@ index a851553..bff8439 100644
 +}
 +
  static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
-     if (table_id == MMVQ_PARAMETERS_GENERIC) {
-         switch (ncols_dst) {
-@@ -465,7 +498,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+@@ -503,7 +536,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
              default:
                  return 1;
          }
@@ -113,16 +123,16 @@ index a851553..bff8439 100644
 +    } else if (table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_GCN4) {
          switch (ncols_dst) {
              case 1:
-             case 2:
-@@ -577,7 +612,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+                 return 2;
+@@ -651,7 +686,10 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
  }
  
- static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
--    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
+ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
 +    if (table_id == MMVQ_PARAMETERS_GCN4 && ncols_dst == 1 && !small_k && nwarps == 1) {
 +        return 2;
 +    }
-+    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_GCN4 || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
++    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_GCN4 || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
          switch (ncols_dst) {
              case 1:
-                 return small_k ? nwarps : 1;
+                 if (small_k) {
