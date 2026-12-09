@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): the hand-off
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the hand-off
 from a host split to the device split after it no longer blocks the host
 until the device has copied the host split's results. Not gfx803-specific
 code; measured on gfx803.
@@ -29,7 +29,7 @@ after the call. GGML_SCHED_HOST_READ_EVENT=0 synchronizes as before.
 Nothing is computed differently: the same copies and kernels run in the
 same order on the device stream.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
 
 Measured on b12734 (RX 590, image b3-ollama:b12734 f193b22cb8e8, patch 140's
 list cache with CPU share 1, llama-server, six greedy prompts, one run each):
