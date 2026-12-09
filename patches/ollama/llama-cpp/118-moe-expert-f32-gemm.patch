@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): MoE expert
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): MoE expert
 matmuls of prompt batches with Q4_K and Q6_K weights run as a grouped fp32
 GEMM that dequantizes the weights on their way into shared memory, instead
 of mmq.
@@ -28,7 +28,7 @@ the same host test patch 100 uses for its gfx803 tile table.
 WHAT
 ----
 New mmid-f32.cuh; ggml_cuda_mul_mat_q tries ggml_cuda_mmid_f32 first for
-calls with expert ids and no fused gate (b12734 fuses the gate into mmq
+calls with expert ids and no fused gate (b12973 fuses the gate into mmq
 only on NVIDIA).
 1. mm_ids_helper sorts the token slots by expert as before (forward map)
    and, with a tile width of 64, writes the tile list on the device: one
@@ -109,9 +109,25 @@ logits with every B4 patch (llama-perplexity, 2 chunks of 2048 tokens,
 512-token batches): mean KLD 0.005015, same top token 96.58% (without the
 B4 patches: 0.004888, 96.48%).
 
+b12973
+------
+The diff carries over; ggml_cuda_launch_mm_ids_helper keeps the
+signature this patch calls. b12973 adds quantization scales to MUL_MAT_ID
+(ggml_mul_mat_id_ext: a weight scale in src[3], an input scale in src[4]).
+ggml_cuda_mul_mat_id reports the weight scale as not applied for every
+type but NVFP4, and the dispatcher then multiplies the rows by the scale
+of their expert, skipping ids of -1; this patch's GEMM runs inside that
+contract, so scaled experts (Gemma 4's down experts) get their scales.
+The input scale is applied by no backend, CPU or CUDA. A BF16 src1, which
+b12973 now passes to MUL_MAT_ID, is refused by the F32 check and stays on
+upstream's path. Qwen4 35B-A3B's Q4_K and Q6_K experts take this path in
+prompt batches large enough for 16 tokens per expert on average (256
+experts, 8 used: 512 tokens and more).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 new file mode 100644
-index 000000000..404db0300
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmid-f32.cuh
 @@ -0,0 +1,381 @@
@@ -497,7 +513,6 @@ index 000000000..404db0300
 +    return true;
 +}
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index c9bcbc2aa..d5ab0f73a 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -2,6 +2,7 @@
@@ -508,7 +523,7 @@ index c9bcbc2aa..d5ab0f73a 100644
  
  #include <cstdint>
  
-@@ -311,6 +312,10 @@ void ggml_cuda_mul_mat_q(
+@@ -316,6 +317,10 @@ void ggml_cuda_mul_mat_q(
          return;
      }
  
