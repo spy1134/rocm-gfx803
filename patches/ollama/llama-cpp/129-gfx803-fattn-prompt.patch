@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734, applied after
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
 102 and 128): a gfx803 flash-attention kernel for prompt-sized batches at
 head sizes 40, 64, 72 and 80.
 gfx803-specific: engages only for cc == GGML_CUDA_CC_GCN4 (host) and GCN4
@@ -127,12 +127,23 @@ Qwen3.5 4B + its vision projector (head size 64 in the encoder),
 llama-server, a 1920x1080 image (2065 prompt tokens): prompt 35.8 -> 12.7 s,
 the same description of the picture.
 
+b12973
+------
+The kernel interface changed as described in patch 102: Q is read from the
+float2 base pointer as floats (row r at 2*s01 floats), the mask as half rows
+s31 halves apart, and K/V keep byte strides (launch_fattn<..., char, char>).
+The host check declines an attention bias (src[6]/src[7], new in b12973) as
+it declines kv_rows. The kernel reads every mask column, so the n_kv_max
+hint that sparse attention sets (Qwen4's QSA layers) needs nothing here;
+b12973's GCN sparse gather in the tile kernel runs where these kernels
+decline.
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 new file mode 100644
-index 0000000..2b85d70
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,461 @@
 +#include "common.cuh"
 +#include "fattn-common.cuh"
 +
@@ -196,15 +207,15 @@ index 0000000..2b85d70
 +template <int D>
 +__launch_bounds__(fattn_gcn4_prompt_nwarps*fattn_gcn4_prompt_warp_size, 1)
 +static __global__ void flash_attn_gcn4_prompt(
-+        const char * Q_ptr,
-+        const char * K_ptr,
-+        const char * V_ptr,
-+        const char * mask_ptr,
-+        const char * sinks_ptr,
-+        const int  * KV_max_ptr,
-+        const int  * KV_rows_ptr,
-+        float      * dst_ptr,
-+        float2     * dst_meta_ptr,
++        const float2 * Q_ptr,
++        const char   * K_ptr,
++        const char   * V_ptr,
++        const half   * mask_ptr,
++        const float  * sinks_ptr,
++        const int    * KV_max_ptr,
++        const int    * KV_rows_ptr,
++        float        * dst_ptr,
++        float2       * dst_meta_ptr,
 +        const float scale,
 +        const float max_bias,
 +        const float m0,
@@ -212,12 +223,13 @@ index 0000000..2b85d70
 +        const uint32_t n_head_log2,
 +        const float logit_softcap,
 +        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
++                            const int32_t s01,  const int32_t s02,  const int32_t s03,
 +        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
++                            const int32_t s11,  const int32_t s12,  const int64_t s13,
++                            const int32_t s21,  const int32_t s22,  const int64_t s23,
 +                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-+                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
++                            const int32_t s31,  const int64_t s32,  const int64_t s33,
++        const fattn_bias_indexed bias) {
 +    ggml_cuda_pdl_lc();
 +#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +    constexpr int nthreads = fattn_gcn4_prompt_nwarps*fattn_gcn4_prompt_warp_size;
@@ -254,11 +266,11 @@ index 0000000..2b85d70
 +    const int head_KV  = head / (ne02/ne12);
 +    const int q0       = blockIdx.x*BR;
 +
-+    const char * Q = Q_ptr + int64_t(nb03)*sequence + int64_t(nb02)*head;
-+    const char * K = K_ptr + nb13*sequence + int64_t(nb12)*head_KV;
-+    const char * V = V_ptr + nb23*sequence + int64_t(nb22)*head_KV;
++    const float * Q = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*head);
++    const char  * K = K_ptr + s13*sequence + int64_t(s12)*head_KV;
++    const char  * V = V_ptr + s23*sequence + int64_t(s22)*head_KV;
 +    const bool use_mask = mask_ptr != nullptr;
-+    const char * maskc = use_mask ? mask_ptr + nb33*(sequence % ne33) + nb32*(head % ne32) : nullptr;
++    const half * maskc = use_mask ? mask_ptr + s33*(sequence % ne33) + s32*(head % ne32) : nullptr;
 +
 +    ggml_cuda_pdl_sync();
 +
@@ -269,7 +281,7 @@ index 0000000..2b85d70
 +        const int d4 = v - r*D4;
 +        float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 +        if (q0 + r < N) {
-+            val = *(const float4 *) (Q + int64_t(q0 + r)*nb01 + d4*16);
++            val = *(const float4 *) (Q + int64_t(q0 + r)*(2*s01) + d4*4);
 +            val.x *= scale_log2; val.y *= scale_log2; val.z *= scale_log2; val.w *= scale_log2;
 +        }
 +        *(float4 *) &s_Q[r*QS + d4*4] = val;
@@ -293,8 +305,8 @@ index 0000000..2b85d70
 +                const int r  = v / D4;
 +                const int d4 = v - r*D4;
 +                if (k0 + r < ne11) {
-+                    k_reg[u] = *(const half4_t *) (K + int64_t(k0 + r)*nb11 + d4*8);
-+                    v_reg[u] = *(const half4_t *) (V + int64_t(k0 + r)*nb21 + d4*8);
++                    k_reg[u] = *(const half4_t *) (K + int64_t(k0 + r)*s11 + d4*8);
++                    v_reg[u] = *(const half4_t *) (V + int64_t(k0 + r)*s21 + d4*8);
 +                }
 +            }
 +        }
@@ -332,7 +344,7 @@ index 0000000..2b85d70
 +#pragma unroll
 +    for (int i = 0; i < R; ++i) {
 +        const int row = min(q0 + wave*32 + tx + NG*i, ne31 - 1);
-+        mask_row[i] = use_mask ? (const half *) (maskc + int64_t(row)*nb31) : nullptr;
++        mask_row[i] = use_mask ? maskc + int64_t(row)*s31 : nullptr;
 +    }
 +    const int k_end     = KV_max_ptr ? min(KV_max_ptr[sequence*gridDim.x + blockIdx.x], ne11) : ne11;
 +    const int num_tiles = (k_end + BC - 1) / BC;
@@ -530,19 +542,19 @@ index 0000000..2b85d70
 +    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
 +        max_bias, m0, m1, n_head_log2, logit_softcap,
 +        ne00, ne01, ne02, ne03,
-+              nb01, nb02, nb03,
++              s01, s02, s03,
 +        ne10, ne11, ne12, ne13,
-+              nb11, nb12, nb13,
-+              nb21, nb22, nb23,
++              s11, s12, s13,
++              s21, s22, s23,
 +              ne31, ne32, ne33,
-+              nb31, nb32, nb33);
++              s31, s32, s33, bias);
 +    NO_DEVICE_CODE;
 +#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
 +}
 +
 +template <int D>
 +static void ggml_cuda_flash_attn_ext_gcn4_prompt_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    launch_fattn<D, fattn_gcn4_prompt_rows, 1>(ctx, dst, flash_attn_gcn4_prompt<D>, fattn_gcn4_prompt_nwarps, 0,
++    launch_fattn<D, fattn_gcn4_prompt_rows, 1, char, char>(ctx, dst, flash_attn_gcn4_prompt<D>, fattn_gcn4_prompt_nwarps, 0,
 +        fattn_gcn4_prompt_keys, true, true, false, false, fattn_gcn4_prompt_warp_size);
 +}
 +
@@ -573,8 +585,8 @@ index 0000000..2b85d70
 +            tile_heads *= 2;
 +        }
 +    }
-+    // K/V rows are read in order.
-+    if (dst->src[5]) {
++    // K/V rows are read in order, and the scores take no bias.
++    if (dst->src[5] || ggml_flash_attn_ext_has_bias(dst)) {
 +        return false;
 +    }
 +    if (Q->ne[1] < 48*tile_heads || max_bias != 0.0f || logit_softcap != 0.0f || sinks || K->ne[0] != V->ne[0]) {
@@ -594,7 +606,6 @@ index 0000000..2b85d70
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 4403f13..6f2d856 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -4,6 +4,7 @@
@@ -605,7 +616,7 @@ index 4403f13..6f2d856 100644
  #include "fattn.cuh"
  
  #if !defined(GGML_USE_MUSA)
-@@ -829,7 +830,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -926,7 +927,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
