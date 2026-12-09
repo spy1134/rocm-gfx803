@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): give gfx803 its
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): give gfx803 its
 own MMQ tile table, without the tile widths that spill registers on it.
 
 WHY
@@ -110,7 +110,7 @@ outlier tokens); full batches unchanged to the digit. Chat-length prompts
 (26-263 tokens) read equally fast with either table (within the
 run-to-run drift of 1-3%), same texts.
 
-To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
+To reproduce, build llama.cpp b12973 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run, with and without the patch:
 
     test-backend-ops perf -b ROCm0 -o MUL_MAT -p "type_a=q4_K,type_b=f32,m=4096,n=512"
@@ -120,9 +120,21 @@ Ollama applies every *.patch under llama/compat to the fetched llama.cpp in
 filename order; Dockerfile-Ollama copies this one there and checks that it
 was applied.
 
+b12973
+------
+b12973's mmq.cuh keeps the host and device config selection this patch
+hooks (ggml_cuda_mmq_get_config with the GCN branch) and the J search that
+skips widths a table does not define, so the GCN4 table and its selection
+carry over unchanged. The rows it removes (Q2_K J>8, Q4_K J>16, Q5_K and
+Q6_K J>32) are still in upstream's GCN table; stock b12973 picks Q4_K
+J=64 on gfx803, whose kernels spill heavily under the ROCm 10.2 compiler.
+Qwen4 35B-A3B (mostly Q4_K weights) therefore runs its prompt MMQ at J=16
+with this patch.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/mmq-config-gcn4.cuh b/ggml/src/ggml-cuda/mmq-config-gcn4.cuh
 new file mode 100644
-index 000000000..33a519e0c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-config-gcn4.cuh
 @@ -0,0 +1,301 @@
@@ -428,7 +440,6 @@ index 000000000..33a519e0c
 +    return ggml_cuda_mmq_config(GGML_TYPE_COUNT, 256, 2, 64, 64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, 256, false, true);
 +}
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 5030ae1da..427d0c306 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -222,6 +222,7 @@ struct ggml_cuda_mmq_config {
