@@ -1,4 +1,4 @@
-llama.cpp (as fetched by Ollama v0.40.19, llama.cpp b12734): on gfx803, a
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803, a
 prompt matmul whose output rows are a multiple of 32 KiB apart writes into
 padded rows first.
 gfx803-specific: engages only where patch 106 dequantizes into padded rows
@@ -55,11 +55,16 @@ with and without the patch (1.0 GB compared). MUL_MAT 2804/2804 against the
 CPU backend and the full test-backend-ops run 21004/21004 on image
 b4-ollama:b12734 (a7ad8e9d2ffd).
 
+b12973
+------
+The diff carries over unchanged on top of 106.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d94378955..a5ff424ef 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2085,7 +2085,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2080,7 +2080,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
      // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
      //     probably because the internal kernel selection logic is suboptimal.
