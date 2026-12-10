@@ -1,0 +1,102 @@
+Files that contain code by Schaka
+=================================
+
+These files contain lines written by Schaka (https://github.com/Schaka) for
+the original rocm-gfx803 (https://github.com/Schaka/rocm-gfx803), as `git
+blame` attributes them on this branch. Those lines remain Schaka's work and
+are not covered by the MIT license in LICENSE until he agrees to a license.
+Lines in these files written by spy1134 are under the MIT license.
+
+Counts skip blank and near-empty lines (fences, lone braces).
+
+lines by Schaka / lines in the file   file
+
+     3 / 28      .dockerignore
+     2 / 579     Dockerfile
+     4 / 923     docs/STACK.md
+   872 / 1198    docs/history/KERNEL_BUGS-6.4.4.md
+  1082 / 1082    docs/history/sweep_results_2026-08-06.csv
+   568 / 578     docs/history/sweep_results_2026-08-06.log
+    60 / 107     patches/rocblas/sgemm-shim/gfx803_sgemm.h
+    96 / 142     patches/rocblas/sgemm-shim/sgemm_shim.cpp
+   128 / 243     tools/correctness-suite/README.md
+   143 / 192     tools/correctness-suite/activ_sweep.cpp
+    83 / 99      tools/correctness-suite/bn_sweep.cpp
+    39 / 53      tools/correctness-suite/build.sh
+   110 / 149     tools/correctness-suite/cat_sweep.cpp
+    88 / 131     tools/correctness-suite/common.hpp
+   120 / 157     tools/correctness-suite/conv_solver_sweep.cpp
+    71 / 87      tools/correctness-suite/fp16_gemm_sweep.py
+    58 / 78      tools/correctness-suite/glu_sweep.cpp
+    97 / 115     tools/correctness-suite/groupnorm_sweep.cpp
+    83 / 107     tools/correctness-suite/kthvalue_sweep.cpp
+    89 / 105     tools/correctness-suite/layernorm_sweep.cpp
+   139 / 175     tools/correctness-suite/model_bisect.py
+   114 / 139     tools/correctness-suite/pool_sweep.cpp
+   121 / 161     tools/correctness-suite/reduce_extreme_sweep.cpp
+    65 / 80      tools/correctness-suite/reduce_sweep.cpp
+    82 / 106     tools/correctness-suite/rope_sweep.cpp
+    95 / 127     tools/correctness-suite/run_all.sh
+    14 / 14      tools/correctness-suite/shapes/ConvAsm1x1UV2.txt
+    21 / 21      tools/correctness-suite/shapes/ConvAsm3x3U.txt
+     9 / 9       tools/correctness-suite/shapes/ConvAsm5x10u2v2f1.txt
+     2 / 2       tools/correctness-suite/shapes/ConvAsm7x7c3h224w224k64u2v2p3q3f1.txt
+    21 / 21      tools/correctness-suite/shapes/ConvBinWinograd3x3U.txt
+    23 / 23      tools/correctness-suite/shapes/ConvBinWinogradRxS.txt
+     7 / 7       tools/correctness-suite/shapes/ConvDirectNaiveConvFwd.txt
+     5 / 5       tools/correctness-suite/shapes/fft.txt
+    90 / 107     tools/correctness-suite/softmax_sweep.cpp
+    77 / 91      tools/correctness-suite/tensorop_sweep.cpp
+   449 / 696     tools/correctness-suite/torch_op_suite.py
+    62 / 80      tools/correctness-suite/triton_dot_probe.py
+    42 / 73      tools/gfx803-wave-debug/README.md
+    13 / 14      tools/gfx803-wave-debug/codedump.py
+    27 / 31      tools/gfx803-wave-debug/gprdump.py
+     1 / 58      tools/gfx803-wave-debug/repro-and-capture.sh
+    51 / 56      tools/gfx803-wave-debug/wavescan.py
+    32 / 49      tools/host-setup/README.md
+     9 / 11      tools/host-setup/gfx803-aspm-disable.service
+    38 / 173     tools/imgvalidate.sh
+    50 / 95      tools/reduce-harness/README.md
+    39 / 43      tools/reduce-harness/build_variants.sh
+    22 / 22      tools/reduce-harness/codeobj/v2_bw_00.hsaco
+    36 / 40      tools/reduce-harness/codeobj/v2_tw_11.hsaco
+    29 / 31      tools/reduce-harness/codeobj/v2_wp_10.hsaco
+    19 / 23      tools/reduce-harness/codeobj/v_bw_00.hsaco
+    19 / 19      tools/reduce-harness/codeobj/v_bw_10.hsaco
+    31 / 41      tools/reduce-harness/codeobj/v_mb_10.hsaco
+    18 / 19      tools/reduce-harness/codeobj/v_tw_00.hsaco
+    27 / 29      tools/reduce-harness/codeobj/v_tw_10.hsaco
+    29 / 31      tools/reduce-harness/codeobj/v_tw_11.hsaco
+    33 / 40      tools/reduce-harness/codeobj/v_wp_10.hsaco
+    36 / 43      tools/reduce-harness/codeobj/v_wp_11.hsaco
+   322 / 435     tools/reduce-harness/harness_exp.cpp
+   172 / 243     tools/reduce-harness/miopen_reduce_kernel_harness.cpp
+    24 / 41      tools/repros/clap_churn_repro.py
+    21 / 27      tools/repros/malloc_tracer.cpp
+    86 / 104     tools/repros/miopen_depthwise_fusion_repro.cpp
+    82 / 100     tools/repros/miopen_fusion_churn.cpp
+    74 / 92      tools/repros/miopen_handle_churn.cpp
+    68 / 83      tools/repros/miopen_naive_shape_repro.cpp
+    84 / 104     tools/repros/miopen_stride_tracer.cpp
+    97 / 122     tools/repros/rocblas_privatehandle_test.cpp
+    98 / 119     tools/repros/rocblas_repro.cpp
+    40 / 43      tools/repros/rocblas_repro_abscheck.cpp
+   108 / 131     tools/repros/rocblas_solution_scan.cpp
+   168 / 206     tools/repros/rocblas_sweep.cpp
+    48 / 61      tools/repros/rocblas_timing.cpp
+    73 / 90      tools/repros/rocblas_verify_solution.cpp
+   141 / 176     tools/repros/rocblas_workspace_test.cpp
+    18 / 100     tools/tc-staleness/README.md
+    39 / 40      tools/tc-staleness/conbrace3.py
+    45 / 52      tools/tc-staleness/graphprobe.py
+    56 / 60      tools/tc-staleness/ms3.py
+    58 / 63      tools/tc-staleness/ms4.py
+    26 / 26      tools/tc-staleness/multistream2.py
+    23 / 24      tools/tc-staleness/pinnedhost.py
+    82 / 103     tools/tc-staleness/probe.py
+   187 / 223     tools/tc-staleness/soak.py
+    72 / 88      tools/tc-staleness/train.py
+    64 / 78      tools/tc-staleness/wavesize_proof.hip
+    24 / 25      tools/tc-staleness/xprobe2.py
+    84 / 179     verify.py
