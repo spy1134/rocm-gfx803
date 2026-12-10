@@ -1,0 +1,72 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the
+single-token gate/up/GLU mat-vec fusion takes a dense MLP whose GLU output
+the allocator would otherwise place over the shared input (Gemma 4: three
+kernels and a quantize become one kernel per layer).
+GGML_CUDA_MMVQ_GLU_KEEP_INPUTS=0 turns it off.
+Generic (all GPUs): not gfx803-specific code; measured on gfx803.
+
+WHY
+---
+mul_mat_vec_q can compute the gate and up products of a GLU MLP and the
+GLU itself in one launch at one token, and ggml_cuda_try_fuse uses it when
+the three nodes sit in a row. Gemma 4's dense MLP (ffn_gate, ffn_up,
+GEGLU, both Q4_K 2816 x 2112) has that shape on every layer, yet it ran as
+two mat-vec products and a GEGLU kernel. The match itself succeeds; what
+fails is ggml_cuda_check_fusion_memory_ranges. The shared input (the
+normed row) has no reader after the up product, so the graph allocator
+gives its bytes to the GEGLU output, and the check refuses a fusion whose
+output overlaps an input that is not one of the fused nodes. Upstream
+already keeps the inputs of the prompt-path version of this fusion (gate,
+up and GLU in one MMQ kernel) allocated until the GLU for the same reason;
+the decode-path version had no such dependency.
+
+Measured on an RX 590 (Gemma 4 26B-A4B Q4_K_M, Ollama's arguments for the
+64k tag with the hot-expert list, median of 127 decode tokens), on top of
+163-165: 1,018 -> 958 dispatches per token (the GEGLU kernel and one
+quantize per layer), gap time 6.04 -> 5.68 ms. Greedy output of two
+128-token chat requests is byte-identical to the build without the
+patches (the fused kernel runs the same per-row dot products and the same
+GELU expression).
+
+WHAT
+----
+ggml_cuda_fusion_add_alloc_deps, which runs in graph_optimize before
+allocation, adds the dependencies it adds for the MMQ gate/up/GLU fusion
+also for a single-token MUL_MAT pair that ggml_cuda_should_fuse_mul_mat
+and ggml_cuda_should_fuse_mul_mat_vec_q accept: every input of the three
+nodes stays allocated until the GLU, so its output gets other bytes.
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -3553,6 +3553,14 @@ bool ggml_cuda_try_conv_step(ggml_backend_cuda_context * ctx, ggml_cgraph * cgra
+     return true;
+ }
+ 
++static bool ggml_cuda_mmvq_glu_keep_inputs_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_MMVQ_GLU_KEEP_INPUTS");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+     auto add_alloc_deps = [&](size_t start, size_t last_node) {
+ 
+@@ -3612,6 +3620,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+                 i += 2;
+                 continue;
+             }
++            // The same for the single-token gate/up/GLU mat-vec: without it the allocator may hand the GLU output the
++            // bytes of the shared input once the second product has read it, and ggml_cuda_check_fusion_memory_ranges
++            // then refuses the fusion at evaluation (Gemma 4's dense MLP ran as three kernels on every layer).
++            if (ok && up->op == GGML_OP_MUL_MAT && ggml_cuda_mmvq_glu_keep_inputs_enabled() &&
++                    ggml_cuda_should_fuse_mul_mat(up, gate, glu) && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++                add_alloc_deps(i, i + 2);
++                i += 2;
++                continue;
++            }
+         }
+ 
+         ggml_cuda_moe_weighted_reduction_match match;

@@ -1,0 +1,119 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+164): the MoE tail fusions (116 for Qwen3.6, 163 for Gemma 4) also take
+the layers whose routed experts all run on the device.
+GGML_CUDA_MOE_REDUCTION_SINK=0 turns it off.
+Generic (all GPUs): not gfx803-specific code; measured on gfx803.
+
+WHY
+---
+116 and 163 match the routed experts' weighted reduction followed directly
+by the adds and norms that end the layer. When a layer's routed experts
+all sit on the device, the graph builds the shared expert (Qwen3.6
+35B-A3B: its down product, the gate's product, sigmoid, multiply) or the
+dense MLP (Gemma 4: its norm, gate, up, GEGLU, down, post-norm) after the
+reduction and before those adds, and the tail runs as four to seven
+separate kernels. With the hot-expert list most layers end with the add of
+a CPU half, which orders the graph so the match fires; without the list
+(experts in system RAM, MoE cache by -fit) only the layers with device
+experts end this way. Qwen3.6 35B-A3B with -fitt 1536 and no list: 116
+fired on 31.7 of 40 layers per token, the weighted reduction ran alone on
+the other 8.6.
+
+WHAT
+----
+graph_optimize finds each weighted reduction (ggml_cuda_match_moe_weighted
+_reduction, with the add of a split layer's halves before it) and, when
+the nodes after it do not read the reduction, moves the reduction to right
+before its first reader (within 32 nodes). A node that writes into the
+experts, weights or expert scale ends the search. Only the order of
+independent nodes changes; every kernel computes the same values.
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2653,6 +2653,77 @@ static bool ggml_cuda_match_attn_out_norms(const ggml_cgraph * cgraph, int i, gg
+     return true;
+ }
+ 
++// graph_optimize: when the weighted reduction of a MoE layer (with the add of a split layer's two halves before it) is
++// followed by nodes that do not read it before its first consumer, moves the reduction to right before that
++// consumer. With the routed experts on the device and the shared expert's down product and gate built after the
++// routed ones, the shared expert's nodes sit between the reduction and the adds of the MoE tail, and the tail
++// fusion (ggml_cuda_match_moe_tail) never sees the tail as one group.
++static bool ggml_cuda_moe_reduction_sink_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_MOE_REDUCTION_SINK");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++static void ggml_cuda_sink_moe_reductions(ggml_cgraph * cgraph) {
++    if (!ggml_cuda_moe_reduction_sink_enabled()) {
++        return;
++    }
++    constexpr int window = 32;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        ggml_cuda_moe_weighted_reduction_match red;
++        if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, red)) {
++            continue;
++        }
++        int first = i;
++        if (i > 0 && cgraph->nodes[i - 1] == red.experts && red.experts->op == GGML_OP_ADD) {
++            first = i - 1;
++        }
++        const int end = i + red.node_count;
++        auto in_group = [&](const ggml_tensor * t) {
++            if (t == nullptr) {
++                return false;
++            }
++            for (int g = first; g < end; ++g) {
++                if (cgraph->nodes[g] == t || cgraph->nodes[g] == t->view_src) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        auto writes_input = [&](const ggml_tensor * n) {
++            for (const ggml_tensor * t : { red.experts, red.expert_scale, red.weights }) {
++                if (t != nullptr && n->view_src != nullptr && (n->view_src == t || n->view_src == t->view_src)) {
++                    return true;
++                }
++            }
++            return false;
++        };
++        int consumer = -1;
++        for (int a = end; a < cgraph->n_nodes && a < end + window; ++a) {
++            const ggml_tensor * n = cgraph->nodes[a];
++            if (writes_input(n)) {
++                break;
++            }
++            bool reads_group = false;
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                reads_group = reads_group || in_group(n->src[s]);
++            }
++            if (reads_group) {
++                consumer = a;
++                break;
++            }
++        }
++        if (consumer > end) {
++            std::rotate(cgraph->nodes + first, cgraph->nodes + end, cgraph->nodes + consumer);
++            i = consumer - 1;
++        } else {
++            i = end - 1;
++        }
++    }
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ static bool ggml_cuda_gcn4_hc_fusion_enabled() {
+     static const bool enabled = [] {
+@@ -3499,6 +3570,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+     ggml_cuda_set_device(cuda_ctx->device);
+     ggml_cuda_group_shared_input_products(cuda_ctx, cgraph);
+     ggml_cuda_group_attn_out_norms(cgraph);
++    ggml_cuda_sink_moe_reductions(cgraph);
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         // a planned conv step reads the token's conv input at its SSM_CONV, later than the CONCAT would have
+         const int conv_idx = cgraph->nodes[i]->op == GGML_OP_CONCAT ? ggml_cuda_match_conv_step(cgraph, i, /*check_data=*/false, nullptr) : -1;

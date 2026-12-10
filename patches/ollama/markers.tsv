@@ -82,3 +82,9 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 161	hip	src/models/qwen4exp.cpp	moe_overlap = ffn_shexp;	1
 162	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_GCN4_HC_FUSION")	1
 162	hip	ggml/src/ggml-cuda/dsv4-hc.cu	void ggml_cuda_op_dsv4_hc_post_sigmoid(	1
+163	hip	ggml/src/ggml-cuda/norm.cu	moe_tail_post_norms_q8_1_f32	5
+163	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_MOE_TAIL_POST_NORMS")	1
+164	hip	ggml/src/ggml-cuda/norm.cu	attn_out_norms_f32	2
+164	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_ATTN_OUT_NORMS")	1
+165	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_MOE_REDUCTION_SINK")	1
+166	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_MMVQ_GLU_KEEP_INPUTS")	1
