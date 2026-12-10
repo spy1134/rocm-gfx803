@@ -22,10 +22,13 @@ __pycache__/
 .venv/
 venv/
 
-# Editor and agent state, per-machine output of the host tools, local notes
+# Editor state, per-machine output of the host tools, local notes and
+# assistant instruction files
 .vscode/
 .idea/
 .DS_Store
 .claude/
 /gpu_monitor.log
 /CLAUDE.local.md
+/AGENTS.md
+/CLAUDE.md
