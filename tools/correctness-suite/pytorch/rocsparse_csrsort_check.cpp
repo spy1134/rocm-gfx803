@@ -1,7 +1,7 @@
 // rocsparse_csrsort (PyTorch reaches it through hipsparseXcsrsort) on CSR matrices whose rows all have one length,
 // from 1 to 65,536 entries of distinct random column indices, against std::sort, and the permutation it returns against
 // the sorted columns. rocSPARSE's segmented radix sort runs rocPRIM's stable warp sort for rows of up to 4,096 entries;
-// built with a compiler that lacks patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp.patch it moves indices between
+// built with a compiler that lacks patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch it moves indices between
 // rows and nearly every such row comes back wrong, rows of one entry included. A correct library prints 0 and 0 on
 // every line and the program exits 0.
 //   hipcc -O2 --offload-arch=gfx803 rocsparse_csrsort_check.cpp -lrocsparse -o csrsort_check && ./csrsort_check

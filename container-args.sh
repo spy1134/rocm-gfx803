@@ -1,4 +1,4 @@
-# Sourced by start-comfyui.sh, gfx803, start-ollama.sh, start-qwen4.sh and start-chatterbox.sh: the docker run
+# Sourced by start-comfyui.sh, gfx803, start-ollama.sh, and start-qwen4.sh: the docker run
 # arguments they need, so the GPU access, user mapping and data mounts cannot
 # drift apart.
 # gfx803_gpu_args fills the array GFX803_ARGS with GPU access, user mapping and

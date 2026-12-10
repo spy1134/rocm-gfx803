@@ -130,8 +130,6 @@ COPY patches/ollama/ollama/*.patch /tmp/ollama-patches/
 RUN for p in /tmp/ollama-patches/*.patch; do git apply "$p" || exit 1; done \
     && { grep -q 'p.Properties = NewToolPropertiesMap()' api/types.go \
          || { echo "tool-parameters-empty-schema.patch was not applied" >&2; exit 1; }; } \
-    && { grep -q 'func refreshTimeout' discover/runner.go \
-         || { echo "gpu-refresh-timeout.patch was not applied" >&2; exit 1; }; } \
     && { grep -q 'func draftFitPadBytes' llm/llama_server.go \
          || { echo "draft-fit-pad.patch was not applied" >&2; exit 1; }; } \
     && go test ./api/ ./discover/ ./llm/ -count=1 \

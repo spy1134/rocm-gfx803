@@ -12,9 +12,8 @@ reset. What is left after the reboot says that something hung, not what. These
 tools record the card's state continuously and, at the moment a queue stops
 making progress, save the queue registers and the dispatch packets that were in
 flight, so the stuck kernel can be identified afterwards. That is how the binary
-Winograd convolution kernels behind
-[`patches/miopen/winograd-bin-gfx803-disable.patch`](../../patches/miopen/winograd-bin-gfx803-disable.patch)
-were found.
+Winograd convolution kernels that MIOpen 3.4 offered to gfx803 (a patch on the
+`rocm-6.4.4` branch turned them off; MIOpen 3.6.2 no longer offers them) were found.
 
 ## The tools
 

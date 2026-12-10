@@ -108,12 +108,12 @@ any image built from this repository with the card passed through.
   linked, not from rocPRIM.
 - `rocprim_merge_sort_repro.hip`: rocPRIM's merge sort (rocThrust's sort for keys that are not plain
   numbers, such as `c10::Half`, so fp16 `torch.mode` above 2,048 elements) against a host check. On
-  gfx803, with a compiler that lacks `patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp.patch`, every
+  gfx803, with a compiler that lacks `patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch`, every
   case of one full sorted tile (1,024 elements) or more is wrong; with it, all are right.
 - `rocsparse_csrsort_check.cpp`: `rocsparse_csrsort` (PyTorch's `hipsparseXcsrsort`) on rows of 1 to
   65,536 entries against a host sort. rocSPARSE's segmented radix sort runs rocPRIM's stable warp
   sort on rows of up to 4,096 entries; a rocSPARSE built with a compiler that lacks
-  `patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp.patch` gets nearly every such row wrong.
+  `patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch` gets nearly every such row wrong.
   Expect 0 wrong rows on every line and exit status 0:
   `hipcc -O2 --offload-arch=gfx803 rocsparse_csrsort_check.cpp -lrocsparse -o csrsort_check && ./csrsort_check`.
 - `rocprim_ops_check.py`: nonzero, masked indexing, unique, sorts and argsorts (fp32, fp16,
@@ -140,7 +140,7 @@ any image built from this repository with the card passed through.
   `--fp16` checks every op that has float16 on the GPU against float32 on the CPU instead (about
   6 minutes): about 500 ok and 50-55 failures, nearly all of them expected (the script lists the
   kinds); `torch.mode` is wrong on an image whose compiler lacks
-  `patches/llvm/0003-amdgpu-gfx8-dynamic-lds-align.patch`, and `nonzero_static` with an empty input
+  `patches/llvm/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch`, and `nonzero_static` with an empty input
   and `size` > 0 kills the process (a division by zero in its launch arithmetic, in every PyTorch
   2.8 build; PyTorch main fills the output instead).
 - `softmax_smem_check.py`: softmax and log_softmax forward and backward against float64 at the
@@ -150,9 +150,6 @@ any image built from this repository with the card passed through.
   around the 160- and 256-feature tile boundaries of `coalesceValuesKernel`.
 - `torchvision_ops_check.py`: roi_align, roi_pool, ps_roi_align and deform_conv2d forward and backward,
   and nms, on the GPU against the CPU.
-- `ort_topk_smem_bound_check.py`: ONNX Runtime's TopK on the ROCm EP at K on both sides of the
-  64 KiB shared-memory bound of its small-K kernel (K > 7808 fp32, 7872 fp16), sorted and unsorted,
-  against numpy. Run it in the base image.
 - `migraphx_check.py`: MIGraphX `reduce_sum` over int32/uint32 (the integer DPP reduction must
   assemble for gfx8) and fp16 `dot` with a long reduction axis (must accumulate in fp32), against
   numpy. `TARGET=ref` runs the reference target without a GPU.

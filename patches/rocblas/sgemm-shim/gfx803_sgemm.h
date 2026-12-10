@@ -3,8 +3,8 @@
 // WHY
 // ---
 // Every rocBLAS/Tensile SGEMM solution tested on gfx803 (RX 470, ROCm 6.4.4)
-// silently miscomputes intermittently -- not just WGM8 kernels (see
-// ../wgm-miscompute.sh, a separate and already-fixed bug), but ALL 55
+// silently miscomputes intermittently -- not just WGM8 kernels (a separate bug,
+// fixed by ../tensile-gfx803-wgm-vgpr-clobber-10.2.patch), but ALL 55
 // candidate solutions returned by rocblas_gemm_ex_get_solutions for a real
 // CLAP-conv-derived shape (M=40,K=72,N=800), at rates from ~1% to ~100% of
 // output elements per call, first call always correct, every one after that
