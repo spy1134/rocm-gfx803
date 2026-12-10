@@ -1,0 +1,615 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+103, 104, 111 and 122): gfx803 K-quant mat-vec (q4_K, q5_K, q6_K) with
+two byte products per multiply-add instead of one, buffer loads instead of
+flat loads, and every load of a loop iteration issued before its
+arithmetic. A batch of two tokens (an MTP or draft verify pass) takes
+1.04-1.10x the time of one token instead of 1.23-1.41x, batches of up to
+8 tokens gain too, and one token gets 2-16% faster.
+gfx803-specific: the new path runs only on GCN4 (GGML_CUDA_CC_GCN4).
+
+WHY
+---
+gfx803 has no integer dot instruction. ggml_cuda_dp4a builds each byte
+product of a K-quant dot product from v_mul_i32_i24 and an add, two
+instructions per product and column. One token's mat-vec is bound by
+memory, but from two columns on it is bound by those instructions: on an
+RX 590, MUL_MAT q4_K 4096 x 14336 took 176 us for one column, 248 us for
+two (1.41x) and 429 us for four (2.4x). An MTP verify pass of Qwen3.5 9B
+(two tokens) cost 1.50x a plain token, 10.8 ms of the extra 15.3 ms in
+the mat-vecs, so MTP with one draft token gained only 2%.
+
+v_mad_i32_i24 multiplies two signed 24-bit operands and adds a 32-bit
+one. With two weights in 16-bit fields, W = w0 + w2*2^16, and the two
+matching activations crossed, A = a2 + a0*2^16,
+    W*A = w0*a2 + (w0*a0 + w2*a2)*2^16 + w2*a0*2^32,
+so bits 16..31 of a sum of such products hold the dot product of the
+crossed pairs: two byte products per instruction. A sum that starts at
+2^15 keeps the low field in [0, 2^16), and an arithmetic shift by 16
+returns the high field exactly while both fields stay within +-2^15:
+q8_1 activations are at most 127 in magnitude (quantize_q8_1 scales by
+amax/127), so a group of 8 products of q4_K / q5_K weights (0..31) stays
+within 8*31*127 = 31496 and of q6_K weights (-32..31) within 32512. The
+weight fields are built once per row and serve every column, the
+activation pairs once per column and serve every row. The integer sums
+are those ggml_cuda_dp4a returns, and the float code after them is the
+expression of vecdotq.cuh, so the outputs are bit-identical to the old
+path at the same launch shape.
+
+With the multiplies halved the loads became the cost. gfx803's flat loads
+have no offset field, so each address is a 64-bit add (two instructions):
+60 of the 310 instructions of the q4_K loop at two columns. Buffer loads
+take a uniform base in a resource, one 32-bit lane offset and the field
+offsets as immediates. Left alone, the scheduler then spread the loads
+between the multiply-adds with a wait after each, which made two columns
+slower than the old path (309 against 248 us); a scheduling barrier
+between the loads of an iteration and its arithmetic sends them out
+together. Loading the next iteration ahead of time (two register sets)
+won 2-6% at 1-3 columns but lost up to 30% from 4 columns on, where the
+registers halve the waves per SIMD, and was left out.
+
+Measured on an RX 590 (test-backend-ops perf, us per call):
+
+    MUL_MAT 4096 x 14336   n=1   n=2   n=3   n=4   n=5   n=8
+    q4_K  before           176   248   342   429   533   810
+          after            152   166   224   295   338   689
+    q5_K  before           216   274   370   452   554   833
+          after            182   200   253   324   373   724
+    q6_K  before           232   285   385   496   594   911
+          after            227   235   264   308   364   516
+
+WHAT
+----
+mmvq-gcn4.cuh (new): the paired dot products of q4_K, q5_K and q6_K
+(gcn4_vec_dot_pairs), the loads of one iteration into registers
+(gcn4_load_pairs, gcn4_raw) and the buffer-resource helpers.
+mul_mat_vec_q gets a template flag gcn4_pairs; with it, q4_K/q5_K/q6_K
+run the loop above, with the gate product of the fused GLU path too. The
+patch 122 group kernel takes the same loop. mul_mat_vec_q_switch_fusion
+and ggml_cuda_mul_mat_vec_q_group launch the paired variants on GCN4.
+The launch shapes (warps, rows per block) are unchanged.
+
+GGML_CUDA_GCN4_MMVQ_PAIRS=0 keeps the old dot products, for comparison.
+
+VERIFIED
+--------
+Verified on an RX 590 with libggml-hip.so built from b12973 with this set
+(mounted into the B9 image):
+- test-backend-ops: MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099; with
+  GGML_CUDA_GCN4_MMVQ_PAIRS=0, MUL_MAT q4_K 144/144.
+- Qwen3.5 9B (Q4_K_M: q4_K and q6_K), llama-perplexity against the CPU
+  backend (2 x 2048 tokens): at -ub 1 KL divergence 0.003798 +- 0.000101,
+  same top token 96.823%, and at -ub 2 0.003792 +- 0.000099, 96.725%,
+  the same digits as without the patch (the integer sums are identical
+  and the launch shapes unchanged).
+- llama-server, Qwen3.5 9B, 32k q8_0 cache, greedy, 300 generated tokens,
+  two rounds: plain 33.35 / 33.17 -> 34.75 / 34.64 tok/s, text identical;
+  MTP with one draft token 34.17 / 34.08 -> 43.00 / 43.04 tok/s (+26%),
+  same drafts accepted (131 of 168) and identical text; with two draft
+  tokens 43.01 / 43.35. Chat turns (64 tokens out) with MTP: 35.7 -> 45.0
+  tok/s.
+- llama-server, Qwen 4 35B-A3B Q4_K_M (experts in system RAM, f16 cache),
+  greedy, 300 generated tokens, two rounds: plain 20.60 / 20.60 -> 20.87 /
+  20.93 tok/s, MTP with one draft token 24.53 / 24.56 -> 25.63 / 25.71,
+  same drafts accepted (134 of 165) and identical text.
+
+b12973
+------
+Written against b12973 with patches 100-155 of this set applied.
+
+diff --git a/ggml/src/ggml-cuda/mmvq-gcn4.cuh b/ggml/src/ggml-cuda/mmvq-gcn4.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-gcn4.cuh
+@@ -0,0 +1,327 @@
++#pragma once
++
++// gfx803 mat-vec dot products for the K-quants, two byte products per instruction.
++//
++// gfx803 has no integer dot instruction: ggml_cuda_dp4a builds each byte product from v_mul_i32_i24 + v_add,
++// two instructions per product and column, so from two src1 columns on the K-quant mat-vec is bound by ALU work,
++// not by memory (q4_K 4096x14336: 1.42x the time of one column at two columns, 2.45x at four).
++//
++// v_mad_i32_i24 multiplies two signed 24-bit operands and adds a 32-bit one. With two weights in 16-bit fields,
++// W = w0 + w2*2^16, and the two matching activations crossed, A = a2 + a0*2^16, the product is
++//     W*A = w0*a2 + (w0*a0 + w2*a2)*2^16 + w2*a0*2^32,
++// so bits 16..31 of a sum of such products hold the dot product of the crossed pairs: two byte products per
++// v_mad_i32_i24. The sum starts at 2^15, which keeps the low field (the sum of the w0*a2 terms) in [0, 2^16) as long
++// as that sum stays within +-2^15, so an arithmetic shift by 16 returns the high field exactly as long as it stays
++// within +-2^15. The weight fields are built once per row and serve every column; the activation pairs are built
++// once per column and serve every row of the block. The integer sums equal the ones ggml_cuda_dp4a returns, and the
++// float code after them is the same expression as in vecdotq.cuh, so the results are bit-identical.
++//
++// Field bounds, with |a| <= 127 (quantize_q8_1 scales by amax/127): q4_K w in [0, 15] and q5_K w in [0, 31] give
++// at most 8*31*127 = 31496 per group of 8 products (four multiply-adds); q6_K w-32 in [-32, 31] gives at most
++// 8*32*127 = 32512. The low field holds half of those terms.
++
++static constexpr __host__ __device__ bool mmvq_gcn4_pairs(ggml_type type) {
++    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
++}
++
++#if defined(GGML_USE_HIP) && defined(GCN4)
++
++// Activation pairs of one q8_1 word u = (a0, a1, a2, a3): e = a2 + a0*2^16, o = a3 + a1*2^16, exact.
++struct gcn4_apair {
++    int e;
++    int o;
++};
++
++static __device__ __forceinline__ gcn4_apair gcn4_make_apair(const int u) {
++    gcn4_apair p;
++    int t0;
++    int t1;
++    asm("v_mov_b32_sdwa %2, sext(%4) dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
++        "v_mov_b32_sdwa %3, sext(%4) dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"
++        "v_add_u32_sdwa %0, vcc, sext(%4), %2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:DWORD\n\t"
++        "v_add_u32_sdwa %1, vcc, sext(%4), %3 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:DWORD"
++        : "=&v"(p.e), "=&v"(p.o), "=&v"(t0), "=&v"(t1)
++        : "v"(u)
++        : "vcc");
++    return p;
++}
++
++static __device__ __forceinline__ int gcn4_mad24(const int a, const int b, const int c) {
++    int r;
++    asm("v_mad_i32_i24 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
++    return r;
++}
++
++// Block indices stay below 2^24, so the full-rate 24-bit multiply is exact; written as an instruction because the
++// compiler folds the row offset into the product and falls back to the quarter-rate v_mul_lo_u32.
++static __device__ __forceinline__ uint32_t gcn4_mul_u24(const uint32_t a, const uint32_t b) {
++    uint32_t r;
++    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
++    return r;
++}
++
++// Sum of the 8 products of two weight words (even/odd fields each) with two activation words.
++static __device__ __forceinline__ int gcn4_pair_dot2(
++        const int we0, const int wo0, const int we1, const int wo1, const gcn4_apair & a0, const gcn4_apair & a1) {
++    int acc = gcn4_mad24(we0, a0.e, 0x8000);
++    acc = gcn4_mad24(wo0, a0.o, acc);
++    acc = gcn4_mad24(we1, a1.e, acc);
++    acc = gcn4_mad24(wo1, a1.o, acc);
++    return acc >> 16;
++}
++
++// Sum of the 8 activations of two words.
++static __device__ __forceinline__ int gcn4_pair_sum2(const gcn4_apair & a0, const gcn4_apair & a1) {
++    return gcn4_pair_dot2(0x00010001, 0x00010001, 0x00010001, 0x00010001, a0, a1);
++}
++
++// Buffer loads: flat_load on gfx803 has no offset field, so every distinct address costs a 64-bit add (two VALU
++// instructions); at two columns those adds were 60 of the 310 instructions of the q4_K loop. A buffer resource
++// holds the uniform base, the per-lane offset is one 32-bit register, and the field offsets go into the
++// instruction's immediate. The bases (matrix, rows of this block, src1 sample and channel) are uniform per block.
++static __device__ __forceinline__ __amdgpu_buffer_rsrc_t gcn4_rsrc(const void * p) {
++    const uint64_t a = (uint64_t) p;
++    const uint64_t u = ((uint64_t) (uint32_t) __builtin_amdgcn_readfirstlane((int) (a >> 32)) << 32) |
++                       (uint32_t) __builtin_amdgcn_readfirstlane((int) a);
++    // num_records = 2^32-1: the offsets stay inside the tensors, as the flat addresses did. Dword 3 carries
++    // DATA_FORMAT_32 as the compiler's own gfx8 descriptors do; a zero data format is invalid on gfx8.
++    return __builtin_amdgcn_make_buffer_rsrc((void *) u, (short) 0, -1, 0x00020000);
++}
++
++static __device__ __forceinline__ int gcn4_ld32(const __amdgpu_buffer_rsrc_t r, const uint32_t off) {
++    return __builtin_amdgcn_raw_buffer_load_b32(r, off, 0, 0);
++}
++
++static __device__ __forceinline__ uint32_t gcn4_ld16(const __amdgpu_buffer_rsrc_t r, const uint32_t off) {
++    return __builtin_amdgcn_raw_buffer_load_b16(r, off, 0, 0);
++}
++
++// Raw words of one loop iteration: the weights of every row of the block and the activations of every column. The
++// loop loads all of them before any arithmetic (see mul_mat_vec_q).
++template <ggml_type type, int ncols_dst, int nrows>
++struct gcn4_raw {
++    // q4_K: dm + scales (16 bytes), 2 quant words; q5_K: the same and 2 high-bit words; q6_K: 2 low and 2 high
++    // quant words, 2 scales, d
++    static constexpr int nx = type == GGML_TYPE_Q4_K ? 6 : type == GGML_TYPE_Q5_K ? 8 : 7;
++    int x[nrows][nx];
++    int y[ncols_dst][6]; // 4 activation words, 2 q8_1 scales
++};
++
++// x: block kbx of row 0 starts at byte xoff of rx, row r at xoff + r*row_bytes; y: the q8_1 block kby of column 0
++// starts at byte yoff of ry, column j at yoff + j*col_bytes.
++template <ggml_type type, int ncols_dst, int nrows>
++static __device__ __forceinline__ void gcn4_load_pairs(
++        gcn4_raw<type, ncols_dst, nrows> & w,
++        const __amdgpu_buffer_rsrc_t rx, const uint32_t xoff, const uint32_t row_bytes,
++        const __amdgpu_buffer_rsrc_t ry, const uint32_t yoff, const uint32_t col_bytes, const int iqs) {
++
++    constexpr uint32_t qs8 = offsetof(block_q8_1, qs);
++
++    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
++        // the q8_1 blocks and words of vec_dot_q4_K_q8_1 / vec_dot_q5_K_q8_1
++        const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
++        const int iu         = (iqs/2) % 4;
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const uint32_t ybi = yoff + j*col_bytes + (bq8_offset + i)*sizeof(block_q8_1);
++                w.y[j][4 + i]     = gcn4_ld16(ry, ybi);
++                w.y[j][2*i + 0]   = gcn4_ld32(ry, ybi + qs8 + 4*iu);
++                w.y[j][2*i + 1]   = gcn4_ld32(ry, ybi + qs8 + 4*iu + 16);
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < nrows; ++r) {
++            const uint32_t xb = xoff + r*row_bytes;
++            if constexpr (type == GGML_TYPE_Q4_K) {
++                const int4 meta = __builtin_bit_cast(int4, __builtin_amdgcn_raw_buffer_load_b128(rx, xb, 0, 0));
++                const uint32_t q4 = xb + offsetof(block_q4_K, qs) + 16*bq8_offset + 4*iu;
++                w.x[r][0] = meta.x;
++                w.x[r][1] = meta.y;
++                w.x[r][2] = meta.z;
++                w.x[r][3] = meta.w;
++                w.x[r][4] = gcn4_ld32(rx, q4);
++                w.x[r][5] = gcn4_ld32(rx, q4 + 16);
++            } else {
++                const int4 meta = __builtin_bit_cast(int4, __builtin_amdgcn_raw_buffer_load_b128(rx, xb, 0, 0));
++                const uint32_t ql = xb + offsetof(block_q5_K, qs) + 16*bq8_offset + 4*iu;
++                const uint32_t qh = xb + offsetof(block_q5_K, qh) + 4*iu;
++                w.x[r][0] = meta.x;
++                w.x[r][1] = meta.y;
++                w.x[r][2] = meta.z;
++                w.x[r][3] = meta.w;
++                w.x[r][4] = gcn4_ld32(rx, ql);
++                w.x[r][5] = gcn4_ld32(rx, ql + 16);
++                w.x[r][6] = gcn4_ld32(rx, qh);
++                w.x[r][7] = gcn4_ld32(rx, qh + 16);
++            }
++        }
++    } else if constexpr (type == GGML_TYPE_Q6_K) {
++        // the q8_1 blocks and words of vec_dot_q6_K_q8_1
++        const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
++        const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
++        const int iqh          = (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4);
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const uint32_t ybi = yoff + j*col_bytes + (bq8_offset + 2*i)*sizeof(block_q8_1);
++                w.y[j][2*i + 0] = gcn4_ld32(ry, ybi + qs8 + 4*(iqs % QI8_1));
++                w.y[j][2*i + 1] = gcn4_ld32(ry, ybi + qs8 + 4*(iqs % QI8_1 + 1));
++                w.y[j][4 + i]   = gcn4_ld16(ry, ybi);
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < nrows; ++r) {
++            const uint32_t xb = xoff + r*row_bytes;
++            // the blocks are only 2-byte aligned; amdgpu runs gfx8 compute in unaligned mode, so a dword load at
++            // an odd halfword returns the two halfwords get_int_b2 would combine
++            const uint32_t ol = xb + offsetof(block_q6_K, ql) + 4*iqs;
++            const uint32_t oh = xb + offsetof(block_q6_K, qh) + 4*iqh;
++            const uint32_t os = xb + offsetof(block_q6_K, scales) + scale_offset;
++#pragma unroll
++            for (int k = 0; k < 2; ++k) {
++                w.x[r][k]     = gcn4_ld32(rx, ol + 4*k);
++                w.x[r][2 + k] = gcn4_ld32(rx, oh + 4*k);
++            }
++            w.x[r][4] = (int8_t) __builtin_amdgcn_raw_buffer_load_b8(rx, os, 0, 0);
++            w.x[r][5] = (int8_t) __builtin_amdgcn_raw_buffer_load_b8(rx, os + 4, 0, 0);
++            w.x[r][6] = gcn4_ld16(rx, xb + offsetof(block_q6_K, d));
++        }
++    }
++}
++
++template <ggml_type type, int ncols_dst, int nrows>
++static __device__ __forceinline__ void gcn4_vec_dot_pairs(
++        const gcn4_raw<type, ncols_dst, nrows> & w, const int iqs, float (&tmp)[ncols_dst][nrows]) {
++
++    gcn4_apair a[ncols_dst][4];
++    float      d8[ncols_dst][2];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            a[j][k] = gcn4_make_apair(w.y[j][k]);
++        }
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const unsigned short b = w.y[j][4 + i];
++            d8[j][i] = __half2float(*(const half *) &b);
++        }
++    }
++
++    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
++        const int bq8_offset = 2 * ((iqs/2) / (QI8_1/2));
++        const int j  = bq8_offset/2;
++        const int jm = j & 1;
++        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
++
++        int dot2[ncols_dst][2];
++#pragma unroll
++        for (int jc = 0; jc < ncols_dst; ++jc) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                dot2[jc][i] = gcn4_pair_sum2(a[jc][2*i + 0], a[jc][2*i + 1]);
++            }
++        }
++
++#pragma unroll
++        for (int r = 0; r < nrows; ++r) {
++            int v[2];
++            int vh[2];
++            int dmi;
++            uint32_t s0;
++            uint32_t s2;
++            uint32_t s4;
++            // dm and the 12 scale bytes are the same 16 bytes at the start of q4_K and q5_K blocks
++            dmi = w.x[r][0];
++            s0  = jm ? ((uint32_t) w.x[r][1] >> 16) : ((uint32_t) w.x[r][1] & 0xFFFF);
++            s2  = jm ? ((uint32_t) w.x[r][2] >> 16) : ((uint32_t) w.x[r][2] & 0xFFFF);
++            s4  = jm ? ((uint32_t) w.x[r][3] >> 16) : ((uint32_t) w.x[r][3] & 0xFFFF);
++            v[0] = w.x[r][4];
++            v[1] = w.x[r][5];
++            if constexpr (type == GGML_TYPE_Q5_K) {
++                vh[0] = w.x[r][6] >> bq8_offset;
++                vh[1] = w.x[r][7] >> bq8_offset;
++            }
++            uint16_t aux[2];
++            aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
++            aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
++            const uint8_t * sc = (const uint8_t *) aux;
++            const uint8_t * m  = sc + 2;
++
++            // weight fields of nibble i: bytes 0/2 (even) and 1/3 (odd) of each word, 16 bits apart
++            int we[2][2];
++            int wo[2][2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++#pragma unroll
++                for (int k = 0; k < 2; ++k) {
++                    if constexpr (type == GGML_TYPE_Q4_K) {
++                        we[i][k] = (v[k] >> (4*i))     & 0x000F000F;
++                        wo[i][k] = (v[k] >> (4*i + 8)) & 0x000F000F;
++                    } else {
++                        // the q5_K high bit of nibble i is bit i of each byte of vh
++                        we[i][k] = ((v[k] >> (4*i))     & 0x000F000F) | (((vh[k] >> i)       << 4) & 0x00100010);
++                        wo[i][k] = ((v[k] >> (4*i + 8)) & 0x000F000F) | (((vh[k] >> (i + 8)) << 4) & 0x00100010);
++                    }
++                }
++            }
++            const float2 dmf = __half22float2(*(const half2 *) &dmi);
++
++#pragma unroll
++            for (int jc = 0; jc < ncols_dst; ++jc) {
++                float sumf_d = 0.0f;
++                float sumf_m = 0.0f;
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    const int dot1 = gcn4_pair_dot2(we[i][0], wo[i][0], we[i][1], wo[i][1], a[jc][2*i + 0], a[jc][2*i + 1]);
++                    sumf_d += d8[jc][i] * (dot1 * sc[i]);
++                    sumf_m += d8[jc][i] * (dot2[jc][i] * m[i]);
++                }
++                tmp[jc][r] += dmf.x*sumf_d - dmf.y*sumf_m;
++            }
++        }
++    } else if constexpr (type == GGML_TYPE_Q6_K) {
++        const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
++#pragma unroll
++        for (int r = 0; r < nrows; ++r) {
++            int vl[2];
++            int vh[2];
++#pragma unroll
++            for (int k = 0; k < 2; ++k) {
++                vl[k] = w.x[r][k];
++                vh[k] = w.x[r][2 + k] >> vh_shift;
++            }
++            const unsigned short db = w.x[r][6];
++            const float d = __half2float(*(const half *) &db);
++
++            // weight fields q-32 of nibble i, bytes 0/2 (even) and 1/3 (odd); the bias subtraction is exact on both
++            // 16-bit fields at once because each field ends up in [-32, 31]
++            int we[2][2];
++            int wo[2][2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++#pragma unroll
++                for (int k = 0; k < 2; ++k) {
++                    we[i][k] = (((vl[k] >> (4*i))     & 0x000F000F) | (((vh[k] >> (4*i))     << 4) & 0x00300030)) - 0x00200020;
++                    wo[i][k] = (((vl[k] >> (4*i + 8)) & 0x000F000F) | (((vh[k] >> (4*i + 8)) << 4) & 0x00300030)) - 0x00200020;
++                }
++            }
++
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                float sumf = 0.0f;
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    const int sumi = gcn4_pair_dot2(we[i][0], wo[i][0], we[i][1], wo[i][1], a[j][2*i + 0], a[j][2*i + 1]);
++                    sumf += d8[j][i] * (sumi * w.x[r][4 + i]);
++                }
++                tmp[j][r] += d*sumf;
++            }
++        }
++    }
++}
++
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2,6 +2,7 @@
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "mmvq-gcn4.cuh"
+ 
+ #include <cstdint>
+ #include <type_traits>
+@@ -749,7 +750,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+     return 1;
+ }
+ 
+-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool gcn4_pairs = false>
+ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+@@ -880,6 +881,50 @@ static __global__ void mul_mat_vec_q(
+     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+ 
++#if defined(GGML_USE_HIP) && defined(GCN4)
++    [[maybe_unused]] __amdgpu_buffer_rsrc_t rx;
++    [[maybe_unused]] __amdgpu_buffer_rsrc_t rgate;
++    [[maybe_unused]] __amdgpu_buffer_rsrc_t ry;
++    if constexpr (gcn4_pairs && mmvq_gcn4_pairs(type)) {
++        constexpr size_t bs = ggml_cuda_type_traits<type>::bs;
++        rx = gcn4_rsrc((const char *) vx + (size_t) kbx_offset*bs);
++        ry = gcn4_rsrc(y);
++        if constexpr (has_fusion) {
++            rgate = gcn4_rsrc(use_gate ? (const char *) vgate + (size_t) kbx_offset*bs : (const char *) vx);
++        }
++    }
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
++
++#if defined(GGML_USE_HIP) && defined(GCN4)
++    if constexpr (gcn4_pairs && mmvq_gcn4_pairs(type)) {
++        constexpr uint32_t bs = ggml_cuda_type_traits<type>::bs;
++        const int kqs = vdr * (tid % (qi/vdr));
++        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const uint32_t xoff = gcn4_mul_u24(kbx, bs);
++            const uint32_t yoff = gcn4_mul_u24(kbx * (qk/QK8_1), sizeof(block_q8_1));
++            gcn4_raw<type, ncols_dst, rows_per_cuda_block> w;
++            gcn4_raw<type, ncols_dst, rows_per_cuda_block> wg;
++            gcn4_load_pairs<type, ncols_dst, rows_per_cuda_block>(
++                w, rx, xoff, stride_row_x*bs, ry, yoff, stride_col_y*sizeof(block_q8_1), kqs);
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    gcn4_load_pairs<type, ncols_dst, rows_per_cuda_block>(
++                        wg, rgate, xoff, stride_row_x*bs, ry, yoff, stride_col_y*sizeof(block_q8_1), kqs);
++                }
++            }
++            // all loads of the iteration go out before the arithmetic: the mat-vec waits on memory latency with few
++            // waves in flight, and left alone the scheduler spread the loads between the multiply-adds with a wait
++            // after each (q4_K at two columns 1.6x slower than with them grouped)
++            __builtin_amdgcn_sched_barrier(0);
++            gcn4_vec_dot_pairs<type, ncols_dst, rows_per_cuda_block>(w, kqs, tmp);
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    gcn4_vec_dot_pairs<type, ncols_dst, rows_per_cuda_block>(wg, kqs, tmp_gate);
++                }
++            }
++        }
++    } else
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
+     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+ 
+@@ -1192,6 +1237,15 @@ static std::pair<dim3, dim3> calc_launch_params(
+     return {block_nums, block_dims};
+ }
+ 
++// GGML_CUDA_GCN4_MMVQ_PAIRS=0 keeps gfx803 on the one-product-per-instruction K-quant dot products, for comparison.
++static bool mmvq_gcn4_pairs_enabled() {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_MMVQ_PAIRS");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    return enabled && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GCN4;
++}
++
+ template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+ static void mul_mat_vec_q_switch_fusion(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+@@ -1204,6 +1258,26 @@ static void mul_mat_vec_q_switch_fusion(
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++    if constexpr (mmvq_gcn4_pairs(type)) {
++        if (mmvq_gcn4_pairs_enabled()) {
++            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
++            if constexpr (c_ncols_dst == 1) {
++                if (has_fusion) {
++                    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, true>, launch_params,
++                         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++                    return;
++                }
++            }
++            GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
++            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, true>, launch_params,
++                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
++                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++            return;
++        }
++    }
+     if constexpr (c_ncols_dst == 1) {
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+@@ -1790,7 +1864,7 @@ void ggml_cuda_op_mul_mat_vec_q(
+ // block, no small-K variant), with the same per-lane K walk, the same warp reduction and, where the
+ // segment has one, the same bias add after it. Only the grid is shared, so every output is the value
+ // the separate launch writes.
+-template <ggml_type type>
++template <ggml_type type, bool gcn4_pairs>
+ static __device__ __forceinline__ void mul_mat_vec_q_group_rows(
+         const void * vx_ptr, const void * vy_ptr, const float * x_bias, float * dst_ptr,
+         const uint32_t ncols_x, const uint32_t stride_row_x, const uint32_t nrows_dst, const int row0) {
+@@ -1821,6 +1895,28 @@ static __device__ __forceinline__ void mul_mat_vec_q_group_rows(
+     const block_q8_1 * y = (const block_q8_1 *) vy;
+     const int kbx_offset = row0*stride_row_x;
+ 
++#if defined(GGML_USE_HIP) && defined(GCN4)
++    if constexpr (gcn4_pairs && mmvq_gcn4_pairs(type)) {
++        // the loop of mul_mat_vec_q<type, 1, ...> with the paired dot products, so the outputs stay those of the
++        // separate launch
++        constexpr uint32_t bs = ggml_cuda_type_traits<type>::bs;
++        const __amdgpu_buffer_rsrc_t rx = gcn4_rsrc((const char *) vx + (size_t) kbx_offset*bs);
++        const __amdgpu_buffer_rsrc_t ry = gcn4_rsrc(y);
++        float tmp1[1][rows_per_cuda_block] = {{0.0f}};
++        const int kqs = vdr * (tid % (qi/vdr));
++        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            gcn4_raw<type, 1, rows_per_cuda_block> w;
++            gcn4_load_pairs<type, 1, rows_per_cuda_block>(w, rx, gcn4_mul_u24(kbx, bs), stride_row_x*bs,
++                ry, gcn4_mul_u24(kbx * (qk/QK8_1), sizeof(block_q8_1)), 0, kqs);
++            __builtin_amdgcn_sched_barrier(0);
++            gcn4_vec_dot_pairs<type, 1, rows_per_cuda_block>(w, kqs, tmp1);
++        }
++#pragma unroll
++        for (int i = 0; i < rows_per_cuda_block; ++i) {
++            tmp[i] = tmp1[0][i];
++        }
++    } else
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
+     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+         const int kby = kbx * (qk/QK8_1);
+         const int kqs = vdr * (tid % (qi/vdr));
+@@ -1847,6 +1943,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_group_rows(
+     }
+ }
+ 
++template <bool gcn4_pairs>
+ __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_group(const ggml_cuda_mmvq_group_args args, const void * vy, const uint32_t ncols_x) {
+     int s = 0;
+@@ -1858,11 +1955,11 @@ static __global__ void mul_mat_vec_q_group(const ggml_cuda_mmvq_group_args args,
+ 
+     switch (args.type[s]) {
+         case GGML_TYPE_Q4_K:
+-            mul_mat_vec_q_group_rows<GGML_TYPE_Q4_K>(args.vx[s], vy, args.bias[s], args.dst[s], ncols_x,
++            mul_mat_vec_q_group_rows<GGML_TYPE_Q4_K, gcn4_pairs>(args.vx[s], vy, args.bias[s], args.dst[s], ncols_x,
+                 args.stride_row_x[s], args.nrows[s], row0);
+             break;
+         case GGML_TYPE_Q6_K:
+-            mul_mat_vec_q_group_rows<GGML_TYPE_Q6_K>(args.vx[s], vy, args.bias[s], args.dst[s], ncols_x,
++            mul_mat_vec_q_group_rows<GGML_TYPE_Q6_K, gcn4_pairs>(args.vx[s], vy, args.bias[s], args.dst[s], ncols_x,
+                 args.stride_row_x[s], args.nrows[s], row0);
+             break;
+         default:
+@@ -1941,5 +2038,9 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, const ggml_t
+ 
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(nblocks, 1, 1), dim3(warp_size, 1, 1), 0, stream);
+-    ggml_cuda_kernel_launch(mul_mat_vec_q_group, launch_params, args, (const void *) src1_q8_1, (uint32_t) ne10);
++    if (mmvq_gcn4_pairs_enabled()) {
++        ggml_cuda_kernel_launch(mul_mat_vec_q_group<true>, launch_params, args, (const void *) src1_q8_1, (uint32_t) ne10);
++    } else {
++        ggml_cuda_kernel_launch(mul_mat_vec_q_group<false>, launch_params, args, (const void *) src1_q8_1, (uint32_t) ne10);
++    }
+ }
