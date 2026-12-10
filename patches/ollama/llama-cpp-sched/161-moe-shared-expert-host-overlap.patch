@@ -1,0 +1,168 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): Qwen4-35B-A3B's
+shared expert runs on the card while the CPU computes the routed experts of a
+layer whose experts are in system RAM, as patch 112 does for Qwen3.5/3.6 MoE
+with the MoE cache. Extends 112 to layers without a cache lookup. Only the
+order of independent nodes changes; the fit can place layers differently (see
+MEASURED). LLAMA_MOE_OVERLAP=0 (112's switch) leaves the shared expert where
+the model builds it.
+
+WHY
+---
+With -fit and an 8 GB card, Qwen4-35B-A3B keeps the experts of 34 of its 40
+layers in system RAM. Each of those layers is a CPU split: the card sends the
+expert input and the router's ids over, the CPU runs the eight selected
+experts, the card waits. A kernel trace of one-token decodes on an RX 590
+shows 465 us of card idle per such layer, 16.3 ms of a 52.5 ms traced token.
+Patch 151 lets the scheduler start the CPU split as soon as its inputs are
+written and run the rest of the GPU split meanwhile, but the qwen4exp graph
+builds the shared expert after build_moe_ffn, so it depends on nothing the GPU
+split computes before the CPU split and lands after it: the card has nothing
+to do while it waits. Patch 112 moves a model's shared expert (or Gemma 4's
+dense MLP, 146) next to the routed experts, but only when the MoE cache makes
+a lookup for the layer; with -fit alone there is no lookup and the overlap
+tensor was dropped.
+
+WHAT
+----
+qwen4exp builds the gated shared expert first and passes it to build_moe_ffn
+as moe_overlap. build_moe_ffn, for a layer without a cache lookup whose expert
+weights are in a host buffer, expands the overlap into the graph after the
+router and before the routed experts: the scheduler's GPU split then ends with
+the shared expert, after the writes of the CPU split's inputs, so 151 runs it
+during the CPU work. Layers with a cache lookup keep 112's placement. The
+shared expert and the routed experts read the same input and their sum is
+taken in the same node, so only the order of independent nodes changes.
+
+This also moves the shared expert of Qwen3.5/3.6 MoE and the dense MLP of
+Gemma 4 when they run with -fit and no MoE cache (both already set
+moe_overlap); with a MoE cache nothing changes for them.
+
+MEASURED
+--------
+Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
+B9's patch set), the patched libllama mounted into b9-ollama:b12973-r5, then
+in p2-ollama:b12973-r5 (migration/p2/Dockerfile.p2; the same KL-divergence
+lines and greedy texts). Qwen4-35B-A3B (OpenUncensored Q4_K_M), Qwen3.6
+35B-A3B heretic and Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, llama-server, no
+desktop; two rounds at a load average <= 4. Generation figures, tok/s,
+unpatched -> patched: a 300-token answer, the median of 6 chat answers, 64
+tokens after a 2,976- and an 8,031-token prompt.
+
+- Qwen4, 34 layers' experts in RAM by -ngl 99 -ncmoe 36 (no fit): greedy
+  texts identical in all seven prompts; 300-token answer 20.29 -> 21.14
+  (+4.2%).
+- Qwen4 with -fit (1536 MiB target, 16k context, f16 cache): 20.47 -> 21.33,
+  20.50 -> 21.35, 18.87 -> 19.56, 16.73 -> 17.31 (+3.5 .. +4.2%); on top of
+  160 + 162: 23.26 -> 24.38, 23.33 -> 24.46, 21.12 -> 22.02, 18.49 -> 19.09
+  (+3 .. +5%). With GGML_SCHED_EARLY_HOST_INPUTS=0 (151 off) the gain is
+  gone (64-token answer 20.07 unpatched, 19.95 patched): the shared expert
+  overlaps the CPU work only when 151 starts the CPU split early.
+- Qwen4 with start-qwen4.sh's settings (32k context, q8_0 cache, -b/-ub
+  2048, MoE list cache with CPU misses, -fitt 1043), one session: 22.09 ->
+  23.28, 22.04 -> 23.19, 20.65 -> 21.86, 20.07 -> 21.20 (+5.2 .. +5.9%); on
+  top of 160 + 162: 25.41 -> 27.10, 25.39 -> 27.02, 23.62 -> 24.85, 22.94 ->
+  24.37 (+5.2 .. +6.7%). Here every layer makes a cache lookup, so the
+  llama-graph hunk does not fire: the qwen4exp reorder alone hands the
+  shared expert to 112's placement after the cached experts. -ub 1 KL
+  divergence in this configuration (-c 512): every line identical to the
+  unpatched build (0.014257, and 0.013506 with 160 + 162). In the 32k server
+  the fit plans a 16 MiB smaller MoE cache with the patch (3192 against 3208
+  MiB: the compute buffer of the reordered graph), so a few experts move
+  from the card to the CPU and the greedy texts change.
+- Qwen3.6 35B-A3B and Gemma 4 with -fit and no MoE cache (the same overlap
+  through their existing moe_overlap), base -> all P2 patches (neither model
+  runs 160's or 162's kernels): 35B 30.37 -> 32.62 (+7.4%), after 3k 27.31
+  -> 29.13 (+6.7%); Gemma 4 23.34 -> 25.34 (+8.6%), after 3k 20.05 -> 21.40
+  (+6.7%). Prompt reading unchanged. With a MoE cache (Ollama's tags with an
+  expert list) the patch does not change their graphs.
+- KL divergence against the CPU backend's logits, Qwen4, 512-token chunks:
+  every statistic line identical to the unpatched build at -ub 1, -ub 46 and
+  the default batch, with the fit's placement for a 512-token context. Run
+  to run deterministic.
+- Where the bits move: when the fit splits one layer's experts between the
+  card and RAM (Qwen4 16k-context server: the up experts of one layer on the
+  card, its gate and down experts in RAM; reproduced in llama-perplexity
+  with -c 512 -fitt 2200), the decode graph has one more node (a copy) and
+  the results differ: KL divergence -ub 1 0.015246 (same top token 96.52%)
+  unpatched against 0.013692 (96.96%) patched; the greedy texts change after
+  about 30 tokens, identically on every run. The same placement effect gives
+  Qwen3.6 35B a different -ub 1 perplexity under -fit (2.3168 -> 2.3186) and
+  none at a fixed placement (2.3136 both). The extra copy was not traced
+  further; the qwen4exp reorder alone (LLAMA_MOE_OVERLAP=0) keeps the
+  unpatched bits there, and 151's early copies are not involved (the change
+  stays with 151 off). Gemma 4 under -fit: every greedy text and perplexity
+  digit unchanged.
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2770,6 +2770,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         bctx.overlap = nullptr;
+     }
+ 
++    // without a cache lookup the routed experts of a host-resident layer are one CPU split: the overlap goes between
++    // the router and that split, where the scheduler (patch 151) has already sent the expert input and ids to the CPU
++    if (cache.slots == nullptr && bctx.overlap != nullptr && down_exps != nullptr && down_exps->buffer &&
++            ggml_backend_buffer_is_host(down_exps->buffer)) {
++        ggml_build_forward_expand(gf, bctx.overlap);
++    }
++
+     ggml_tensor * experts = cache.slots == nullptr ?
+         build_experts(cur, selected_experts, nullptr, true) :
+         moe_cache->build_experts(*this, cache, cur, selected_experts,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1236,23 +1236,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+-    // shared experts, as in the Qwen3Next reference
++    // the shared expert does not depend on the routed experts: built first, so that build_moe_ffn can put it
++    // where the device computes it while the CPU computes routed experts
++    ggml_tensor * ffn_shexp = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
+@@ -1271,6 +1259,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+         cb(ffn_shexp, "ffn_shexp_gated", il);
+ 
++        moe_overlap = ffn_shexp;
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            model.layers[il].ffn_gate_inp,
++            model.layers[il].ffn_up_exps,
++            model.layers[il].ffn_gate_exps,
++            model.layers[il].ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, model.layers[il].ffn_gate_up_exps);
++    cb(moe_out, "ffn_moe_out", il);
++
++    if (ffn_shexp != nullptr) {
+         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);
+     } else {
