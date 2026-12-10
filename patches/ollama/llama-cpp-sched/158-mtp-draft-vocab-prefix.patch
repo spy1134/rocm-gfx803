@@ -1,0 +1,157 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the MTP draft
+head of Qwen3.5, Qwen3.5-MoE and Qwen4 reads only the first 98304 rows of
+the output matrix; the logits of the other tokens are -inf in the draft.
+Not gfx803-specific code; measured on gfx803.
+
+WHY
+---
+An MTP draft step runs the model's MTP layer and then the full output
+matrix: for Qwen3.5 9B a Q6_K 4096 x 248320 matrix of 834 MB, read once
+per drafted token. On an RX 590 that product was 3.7 of the 7.3 ms of a
+draft step, so with one draft token per step a tenth of the generation
+time went into proposing it.
+
+A draft only proposes. The verify pass runs the full model on the
+proposed token and emits what the target model picks, so a draft head
+that cannot propose some tokens costs acceptance, never output. Byte-level
+BPE vocabularies number their tokens in merge order, so the common tokens
+have small ids: of the Qwen3.5 tokens of English prose and chat text
+(the KL-divergence texts of this repository), 99.94% and 99.47% have ids
+below 98304, and 97.2% and 97.1% below 65536.
+
+With the 98304-row prefix the draft head reads 40% of the matrix. On
+Qwen3.5 9B with MTP and one draft token the same drafts are accepted
+(131 of 168 on the measured answer) and generation runs 34.17 -> 35.80
+tok/s, 45.0 -> 47.4 on chat turns together with patch 156.
+
+WHAT
+----
+llm_graph_context::build_mtp_draft_logits: the product of a row-prefix
+view of the output matrix, then the remaining logits filled with -inf
+and concatenated, so the draft's logits keep the vocabulary size. It
+falls back to the full product where a prefix view is not the same
+weight: NVFP4 (per-block scales keyed by tensor), weight or input scales
+and LoRA adapters on the matrix. The three MTP graphs (qwen35, qwen35moe,
+qwen4exp) call it for their draft head.
+
+LLAMA_MTP_DRAFT_VOCAB=N sets the number of rows; 0, or a value of at
+least the vocabulary size, reads the whole matrix as before.
+
+VERIFIED
+--------
+Verified on an RX 590 (libllama.so built from b12973 with this set,
+mounted into the B9 image): llama-server, Qwen3.5 9B, 32k q8_0 cache,
+greedy, 300 generated tokens, MTP with one draft token, two rounds:
+34.17 / 34.08 -> 35.80 / 35.57 tok/s, 131 of 168 drafts accepted before
+and after, identical text; with patch 156 43.00 / 43.04 -> 45.49 /
+45.56, with two draft tokens 43.01 / 43.35 -> 46.75 / 46.84 (172 of 253
+accepted before and after). The verify pass is untouched, so the output
+can only follow the target model.
+Qwen 4 35B-A3B Q4_K_M with its MTP file, one draft token, with patch 156
+both ways: 25.63 / 25.71 -> 26.04 / 26.06 tok/s, 134 of 165 drafts
+accepted before and after, identical text.
+
+b12973
+------
+Written against b12973.
+
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1228,6 +1228,11 @@ struct llm_graph_context {
+               ggml_tensor * w,
+               ggml_tensor * cur) const;
+ 
++    // the logits of an MTP draft head (see the definition for the vocabulary prefix it may read)
++    ggml_tensor * build_mtp_draft_logits(
++              ggml_tensor * w,
++              ggml_tensor * cur) const;
++
+     // do mat_mul_id, while optionally apply lora and the weight scale
+     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+     ggml_tensor * build_lora_mm_id(
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1939,6 +1939,45 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+     return res;
+ }
+ 
++// An MTP draft only proposes a token; the target model's verify pass decides what is emitted, so a draft head that
++// cannot propose some tokens costs acceptance, never correctness. The head is the model's full output matrix
++// (Qwen3.5 9B: Q6_K 4096 x 248320, 834 MB), read once per drafted token, which made it half of the draft step on
++// gfx803 (3.7 of 7.3 ms). Byte-level BPE vocabularies number their tokens in merge order, so the first rows hold
++// the common tokens: on English prose and chat text 99.5-99.9 % of the Qwen3.5 tokens have ids below 98304 (97 %
++// below 65536). LLAMA_MTP_DRAFT_VOCAB=N lets the draft head read only the first N rows; the other logits are -inf.
++// 0 or a value of at least the vocabulary size reads the whole matrix.
++static int64_t llama_mtp_draft_vocab(const int64_t n_vocab) {
++    static const int64_t n = [] {
++        const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB");
++        return e ? (int64_t) atoll(e) : (int64_t) 98304;
++    }();
++    return n <= 0 || n >= n_vocab ? n_vocab : n;
++}
++
++ggml_tensor * llm_graph_context::build_mtp_draft_logits(
++          ggml_tensor * w,
++          ggml_tensor * cur) const {
++    const int64_t n_vocab = w->ne[1];
++    const int64_t n       = llama_mtp_draft_vocab(n_vocab);
++
++    // a row prefix is only the same weight for the plain product: scales, LoRA deltas and NVFP4 are keyed by tensor
++    bool plain = n < n_vocab && w->type != GGML_TYPE_NVFP4 && !get_weight_scale(w) && !get_input_scale(w);
++    for (const auto & lora : *loras) {
++        plain = plain && lora.first->get_weight(w) == nullptr;
++    }
++    if (!plain) {
++        return build_lora_mm(w, cur);
++    }
++
++    ggml_tensor * x    = build_hadamard_input(w, cur);
++    ggml_tensor * head = ggml_view_2d(ctx0, w, w->ne[0], n, w->nb[1], 0);
++    ggml_tensor * res  = ggml_mul_mat(ctx0, head, x);
++    prec_policy.apply(res, w);
++
++    ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab - n, res->ne[1]), -INFINITY);
++    return ggml_concat(ctx0, res, rest, 0);
++}
++
+ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
+           ggml_tensor * cur) const {
+     llm_graph_amax_src1 result = {
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -664,7 +664,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+ 
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur);
++    cur = build_mtp_draft_logits(head_w, cur);
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -697,7 +697,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+ 
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur);
++    cur = build_mtp_draft_logits(head_w, cur);
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -673,7 +673,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    cur = build_mtp_draft_logits(model.output, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

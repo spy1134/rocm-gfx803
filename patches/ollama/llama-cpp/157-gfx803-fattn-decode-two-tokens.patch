@@ -1,0 +1,329 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+102 and 144): patch 102's gfx803 decode attention kernel (q8_0 cache)
+also serves batches of two query tokens, the verify pass of MTP or of a
+draft model with one draft token, and reads each K/V row once for both.
+gfx803-specific: the kernel runs only on GCN4.
+
+WHY
+---
+Patch 102's kernel takes one query token: a block serves the query heads
+of one K/V head, so each K/V row is read once for all of them. A verify
+pass with one draft token has two query tokens, and those went to the
+generic vec kernel (head sizes up to 256), which reads K/V once per token
+at a quarter of the card's bandwidth (see 102), or at head size 512
+(Gemma 4's global layers) to the tile kernel. In a Qwen3.5 9B verify pass
+attention took 519 us against 273 us for one token.
+
+Two tokens see the same K/V rows with their own mask rows, so the block
+can treat its tokens' heads as one set of query columns: column c is
+token c / ncols2, head c % ncols2. Every lane still dots its K row with
+all columns from shared memory and sums V for all of them, so K/V are
+read once per block as for one token. Blocks of two heads (four query
+columns) beat four-head blocks at every shape measured: the wider blocks
+hold fewer waves per SIMD (at head 256 and 8 heads per K/V head, 591
+against 823 us for 16384 keys).
+
+Measured on an RX 590 (test-backend-ops perf, FLASH_ATTN_EXT, q8_0 K/V,
+two query tokens; us per call, before -> after; 4 K/V heads, at head
+size 512 2):
+
+    head  heads per K/V  1024 keys       4096 keys        16384 keys
+    128   2              29.7 -> 31.8    68.2 -> 55.0     200.0 -> 138.1
+    128   4              35.8 -> 33.4    89.6 -> 71.7     279.7 -> 204.3
+    128   6              49.9 -> 43.0    115.3 -> 90.9    373.4 -> 267.3
+    128   8              49.0 -> 44.6    147.2 -> 116.5   536.7 -> 350.4
+    256   2              56.9 -> 48.4    127.2 -> 94.2    409.0 -> 293.4
+    256   4              64.7 -> 50.0    194.2 -> 110.2   659.9 -> 342.8
+    256   6              84.8 -> 60.6    241.3 -> 140.8   866.9 -> 440.2
+    256   8              98.5 -> 62.1    349.3 -> 186.0   1264.8 -> 591.2
+    512   2              324.8 -> 92.5   1037.4 -> 135.3
+    512   8              502.8 -> 104.9  1979.8 -> 310.9
+
+The one slower case, head 128 with 2 heads per K/V head and 1024 keys
+(+7%), is a 30 us call.
+One query token is unchanged (same kernel instances, same times).
+
+WHAT
+----
+flash_attn_gcn4_decode_q8_0 gets a template parameter ncols1 (query
+tokens per block, default 1); Q, mask rows, sinks and outputs are indexed
+by token and head of each column. ggml_cuda_flash_attn_ext_gcn4_decode
+accepts two-token batches and launches them with ncols1 = 2 and two
+heads per block.
+
+GGML_CUDA_GCN4_FA_DECODE_2TOK=0 leaves two-token batches to the generic
+kernels, for comparison.
+
+VERIFIED
+--------
+On an RX 590 with the ROCm 10.2 stack (b12973, patches 100-156):
+test-backend-ops FLASH_ATTN_EXT 6517/6517 (stock cases plus the masked-row
+and head-512 cases of this set), plus 1493/1493 two-token cases at head
+sizes 64-512, 1-8 heads per K/V head, 256-16384 keys, with and without
+mask and sinks.
+
+The column order changes the summation order against the generic
+kernels, so two-token results are not bit-identical to them; one-token
+results are. KLD against the CPU, Qwen3.5 9B Q4_K_M, q8_0 cache, -ub 2
+(every batch goes through the two-token path), 2 x 2048 tokens: 0.003843
++- 0.000101 (same top 96.73%) before, 0.003817 +- 0.000100 (96.87%)
+after.
+
+llama-server, greedy, 300 generated tokens, tok/s (two runs):
+Qwen3.5 9B with MTP, one draft token, with 156 and 158: 45.49 / 45.56 ->
+45.68 / 46.03; the six short chat turns read 47.6 / 47.7 -> 47.1 / 47.8
+(short contexts, where attention is a small part of the pass). The gain
+grows with context: at 16384 keys one Qwen3.5 9B layer (head 256, 4
+heads per K/V head) costs 343 instead of 660 us per verify pass.
+Gemma 4 26B-A4B (64k q8_0 cache) with its assistant drafter, one draft
+token, 156 and 157 together against neither: 26.21 / 26.37 -> 27.37 /
+27.56 tok/s, chat turns 27.3 -> 29.2; the draft texts differ after a
+verify pass rounds differently (131 of 167 drafts accepted before, 127 of
+171 after); plain texts are identical.
+
+b12973
+------
+Written against b12973 with patches 100-156 of this set applied.
+
+diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+--- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
++++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+@@ -48,7 +48,9 @@ static __device__ __forceinline__ float fattn_gcn4_wave_sum(float v) {
+ }
+ #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
+ 
+-template <int D, int ncols2> // D == head size, ncols2 == query heads per block
++// D == head size, ncols2 == query heads per block, ncols1 == query tokens per block. A block serves its ncols1*ncols2
++// queries as one set of columns c: token c / ncols2, head c % ncols2; every K/V row is read once for all of them.
++template <int D, int ncols2, int ncols1 = 1>
+ __launch_bounds__(fattn_gcn4_nwarps*fattn_gcn4_warp_size, 1)
+ static __global__ void flash_attn_gcn4_decode_q8_0(
+         const float2 * Q_ptr,
+@@ -80,8 +82,12 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     constexpr int dims_lane   = D/fattn_gcn4_warp_size; // output dimensions per lane
+     static_assert(nblocks_row % 2 == 0, "K rows are read in pairs of q8_0 blocks");
+ 
++    constexpr int ncols = ncols1*ncols2;
++
+     const int lane = threadIdx.x;
+     const int warp = threadIdx.y;
++    const int col0 = blockIdx.x*ncols1;
++    const int ntok = min(ncols1, int(ne01.z) - col0);
+ 
+     // A group whose size is not a multiple of ncols2 ends in a partial tile.
+     const int gqa_ratio    = ne02 / ne12;
+@@ -96,24 +102,26 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     const char * V     = V_ptr + s23*sequence + int64_t(s22)*head_KV;
+     const half * maskh = mask_ptr + s33*(sequence % ne33);
+ 
+-    __shared__ float Q_s[ncols2][D];
+-    __shared__ float KQ_max_s[fattn_gcn4_nwarps][ncols2];
+-    __shared__ float VKQ_s[ncols2][D];
+-    __shared__ float KQ_sum_s[ncols2];
++    __shared__ float Q_s[ncols][D];
++    __shared__ float KQ_max_s[fattn_gcn4_nwarps][ncols];
++    __shared__ float VKQ_s[ncols][D];
++    __shared__ float KQ_sum_s[ncols];
+ 
+     ggml_cuda_pdl_sync();
+-    for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols2*D; i += fattn_gcn4_rows) {
++    for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols*D; i += fattn_gcn4_rows) {
+         const int c = i / D;
+-        const float * Q_c = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*(head0 + c));
+-        Q_s[c][i % D] = c < nheads ? scale*Q_c[i % D] : 0.0f;
++        const int j = c / ncols2;
++        const int h = c % ncols2;
++        const float * Q_c = (const float *) (Q_ptr + int64_t(s03)*sequence + int64_t(s02)*(head0 + h) + int64_t(s01)*(col0 + j));
++        Q_s[c][i % D] = h < nheads && j < ntok ? scale*Q_c[i % D] : 0.0f;
+     }
+     __syncthreads();
+ 
+-    float KQ_max[ncols2];
+-    float KQ_sum[ncols2]; // this lane's share, reduced over the warp at the end
+-    float VKQ[ncols2][dims_lane];
++    float KQ_max[ncols];
++    float KQ_sum[ncols]; // this lane's share, reduced over the warp at the end
++    float VKQ[ncols][dims_lane];
+ #pragma unroll
+-    for (int c = 0; c < ncols2; ++c) {
++    for (int c = 0; c < ncols; ++c) {
+         KQ_max[c] = -FLT_MAX/2.0f;
+         KQ_sum[c] = 0.0f;
+ #pragma unroll
+@@ -132,15 +140,15 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         const int k = k0 + lane;
+ 
+         // Q_s does not change inside this loop, so the compiler would otherwise hoist all
+-        // ncols2*D of its values into registers; an offset it cannot see through keeps them
++        // ncols*D of its values into registers; an offset it cannot see through keeps them
+         // as shared memory reads.
+         int Q_off = 0;
+         asm volatile("" : "+s"(Q_off));
+         const float * Q_it = &Q_s[0][0] + Q_off;
+ 
+-        float KQ[ncols2];
++        float KQ[ncols];
+ #pragma unroll
+-        for (int c = 0; c < ncols2; ++c) {
++        for (int c = 0; c < ncols; ++c) {
+             KQ[c] = 0.0f;
+         }
+ 
+@@ -159,10 +167,10 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+             const float d0 = __half2float(__ushort_as_half(uint16_t(w[0] & 0xFFFF)));
+             const float d1 = __half2float(__ushort_as_half(uint16_t(uint32_t(w[8]) >> 16)));
+ 
+-            float sum0[ncols2];
+-            float sum1[ncols2];
++            float sum0[ncols];
++            float sum1[ncols];
+ #pragma unroll
+-            for (int c = 0; c < ncols2; ++c) {
++            for (int c = 0; c < ncols; ++c) {
+                 sum0[c] = 0.0f;
+                 sum1[c] = 0.0f;
+             }
+@@ -171,21 +179,26 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+                 const float k0f = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
+                 const float k1f = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
+ #pragma unroll
+-                for (int c = 0; c < ncols2; ++c) {
++                for (int c = 0; c < ncols; ++c) {
+                     sum0[c] += k0f*Q_it[c*D +  ib     *QK8_0 + b];
+                     sum1[c] += k1f*Q_it[c*D + (ib + 1)*QK8_0 + b];
+                 }
+             }
+ #pragma unroll
+-            for (int c = 0; c < ncols2; ++c) {
++            for (int c = 0; c < ncols; ++c) {
+                 KQ[c] += d0*sum0[c] + d1*sum1[c];
+             }
+         }
+ 
+-        const float mask_k = __half2float(maskh[k]);
++        // the mask rows of the block's tokens; a token past the batch reads the last one and its result is dropped
++        float mask_k[ncols1];
++#pragma unroll
++        for (int j = 0; j < ncols1; ++j) {
++            mask_k[j] = __half2float(maskh[int64_t(s31)*(col0 + min(j, ntok - 1)) + k]);
++        }
+ #pragma unroll
+-        for (int c = 0; c < ncols2; ++c) {
+-            KQ[c] += mask_k;
++        for (int c = 0; c < ncols; ++c) {
++            KQ[c] += mask_k[c / ncols2];
+             const float KQ_max_new   = fmaxf(KQ_max[c], fattn_gcn4_wave_max(KQ[c]));
+             const float KQ_max_scale = expf(KQ_max[c] - KQ_max_new);
+             KQ_max[c] = KQ_max_new;
+@@ -213,7 +226,7 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+                 v[e] = d*float(qs[e]);
+             }
+ #pragma unroll
+-            for (int c = 0; c < ncols2; ++c) {
++            for (int c = 0; c < ncols; ++c) {
+                 const float p = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(KQ[c]), r));
+ #pragma unroll
+                 for (int e = 0; e < dims_lane; ++e) {
+@@ -226,13 +239,13 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     // Combine the warps: rescale each to the block's maximum, then sum them in shared memory.
+     if (lane == 0) {
+ #pragma unroll
+-        for (int c = 0; c < ncols2; ++c) {
++        for (int c = 0; c < ncols; ++c) {
+             KQ_max_s[warp][c] = KQ_max[c];
+         }
+     }
+     __syncthreads();
+ #pragma unroll
+-    for (int c = 0; c < ncols2; ++c) {
++    for (int c = 0; c < ncols; ++c) {
+         float KQ_max_block = KQ_max_s[0][c];
+ #pragma unroll
+         for (int w = 1; w < fattn_gcn4_nwarps; ++w) {
+@@ -250,7 +263,7 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     for (int w = 0; w < fattn_gcn4_nwarps; ++w) {
+         if (warp == w) {
+ #pragma unroll
+-            for (int c = 0; c < ncols2; ++c) {
++            for (int c = 0; c < ncols; ++c) {
+ #pragma unroll
+                 for (int e = 0; e < dims_lane; ++e) {
+                     VKQ_s[c][dim0 + e] = w == 0 ? VKQ[c][e] : VKQ_s[c][dim0 + e] + VKQ[c][e];
+@@ -263,11 +276,16 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         __syncthreads();
+     }
+ 
+-    for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols2*D; i += fattn_gcn4_rows) {
++    for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols*D; i += fattn_gcn4_rows) {
+         const int c = i / D;
+-        if (c >= nheads) {
++        const int j = c / ncols2;
++        const int h = c % ncols2;
++        if (j >= ntok) {
+             break;
+         }
++        if (h >= nheads) {
++            continue;
++        }
+         float KQ_max_c = KQ_max_s[0][c];
+ #pragma unroll
+         for (int w = 1; w < fattn_gcn4_nwarps; ++w) {
+@@ -276,14 +294,14 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         float KQ_sum_c = KQ_sum_s[c];
+         float val      = VKQ_s[c][i % D];
+         if (sinks_ptr && blockIdx.y == 0) {
+-            const float sink        = sinks_ptr[head0 + c];
++            const float sink        = sinks_ptr[head0 + h];
+             const float KQ_max_new  = fmaxf(KQ_max_c, sink);
+             const float KQ_max_scale = expf(KQ_max_c - KQ_max_new);
+             KQ_max_c = KQ_max_new;
+             KQ_sum_c = KQ_sum_c*KQ_max_scale + expf(sink - KQ_max_new);
+             val     *= KQ_max_scale;
+         }
+-        const int j_dst = (sequence*int(ne01.z)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
++        const int j_dst = ((sequence*int(ne01.z) + col0 + j)*ne02 + head0 + h)*gridDim.y + blockIdx.y;
+         // A row whose keys are all masked ends with KQ_sum_c == 0 and val == 0; the CPU backend writes 0 for it.
+         dst_ptr[j_dst*D + i % D] = gridDim.y == 1 ? (KQ_sum_c > 0.0f ? val/KQ_sum_c : 0.0f) : val;
+         if (gridDim.y != 1 && i % D == 0) {
+@@ -304,14 +322,21 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+ #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
+ }
+ 
+-template <int D, int ncols2>
++template <int D, int ncols2, int ncols1 = 1>
+ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    launch_fattn<D, 1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2>, fattn_gcn4_nwarps, 0,
++    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1>, fattn_gcn4_nwarps, 0,
+         fattn_gcn4_rows, false, false, false, false, fattn_gcn4_warp_size);
+ }
+ 
+ template <int D>
+ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
++    if (dst->src[0]->ne[1] == 2) {
++        // Two query tokens (an MTP or draft verify pass) share every K/V row read. Blocks of two heads, four query
++        // columns, beat four heads at every shape measured (RX 590, head sizes 128-512, 2-8 heads per K/V head,
++        // 1024-16384 keys): the wider blocks held fewer waves per SIMD.
++        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 2>(ctx, dst);
++        return;
++    }
+     if constexpr (D == 512) {
+         // A lane holds 8 output dimensions per query head here: the 2-head blocks fit in 128 VGPRs,
+         // and the second wave per SIMD that allows beats sharing K/V among more heads at every KV
+@@ -353,9 +378,15 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+ 
+-    // A block serves several query heads with one mask row, and K/V rows are read in order.
++    // GGML_CUDA_GCN4_FA_DECODE_2TOK=0 leaves two-token batches to the generic kernels, for comparison.
++    static const bool two_tokens = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_FA_DECODE_2TOK");
++        return env == nullptr || atoi(env) != 0;
++    }();
++
++    // A block serves several query heads of one or two tokens, and K/V rows are read in order.
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
+-    if (Q->ne[1] != 1 || gqa_ratio < 2 || !mask || mask->ne[2] != 1 || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) ||
++    if (Q->ne[1] > (two_tokens ? 2 : 1) || gqa_ratio < 2 || !mask || mask->ne[2] != 1 || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) ||
+             max_bias != 0.0f || logit_softcap != 0.0f) {
+         return false;
+     }
