@@ -1,7 +1,7 @@
 # gfx803 MIOpen dynamic-reduce kernel harness
 
 Faithful, minimal repro for the MIOpen `miopenReduceTensor` intermittent
-wrong-sum bug on gfx803 (see `KERNEL_BUGS.md`, "The ReduceSum
+wrong-sum bug on gfx803 (see `docs/history/KERNEL_BUGS-6.4.4.md`, "The ReduceSum
 kernel-cache mystery").
 
 It drives **MIOpen's actual compiled CK reduction kernel code objects** through
@@ -42,7 +42,7 @@ README.md
 ```
 
 The bug this reproduces is the stale per-CU vector L1 across kernel
-dispatches (`docs/KERNEL_BUGS.md`, "FIXED (root cause): stale vector L1
+dispatches (`docs/history/KERNEL_BUGS-6.4.4.md`, "FIXED (root cause): stale vector L1
 across kernel dispatches"), fixed in CLR by `patches/clr/`. On AMD's stock
 libhsa, which the images run, the 52-shape sweep is 0/52 with that fix and
 10-12/52 with it off (`CLR_GFX8_TC_INVALIDATE=0`). Schaka's runtime patch

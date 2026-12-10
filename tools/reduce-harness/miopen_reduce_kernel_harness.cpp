@@ -1,7 +1,7 @@
 // Faithful kernel-level repro harness for MIOpen's dynamic-CK miopenReduceTensor
 // on gfx803. Drives the ACTUAL compiled CK reduction kernel code objects via
 // hipModule, with NO MIOpen C++ dispatch, and malloc/free data-buffer address
-// reuse each call (the confirmed trigger). See README.md and KERNEL_BUGS.md
+// reuse each call (the confirmed trigger). See README.md and docs/history/KERNEL_BUGS-6.4.4.md
 // ("The ReduceSum kernel-cache mystery") for the full bug write-up.
 //
 // This is a portable repro: re-build build_variants.sh's .hsaco code objects and

@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
                         double err_rel = err_abs / (fabs(ref) + 1e-6);
                         // combined abs+rel threshold: avoids false positives from
                         // fp32-vs-double accumulation-order noise near zero refs
-                        // (see gfx803_sgemm_verify.cpp fix, KERNEL_BUGS.md)
+                        // (see gfx803_sgemm_verify.cpp fix, docs/history/KERNEL_BUGS-6.4.4.md)
                         if (err_abs > 0.05 && err_rel > 1e-2) { bad = 1; break; }
                     }
                 }

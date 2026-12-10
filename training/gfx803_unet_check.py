@@ -27,7 +27,7 @@ Stages:
               stage 2 fails but stage 3 finds nothing, the hooks changed the
               timing enough to hide the bug.
 
-Tolerance follows KERNEL_BUGS.md: an element is bad only if
+Tolerance follows docs/history/KERNEL_BUGS-6.4.4.md: an element is bad only if
 abs_err > 0.05 AND rel_err > 1e-2.
 """
 import argparse

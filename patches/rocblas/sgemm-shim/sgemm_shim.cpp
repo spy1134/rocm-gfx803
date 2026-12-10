@@ -11,7 +11,7 @@
 // the real rocBLAS symbol via dlsym(RTLD_NEXT, ...), so this only affects
 // the path it has actually replaced and verified.
 //
-// NOTE 1: tools/repros/rocblas_sweep.cpp's overnight matrix scan (see KERNEL_BUGS.md)
+// NOTE 1: tools/repros/rocblas_sweep.cpp's overnight matrix scan (see docs/history/KERNEL_BUGS-6.4.4.md)
 // found that every explicitly-selected Tensile solution (via
 // rocblas_gemm_algo_solution_index) came back clean for shapes with
 // min(M,K,N) >= 256. This looked like grounds to narrow the shim's scope to
@@ -25,7 +25,7 @@
 // solution-index sweep data. Keep it blanket until the default-path
 // dispatch itself is understood.
 //
-// NOTE 2: the actual root cause (see KERNEL_BUGS.md) is now understood:
+// NOTE 2: the actual root cause (see docs/history/KERNEL_BUGS-6.4.4.md) is now understood:
 // rocBLAS's internal device memory pool reuses memory across GEMM calls as
 // GlobalSplitU (split-K) scratch space WITHOUT re-zeroing it, and gfx803's
 // GSU-reduction kernels accumulate into that space via a software
@@ -40,7 +40,7 @@
 // bandwidth-bound for GEMM regardless of kernel sophistication, and/or
 // gfx803's Tensile "tuning" was never actually validated on real gfx803
 // hardware (unsupported since ROCm 6.0). Kept this simple kernel as the
-// shipped fix for that reason -- see git history / KERNEL_BUGS.md for the
+// shipped fix for that reason -- see git history / docs/history/KERNEL_BUGS-6.4.4.md for the
 // benchmark data and the abandoned private-handle approach.
 #define ROCBLAS_BETA_FEATURES_API
 #include <rocblas/rocblas.h>
