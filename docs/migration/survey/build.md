@@ -3,12 +3,12 @@
 Scope: how the image is assembled (stages, overlay, package layout, base OS, Python,
 ComfyUI pins, MIGraphX/ORT). Not covered here: the content of runtime, compiler, BLAS,
 MIOpen, PyTorch and llama.cpp patches (see the sibling files in this directory).
-Method: source reading of the shallow clones in `workspace/scratch/rocm10/src/`, plus
+Method: source reading of the shallow clones in `src/`, plus
 metadata fetched from Docker Hub's registry API (manifest and image config only, no layers),
 AMD's apt index (https://stable.repo.amd.com/rocm/core/packages/ubuntu2604) and eight small
-`.deb` files that I unpacked with `ar` + `tar` into the session scratchpad (never executed).
+`.deb` files unpacked with `ar` + `tar` (never executed).
 Nothing was run on a GPU, no docker command was run, no repo file or clone was changed.
-"UNVERIFIED" marks anything I could not confirm because the image cannot be pulled.
+"UNVERIFIED" marks anything that could not be confirmed because the image could not be pulled.
 
 ## 0. What the base image is (facts)
 
@@ -36,7 +36,7 @@ Nothing was run on a GPU, no docker command was run, no repo file or clone was c
   `git rev-parse`), so our clones are the same sources the image binaries came from.
   AMDMIGraphX tag `rocm-10.2` = `92f34981c5fdf2bb6ced168404193b216aab8afe` (not part of the manifest).
   Caveat (UNVERIFIED): my .debs come from the public `stable` index (dated 2026-11-12); the image
-  was built 2026-11-06 from a "stable-staging" repo. Both say 10.2.0-2 / rc2 content, so I treat them as equal.
+  was built 2026-11-06 from a "stable-staging" repo. Both say 10.2.0-2 / rc2 content, so they are treated as equal here.
 - GPU targets in the image: `share/therock/dist_info.json`:
   `dist_amdgpu_targets = gfx1010;gfx1011;gfx1012;gfx1030-1036;gfx1100-1103;gfx1200;gfx1201;gfx1150-1153;
   gfx908;gfx90a;gfx942;gfx950;gfx1250`. No gfx803, and also no gfx900/gfx906/gfx90c.
@@ -63,7 +63,7 @@ Nothing was run on a GPU, no docker command was run, no repo file or clone was c
   with a wildcard source does not follow a symlinked directory in the middle of the path. It silently matches
   zero files instead of failing" (schaka/docker/final.Dockerfile:22-26), and "cp refuses to merge a real
   directory over a destination that lstat()s as a symlink" (schaka/scripts/build/rocblas.sh:28-33).
-  I could not look inside the real image: the exact symlink targets are UNVERIFIED but both paths lead to
+  The real image could not be inspected: the exact symlink targets are UNVERIFIED but both paths lead to
   the same real directory, so **always address `/opt/rocm/core-10.2/...` in COPY/cp** (differs from 6.4.4, where
   `/opt/rocm` itself was a symlink to `/opt/rocm-6.4.4` and Dockerfile used `/opt/rocm/lib` everywhere).
 - `core-10.2/llvm -> lib/llvm` and `core-10.2/amdgcn -> lib/llvm/amdgcn` are symlinks shipped in the llvm package, so
@@ -272,7 +272,7 @@ Other MIGraphX build facts at rocm-10.2: `src/targets/gpu/CMakeLists.txt:373-379
 `std::string dump_mlir(module) { return {}; }` line the sed matches (line 1545), so the sed would add duplicate definitions (compile error), and its grep guards would
 pass on the already-present text. The `-I/mlir-stub` `RockEnums.h` stub is also unneeded: the include at `mlir.cpp:42` sits inside `#ifdef MIGRAPHX_MLIR`
 (line 41). `-DMIGRAPHX_USE_ROCBLAS=On -DMIGRAPHX_USE_MIOPEN=On` still exist (CMakeLists.txt:98-103); new `MIGRAPHX_USE_AMDMLSS` is AUTO. Schaka needed a
-`gfx_default_rocblas` HIPBLASLT-off patch at 7.14; I did not check it at rocm-10.2.
+`gfx_default_rocblas` HIPBLASLT-off patch at 7.14; not checked at rocm-10.2.
 
 ### ONNX Runtime location and EPs (all fetched 2026-11-29)
 
@@ -280,7 +280,7 @@ pass on the already-present text. The `-I/mlir-stub` `RockEnums.h` stub is also 
   at 1.32.0 (`requires_python >=3.11`) and its project_urls still point to `github.com/microsoft/onnxruntime/tags`. Reason for the 404 unknown (rename/removal/takedown/outage): do not depend
   on it. `github.com/onnxruntime/onnxruntime`: 404.
 - `https://github.com/ROCm/onnxruntime` exists (200), default branch `main`, a fork whose API `parent`/`source` is `raymondxyang/onnxruntime`, last push 2026-11-22. It has release branches
-  `rel-1.24.0 ... rel-1.28.0, rel-1.31.1` (latest I see), `rel-1.24.4-rocm7.2`, plus `gpuep/main` (VERSION_NUMBER 1.25.2), `gpuep-releases/gpuep-rel-2605..2611` and `-legacy-ep` variants (1.23.5).
+  `rel-1.24.0 ... rel-1.28.0, rel-1.31.1` (latest listed), `rel-1.24.4-rocm7.2`, plus `gpuep/main` (VERSION_NUMBER 1.25.2), `gpuep-releases/gpuep-rel-2605..2611` and `-legacy-ep` variants (1.23.5).
   Schaka builds from `rel-1.31.1` for ROCm 10.x (docker-bake.hcl:154). Which branch/tag AMD uses for the 10.2 wheel: UNVERIFIED (TheRock does not build ORT: `grep -ri onnxruntime TheRock` empty).
 - Execution providers: no `rocm` directory under `onnxruntime/core/providers/` on `rel-1.31.1`, `gpuep/main`, `gpuep-rel-2611` or their legacy branches; the `migraphx` provider is present
   on all of them (cuda and shared dirs too). `onnxruntime_USE_MIGRAPHX` option exists in `cmake/CMakeLists.txt` of `gpuep-rel-2611`. So: the ROCm EP is gone for good (same as the
@@ -331,7 +331,7 @@ correctness, device printf/assert via hostcall, the kpack behaviour of our CLR w
 ## 7. Time and disk expectations (estimates, not measurements, except where marked)
 
 - Measured on 6.4.4 (docs/STACK.md:191-193): rocBLAS "several hours", MIOpen about 50 minutes, PyTorch 40-70 min with a warm ccache, imgvalidate ~15 minutes.
-  Build host: 16 threads, 62 GB RAM, `$DATA` 332 GB free, `/` 99 GB free (90% used) (`nproc`, `free`, `df` above).
+  Build host: 16 threads, 62 GB RAM, the data disk 332 GB free, `/` 99 GB free (90% used) (`nproc`, `free`, `df` above).
 - Estimates for 10.2: LLVM 24 with dylib + comgr: source 1.6 GB (llvm) + 0.5 GB (clang) per sparse set; cold build ~1.5-3 h on 16 threads, link jobs 4-8 GB RAM each
   (TheRock/docs/environment_setup_guide.md:238 gives that figure) so keep `LLVM_PARALLEL_LINK_JOBS` at 2 as the current script does; ROCR+CLR 15-30 min; rocBLAS gfx803-only: same order as 6.4.4
   (hours; the Tensile tree is monorepo-hosted but the logic set for r9nano is 8 yaml files; UNVERIFIED that the generator is not slower); MIOpen ~1 h; rocSOLVER/rocSPARSE 20-60 min each;
@@ -339,7 +339,7 @@ correctness, device printf/assert via hostcall, the kpack behaviour of our CLR w
 - Disk: base image 9.49 GB compressed; installed tree up to ~21.9 GiB (package index sum; the image's actual unpacked size UNVERIFIED, likely 18-22 GiB). Each full-tree `COPY --from=` adds a
   layer of that size; avoid. Docker build cache for LLVM + rocBLAS Tensile intermediates will need tens of GB (TheRock says "approximately 200 GB" for a full source build of all
   components and targets, README.md:48; we build a small subset). Source trees: rocm-libraries sparse subset ~1.5 GB, llvm ~2.2 GB, rocm-systems subset ~50 MB.
-- Plan for >= 150 GB free on the Docker data root during the first full build; check the docker root's filesystem before starting (not checked: no docker commands allowed).
+- Plan for >= 150 GB free on the Docker data root during the first full build; check the docker root's filesystem before starting (not checked during the survey).
 
 ## 8. Top risks and open questions
 
@@ -351,11 +351,11 @@ correctness, device printf/assert via hostcall, the kpack behaviour of our CLR w
 5. Source drift: DPP reduce patch no longer applies; resize patch obsolete; ORT patches obsolete; MIGraphX mlir.cpp sed would break the build; LLVM/ROCR/CLR patches need re-diffing (other surveys).
 6. Python version choice (3.12 via uv vs system 3.14) and GCC 15/CMake 4 fallout in third-party code.
 7. ORT: upstream repo 404; fork branch choice (`rel-1.31.1` vs `gpuep-*`) unconfirmed for ROCm 10.2.
-Open questions for the user: Python 3.12 or 3.14; PyTorch from `ROCm/pytorch release/2.15` or upstream `v2.15.0`; build rocRAND/rocFFT now or wait for evidence; keep stock `hipBLASLt`/`CK` payload in the image (about 3 GiB unused) or strip it in a final layer (a strip step cannot shrink earlier layers).
+Open questions at survey time (answered in the roadmap's decisions): Python 3.12 or 3.14; PyTorch from `ROCm/pytorch release/2.15` or upstream `v2.15.0`; build rocRAND/rocFFT now or wait for evidence; keep stock `hipBLASLt`/`CK` payload in the image (about 3 GiB unused) or strip it in a final layer (a strip step cannot shrink earlier layers).
 
 ## Appendix: evidence files and URLs
 
 - Image config and manifest: `https://registry-1.docker.io/v2/rocm/dev-ubuntu-26.04/manifests/10.2.0-full` and blob `sha256:8508f9be81ceace948e2ae91927d7aa517f7eefab27658208ef5ed2273c04686`.
-- apt index: `https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/dists/stable/main/binary-amd64/Packages.gz` (1424 entries; `10.0.0-4`, `10.1.0-3`, `10.2.0-2`); unpacked debs (data lists, control scripts) live in the session scratchpad `debs/x/`, not in the repo.
+- apt index: `https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/dists/stable/main/binary-amd64/Packages.gz` (1424 entries; `10.0.0-4`, `10.1.0-3`, `10.2.0-2`); the unpacked debs (data lists, control scripts) are not kept.
 - TheRock: `dockerfiles/install_rocm_packages.sh`, `dockerfiles/rocm_runtime.Dockerfile`, `docs/rfcs/RFC0008*`, `RFC0009*`, `docs/packaging/*`, `core/CMakeLists.txt`, `compiler/CMakeLists.txt`, `compiler/pre_hook_amd-llvm.cmake`, `cmake/therock_amdgpu_targets.cmake`, `external-builds/pytorch/README.md`.
 - Schaka prior art (unverified, used for pointers only): `schaka/rocm7.14/MIGRATION_NOTES.md` (ldconfig finding, ORT, 7.14 build fixes), `schaka/docker/final.Dockerfile`, `schaka/scripts/build/{rocblas,rocr-clr,final-rocm,miopen}.sh`, `schaka/scripts/clone-sparse.sh`, `schaka/docker/python-base.Dockerfile`.

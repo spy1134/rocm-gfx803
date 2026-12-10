@@ -2,8 +2,8 @@
 
 Source survey only. No GPU, no docker, no builds, no repo edits. Everything below is read from source.
 
-- New tree: `workspace/scratch/rocm10/src/rocm-libraries/projects/miopen` (MIOpen 3.6.2, `rocm_setup_version(VERSION 3.6.2)` at CMakeLists.txt:181; tag `therock-10.2`, commit 8faffed0). All 10.2 paths below are relative to `projects/miopen` unless prefixed.
-- Old tree: `workspace/scratch/rocm10/src-old/miopen-644` (tag rocm-6.4.4, 4d17e9a, version 3.4.0, fetched shallow for this survey).
+- New tree: `src/rocm-libraries/projects/miopen` (MIOpen 3.6.2, `rocm_setup_version(VERSION 3.6.2)` at CMakeLists.txt:181; tag `therock-10.2`, commit 8faffed0). All 10.2 paths below are relative to `projects/miopen` unless prefixed.
+- Old tree: `src-old/miopen-644` (tag rocm-6.4.4, 4d17e9a, version 3.4.0, fetched shallow for this survey).
 - Apply checks: `git apply --check --directory=projects/miopen` from the rocm-libraries root, plus `patch -p1 --dry-run -F3 -d <miopen>` to see the drift. Nothing was modified.
 - "10.2 CHANGELOG" = `projects/miopen/CHANGELOG.md` (section "MIOpen 3.6.2 for ROCm 10.2.0").
 
@@ -95,7 +95,7 @@ Fusion (MIGraphX/ORT ConvActivationFusion): the only fusion solver left that can
 
 ### (5) The other project's MIOpen patches with no counterpart in ours
 
-Files: `workspace/scratch/rocm10/schaka/patches/miopen/` has only `reduce-prod-wrong-identity.patch` (byte-identical to ours) and `winograd-fused-conv-miscompute.patch` (same hunk as ours; header text differs and it adds a "VERIFIED ON HARDWARE 10.0" section: forcing ConvBinWinograd3x3U gave 18/18 shapes right with MIOPEN_DEBUG_FIND_ONLY_SOLVER). Their notes (`rocm7.14/MIGRATION_NOTES.md` "Layer 4: MIOpen") add three claims. Evidence against 10.2:
+Files: `schaka/patches/miopen/` has only `reduce-prod-wrong-identity.patch` (byte-identical to ours) and `winograd-fused-conv-miscompute.patch` (same hunk as ours; header text differs and it adds a "VERIFIED ON HARDWARE 10.0" section: forcing ConvBinWinograd3x3U gave 18/18 shapes right with MIOPEN_DEBUG_FIND_ONLY_SOLVER). Their notes (`rocm7.14/MIGRATION_NOTES.md` "Layer 4: MIOpen") add three claims. Evidence against 10.2:
 
 | Claim | Status in 10.2 |
 |---|---|
@@ -150,7 +150,7 @@ Files: `workspace/scratch/rocm10/schaka/patches/miopen/` has only `reduce-prod-w
   4. Check `IsApplicable` against the new default find path (Transposed* wrappers are for NHWC; ours is NCHW-only via `IsLayoutDefault`, unchanged).
   5. Update the marker check in the .sh (`src/solver.cpp`, `src/mlo_dir_conv.cpp`, `src/include/miopen/conv/solvers.hpp`).
 - Verdict: RE-PORT. Effort M (mechanical, but needs the full numeric sweep because compiler and hipRTC changed).
-- Hardware check: `tools/correctness-suite/conv_solver_sweep.cpp` forcing the solver (`MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvHipWinogradF2x3`) over the 17 header shapes fp32 and fp16, fwd and bwd-data, against float64 CPU (expected 7e-7..2.4e-6); `workspace/scratch/fp16/conv_check16.py` (fp16 route); `training/gfx803_unet_check.py` stages 1 and 2; compare Find times against GemmFwdRest (header table). Empty `MIOPEN_USER_DB_PATH` for the run.
+- Hardware check: `tools/correctness-suite/conv_solver_sweep.cpp` forcing the solver (`MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvHipWinogradF2x3`) over the 17 header shapes fp32 and fp16, fwd and bwd-data, against float64 CPU (expected 7e-7..2.4e-6); `conv_check16.py` (fp16 route); `training/gfx803_unet_check.py` stages 1 and 2; compare Find times against GemmFwdRest (header table). Empty `MIOPEN_USER_DB_PATH` for the run.
 
 ### P5 winograd-fused-conv-miscompute (`patches/miopen/winograd-fused-conv-miscompute.{patch,sh}`)
 - What: narrow `ConvBinWinogradRxSFused::IsApplicable` to true 3x3 filters (padded 1x1 miscomputed, CLAP encoder cos 0.79-0.86).
@@ -167,7 +167,7 @@ Files: `workspace/scratch/rocm10/schaka/patches/miopen/` has only `reduce-prod-w
 - 10.2 state, backward (`MIOpenBatchNormBwdSpatial.cpp`, struct `<1,...>` at :346): upstream fixed the dscale/dbias loops (`read_size = hw % 4 == 0 ? 4 : 1`, :353; CHANGELOG 3.5.2 "cross-channel vectorized memory access bug in the backward spatial variant 1 kernel" and 3.6.0 "off-by-stride indexing bug in the backward CalcStats mean/variance remainder loop"). So hunks 1-3 of the patch are obsolete for the USESAVED==1 path (what PyTorch uses).
 - NEW upstream bug (not in 6.4.4): in the recompute branch (MIO_BN_USESAVED == 0, `hw >= 4096`) the loop is
   `for(unsigned int k = lid << 2; k < less4; k += grprd)` (:426) with `grprd = grp0 * rd_blk * read_size` (:364). When hw % 4 != 0, `read_size == 1`, so grprd == grp0 while each thread starts at `lid << 2` and reads ONE element: thread lid visits `4*lid + j*grp0`, many positions are read several times and every position not divisible by 4 is never read. Mean/variance are wrong. The remainder block (:434-448) has the same `lid << 2` offset with scalar reads. Only reachable when a caller passes no saved statistics (MIOpenDriver `bnorm -s 0`, or direct API users); PyTorch always saves (docs/FINDINGS.md section 2). Confidence: CONFIRMED by reading the loop; not run. Fix (S): use `lid * read_size` for the start and remainder offset, and `(lid * read_size) < rem4` for the guard; or gate the vector branch on `read_size == 4`.
-- Verdict: RE-PORT. Effort S-M: (a) forward: add the `hw % 4 == 0` condition; (b) backward USESAVED==0: fix the stride above; (c) rewrite patch headers/markers (`GFX803_BN_VARIANT1_UNALIGNED_HW`) for the new files; (d) delete hunks already fixed upstream. Note: this is a generic MIOpen bug, not gfx803 specific (AGENTS.md rule 3: draft the upstream report for the user).
+- Verdict: RE-PORT. Effort S-M: (a) forward: add the `hw % 4 == 0` condition; (b) backward USESAVED==0: fix the stride above; (c) rewrite patch headers/markers (`GFX803_BN_VARIANT1_UNALIGNED_HW`) for the new files; (d) delete hunks already fixed upstream. Note: this is a generic MIOpen bug, not gfx803 specific: an upstream report candidate.
 - Hardware check: `tools/correctness-suite/bn_sweep.cpp` and `bn_bwd_sweep.cpp` (45 shapes, saved and recomputed statistics, float64 reference), `MIOpenDriver bnorm -F 0 -b 1 -V 1` with `-s 0` and `-s 1` at 33x33, 65x65, 129x129, 65x66, 65x67, 80x80, 100x100 (N=1..4, C=1..64); PyTorch `F.batch_norm(training=True)` forward and backward at 1x16x65x65, 2x16x65x65, 4x16x65x65, 2x3x129x129; "Code object build failed" must not appear in logs. Run with `AMD_SERIALIZE_KERNEL=3` once for the `__shfl_*_sync` question in section 1 (2).
 
 ## 3. Dockerfile stage `miopen-builder` inline edits (Dockerfile lines 327-462)
@@ -194,12 +194,12 @@ Files: `workspace/scratch/rocm10/schaka/patches/miopen/` has only `reduce-prod-w
 2. Carry P1, re-port P2 (path rename), apply P6 forward/backward fixes, port P4 with the three integration fixes; drop P3/P5.
 3. Sweeps (section 5) before any model test.
 4. Find-db: let it regenerate (empty user db), then diff winners against the old 515-record file to spot solver regressions (WrW, fp16).
-5. Draft upstream reports for the user (generic bugs): BN fwd variant 1 cross-channel loads, BN bwd USESAVED==0 stride, fused direct conv kernel without group support (not to be filed from this project).
+5. Upstream report candidates (generic bugs, not filed): BN fwd variant 1 cross-channel loads, BN bwd USESAVED==0 stride, fused direct conv kernel without group support.
 
 ## 5. Hardware checks to rerun (do not run now)
 
 - `tools/correctness-suite`: `conv_solver_sweep.cpp` (per solver via `MIOPEN_DEBUG_FIND_ONLY_SOLVER`), `bn_sweep.cpp`, `bn_bwd_sweep.cpp`, `reduce_sweep.cpp`, `reduce_extreme_sweep.cpp`, `model_bisect.py`; `tools/reduce-harness` (52 shapes, needs the CLR patch).
-- `workspace/scratch/fp16/conv_check16.py`, `training/gfx803_unet_check.py` (stages 1 and 2), SD1.5 VAE encode std check, 45 min UNet block replay (hang regression), `tools/repros/miopen_depthwise_fusion_repro.cpp`, `clap_churn_repro.py`.
+- `conv_check16.py`, `training/gfx803_unet_check.py` (stages 1 and 2), SD1.5 VAE encode std check, 45 min UNet block replay (hang regression), `tools/repros/miopen_depthwise_fusion_repro.cpp`, `clap_churn_repro.py`.
 - New for 10.2: (a) Find on fp16 3x3 WrW shapes (training) and compare with the old GemmWrw/OclBwdWrW2 times; (b) a run with `MIOPEN_ENABLE_LGBM_SELECTOR=0` vs default to see if AI fallback changes solver picks on gfx803 (`MIOPEN_LOG_LEVEL=6`, look for "lgbm: engaged"); (c) `MIOPEN_FIND_MODE=FAST` fusion plan picks on CLAP graph.
 
 ## 6. Unverified / open
@@ -210,6 +210,6 @@ Files: `workspace/scratch/rocm10/schaka/patches/miopen/` has only `reduce-prod-w
 - Behavior of the LGBM selector and LGBM perf-config picker on gfx803 (code read, not exercised); whether disabling them changes picks.
 - Whether the ConvHipDirectFwdFused kernel is really fine for non-grouped fp32 on gfx803 (its code is a port; 6.4.4 behaviour validated only for the OpenCL build).
 - Performance of fused 3x3 convs after the Winograd fused solver is gone.
-- I did not compile anything: the F2x3 API-compat claims are from symbol greps of the 10.2 headers, not a build.
+- Nothing was compiled: the F2x3 API-compat claims are from symbol greps of the 10.2 headers, not a build.
 - Build of hipconv with `MIOPEN_USE_HIPCONV=On` for gfx803: not tried; the Off path was read (conv_hipconv.cpp:773-843 stubs).
 - No "rocm-10.2" tag in the standalone ROCm/MIOpen repo was checked; the monorepo tag `therock-10.2` is the source used.

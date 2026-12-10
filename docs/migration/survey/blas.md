@@ -4,9 +4,9 @@ Source survey only. No GPU, no docker, no builds, no repo edits. Nothing here wa
 "hardware check" below is a TO-DO, not a result.
 
 Tree read: rocm-libraries tag therock-10.2 = commit 8faffed0f978198ccf6fcfbd57e8db6afc83f35f, clone at
-workspace/scratch/rocm10/src/rocm-libraries (R = that path below; projects/rocblas = rocBLAS 5.8.0, rocsolver 3.38.0,
+src/rocm-libraries (R = that path below; projects/rocblas = rocBLAS 5.8.0, rocsolver 3.38.0,
 rocsparse 5.1.0, Tensile 4.49.0 at shared/tensile). 6.4.4 comparison trees fetched into
-workspace/scratch/rocm10/src-old/{rocBLAS-6.4.4 (rocm-6.4.4), Tensile-6.4.4 (commit 7449c7f = rocBLAS 6.4.4's
+src-old/{rocBLAS-6.4.4 (rocm-6.4.4), Tensile-6.4.4 (commit 7449c7f = rocBLAS 6.4.4's
 tensile_tag.txt), rocSOLVER-6.4.4}. All "apply checks" used `git apply --check` / `patch --dry-run` and left the clones unmodified.
 
 Paths abbreviated: RB = R/projects/rocblas, TL = R/shared/tensile/Tensile.
@@ -142,7 +142,7 @@ Dispatch path in 10.2 (all CONFIRMED by reading):
 
 ## 2. Per-patch verdicts
 
-Legend: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. Effort S/M/L. "Apply check" = what I ran against the 10.2 clone.
+Legend: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. Effort S/M/L. "Apply check" = what was run against the 10.2 clone.
 
 ### P1. patches/rocblas/wgm-miscompute.sh  (and Dockerfile lines 163-170)
 - What: sed rewrites every `WorkGroupMapping: N` (N != 1) to 1 under `$SRC/library/src/blas3/Tensile/Logic` before Tensile generates kernels. Fails the build if nothing matches or anything remains.
@@ -160,7 +160,7 @@ Legend: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. Effort S/M/L. "Apply check" 
 - Apply check: `git apply --check --directory=projects/rocblas` -> `error: patch failed: library/src/tensile_host.cpp:46`; `patch -p1 --dry-run -d projects/rocblas` -> hunk 1 OK (offset 6, fuzz 2), **hunk 2 FAILED** at 1179.
 - Drift (CONFIRMED): (a) the else body moved 4 columns deeper (6.4.4 tensile_host.cpp:1178-1181 vs 10.2 :1415-1418, now inside try{} inside `if(!hipblaslt_backend)`); (b) template signature collapsed: 6.4.4 `template <typename TiA, typename To, typename Tc, typename TiB, typename TcA, typename TcB>` (tensile_host.hpp:59-64) vs 10.2 `template <typename Ti, typename To = Ti, typename Tc = To>` (include/tensile_host.hpp:76), so the `std::is_same<TiA,float> && std::is_same<TiB,float>` gate does not compile. Members used (prob.m/n/k/batch_count/trans_a/trans_b/strided_batch) and `deviceProp` (:1392) still exist.
 - Schaka's re-diff (patches/rocblas/small-gemm-assembly-miscompute.patch in the prior art) fixes both: `git apply --check --directory=projects/rocblas` OK, `patch -p1 --dry-run -d projects/rocblas`: hunk 2 succeeds at offset 39. Only the `Ti` gate and indentation differ from ours. I read both diffs; same logic.
-- Driver: our .sh requires `[ -d "$SRC/.git" ]` and uses `git -C $SRC apply`; in a sparse monorepo subdirectory that fails or silently skips (AGENTS.md rule: use `patch -p1` for sparse checkouts; marker check stays). 
+- Driver: our .sh requires `[ -d "$SRC/.git" ]` and uses `git -C $SRC apply`; in a sparse monorepo subdirectory that fails or silently skips (the repo's rule: `git apply --check` outside a git checkout reports success and changes nothing, so sparse checkouts use `patch -p1`; marker check stays). 
 - Verdict: **RE-PORT** (S) if kept. Decision first: with the CLR packet in the 10.2 stack, run the ORT tests with and without this patch; if equal, retire it (it adds a mutex + std::map on the hot path of every small GEMM).
 - Hardware check: onnxruntime_test_all (96 stock / 16 patched / 12 with strided_batch guard in 6.4.4), tools/tc-staleness/probe_rocblas.py (511 cases), 1x1x1 strided-batched repro.
 
@@ -177,7 +177,7 @@ Legend: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. Effort S/M/L. "Apply check" 
 - Apply check: n/a (built from source). Header-compat compare done; actual compile UNVERIFIED.
 - Verdict: **CARRY** (S for build, M for re-verification). Link needs the 10.2 SONAME (`-lrocblas` resolves librocblas.so -> .so.5).
 - Risks found: algo=solution_index bypass (Q3); `_64` entry points; size-query mode (Q3).
-- Hardware checks to rerun: workspace/scratch/shim_equal.py (46 cases) vs shim-disabled; tools/correctness-suite/fp16_gemm_sweep.py (27 cases); conv_check16; gfx803_unet_check stages 1+2; attention_train_check.py; GFX803_SGEMM_SHIM_VERBOSE=N to confirm interception (the 4 symbol `nm -D` check in the Dockerfile still catches a dead build); A/B GFX803_SGEMM_SHIM_DISABLE=1 on stock 10.2 rocBLAS to learn whether the shim is still needed for correctness.
+- Hardware checks to rerun: shim_equal.py (46 cases) vs shim-disabled; tools/correctness-suite/fp16_gemm_sweep.py (27 cases); conv_check16; gfx803_unet_check stages 1+2; attention_train_check.py; GFX803_SGEMM_SHIM_VERBOSE=N to confirm interception (the 4 symbol `nm -D` check in the Dockerfile still catches a dead build); A/B GFX803_SGEMM_SHIM_DISABLE=1 on stock 10.2 rocBLAS to learn whether the shim is still needed for correctness.
 
 ### P5. patches/rocsolver/build-rocsolver.sh  (Dockerfile rocsolver-builder 475-503; final COPY `librocsolver.so.0.4.*`)
 - What: builds rocSOLVER for gfx803 only (the base's librocsolver has no gfx803 code; launches are dropped silently because rocSOLVER ignores launch errors, torch.linalg returns input unchanged then faults).
@@ -239,7 +239,7 @@ Legend: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. Effort S/M/L. "Apply check" 
 
 ## 5. Schaka's rocBLAS / rocSOLVER patches without a counterpart in ours
 
-Prior art directory: workspace/scratch/rocm10/schaka/patches/{rocblas,rocsolver}. All unverified claims; I only checked source state and apply status.
+Prior art directory: schaka/patches/{rocblas,rocsolver}. All unverified claims; only source state and apply status were checked.
 
 | Schaka item | Claims | 10.2 source shows the problem? | Apply check on 10.2 | Our counterpart |
 |---|---|---|---|---|

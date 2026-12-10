@@ -1,9 +1,8 @@
 # Baseline: the ROCm 6.4.4 stack on the RX 590
 
-Reference results of today's images, measured 2026-11-29/30 on the card, for the gates of every later phase. Commands,
-logs and the history of the run are in `migration/results/phase0.md`; raw logs, saved tensors and texts are under
-`workspace/baseline-6.4.4/` in the main working tree. Each stage reruns with `migration/phase0/{base,llm,comfy}.sh
-IMAGE OUT`.
+Reference results of the shipped 6.4.4 images, measured 2026-11-29/30 on the card, for the gates of every later
+phase. Commands and method are in [`results/phase0.md`](results/phase0.md); raw logs, saved tensors and texts are not
+published. File names below (`base/...`, `llm/...`, `comfy/...`) name the raw logs of the run.
 
 ## Conditions
 
@@ -43,18 +42,18 @@ IMAGE OUT`.
 | OpInfo `test_compare_cpu`, fp32 | 584 ok, 94 skip, 11 xfail, 2 ERROR | 576 s |
 | OpInfo fp16 sweep | 501 ok, 130 skip, 54 FAIL, 8 ERROR, 1 DIED | 104 s |
 
-**`imgvalidate.sh rocm-gfx803:rocm6.4.4`** (340 s, `base/imgval/logs/`): dispatch agents 2; `verify` all checks
+**`imgvalidate.sh rocm-gfx803:rocm6.4.4`** (340 s, raw log not published): dispatch agents 2; `verify` all checks
 passed; `ms3` 480 checks 0 anomalies; `ms4` 960 / 0; `ms2` 480 / 0; `conbrace` 0 anomalies; `xprobe` 60 trials 0;
 `pinned` 60 trials 0; `graph` 120 checks 0; rocBLAS staleness probe invalidate on ALL OK, off WRONG at m=n=k=8 b=4
 (required); fp16 GEMM/conv sweep 27/27, same with the shim's takeover off 27/27; triton canary skipped (the image has no
 triton); `torch_op_suite` 118 PASS, 0 BAD, 0 NONFINITE, 0 ERROR; kernel log 0 resets.
 
-**shim_equal.** The two cases that differ from the 2026-10-04 reference (`workspace/scratch/fp16/eq_image.pt`) are
+**shim_equal.** The two cases that differ from the reference file of 2026-10-04 are
 `s mm 1x77x1000 ta0 tb1` (818 of 1000 elements differ, max abs 9.5e-6, max rel 3.5e-7) and `s mm 1x77x1000 ta1 tb1`
 (855 of 1000, max abs 9.5e-6, max rel 3.1e-7): one-row products with B transposed. The SGEMM shim's small-n kernel
 (added 2026-10-11, after that reference) takes these shapes and sums in a different order; its verification then
-recorded the same "44/46, 2 n=1 cases 3e-7". Both files are kept. Later phases compare against
-`base/shim_equal.pt` (today's image), bit for bit.
+recorded the same "44/46, 2 n=1 cases 3e-7". Later phases compare against `base/shim_equal.pt` (the file of this
+run), bit for bit.
 
 **OpInfo failures by operator.** Both lists are identical to the run of 2026-10-25.
 
@@ -92,12 +91,12 @@ recorded the same "44/46, 2 n=1 cases 3e-7". Both files are kept. Later phases c
 | SD 1.5 UNet step (`unet_breakdown.py`, 512 px, CFG batch 2, gfx803 attention node) | 343.1 ms per step | 115 s |
 
 The attention checks and the UNet step load `libgfx803_attn.so` and its siblings, which are build products git does
-not track; the drivers read them from the main tree's `tools/`. Without the library the UNet step falls back to
+not track; they must be built into the mounted `tools/` first. Without the library the UNet step falls back to
 ComfyUI's attention and reads 392.2 ms.
 
 **SDXL** (`sdxl.py`): Pony Diffusion V6 XL, 1024 x 1024, 20 euler steps, normal schedule, CFG 7, seed 42, fp16-fix
 SDXL VAE; ComfyUI with the image's command line (`--lowvram --use-split-cross-attention --fp16-vae`) and the gfx803
-attention node; fresh MIOpen database; cache dropped and models unloaded between runs.
+attention node; fresh MIOpen database; cache dropped and models unloaded between runs (`tools/sdxl-check/sdxl.py`).
 
 | Run | Wall | Sampling | Latent md5 (float32, 1x4x128x128) | Image pixels md5 |
 | --- | --- | --- | --- | --- |
@@ -107,7 +106,7 @@ attention node; fresh MIOpen database; cache dropped and models unloaded between
 
 Peak whole-card VRAM 7,185 MiB. The three latents and images are bit-identical (max abs difference 0), so the
 tolerance a later build is held to is the numerical one of its own change; there is no run-to-run noise on this
-stack. Latent mean 0.325784, std 4.603357. Files: `comfy/sdxl/out/` (images, `latents/`), `comfy/sdxl/hashes.txt`.
+stack. Latent mean 0.325784, std 4.603357. Images and latents: raw files not published.
 
 **LoRA training** (`train_ab.sh`, SD 1.5, Sherlock data, 512 px buckets, batch 1, gradient accumulation 4, fp16, dim 8,
 20 steps):
@@ -122,17 +121,17 @@ timed). In the cold run, each new bucket shape costs a MIOpen kernel search of 5
 take about 2.5 s. The long-recorded ~2.47 s/step was taken over steps 5-20; over that window this run reads 2.53, and
 tqdm's one-second resolution allows about 0.07 s/step over 15 steps, so the two agree. The run of 2026-10-25 (same
 window as here, steps 10-20) read 2.60. The per-step loss (TensorBoard `loss/current`) is noisy, 0.002-0.9 per step,
-and differs between runs; the final running average lies in 0.19-0.20 (0.177 on 2026-10-25). Logs:
-`comfy/train/runs-{cold,warm}/`, per-step tables `comfy/train_tb_loss_{cold,warm}.log`.
+and differs between runs; the final running average lies in 0.19-0.20 (0.177 on 2026-10-25). Per-step tables come
+from `tools/train_tb_loss.py`; raw logs not published.
 
 ## LLMs: Ollama image (llama.cpp b11232 + patches up to 150)
 
-**test-backend-ops** (all ops on ROCm0 against the CPU, the image's libggml): 16503/16503 pass (`llm/tbo.log`). A first
-run the same night failed one case, `ADD_ADD(type=f16,type_addend=f16,ne=[64,5,4,3])` with error 1.03e-7 against a
-limit of 1e-7 (`llm/tbo-run1.log`); the same case passed in the second run and in the full runs of 2026-10-09,
+**test-backend-ops** (all ops on ROCm0 against the CPU, the image's libggml): 16503/16503 pass. A first run the same
+night failed one case, `ADD_ADD(type=f16,type_addend=f16,ne=[64,5,4,3])` with error 1.03e-7 against a limit of 1e-7;
+the same case passed in the second run and in the full runs of 2026-10-09,
 10-16 and 10-23. The test draws new random inputs each run, so this case sits at the edge of its tolerance.
 
-**KL divergence against CPU logits** (`kld.sh`; references in `llm/ref/`). The CPU references are bit-identical
+**KL divergence against CPU logits** (`llama-perplexity --kl-divergence` against saved CPU logits). The CPU references are bit-identical
 (md5) to the ones made on 2026-11-23 (Gemma) and 2026-11-15 (Qwen3.8 27B); the Qwen3.6 35B reference is new.
 
 | Model and text | GPU run | Mean KLD | Same top token | PPL GPU / CPU |
@@ -152,11 +151,11 @@ The Gemma 4 text is chat-formatted, but in the reference file its turn markers a
 (`<|turn>` = `<`, `|`, `turn`, `>`), not as control tokens: llama-perplexity of this stack does not parse them, although
 its source carries the special-token change. The Gemma 4 figures above are therefore valid for that token stream only.
 On the stream with control tokens, which is what a chat request produces, the same GPU libraries score 0.035110 against
-a CPU reference made by llama.cpp b12734, with single tokens above 15 nats (`migration/results/b1.md` on
-`llama-b12734`, sections 5 and 7). A later gate that uses this text states which stream it scores. Plain-prose
+a CPU reference made by llama.cpp b12734, with single tokens above 15 nats ([`results/b1.md`](results/b1.md),
+sections 5 and 7; the cause is in [`results/b2.md`](results/b2.md)). A later gate that uses this text states which stream it scores. Plain-prose
 figures are not comparable with either.
 
-**Greedy text and speed** (`llmbench.py`, `prompts.json`: six short prompts at 256 tokens (27B: 200), a 2k and an 8k
+**Greedy text and speed** (`tools/llm-bench/llmbench.py`, `prompts.json`: six short prompts at 256 tokens (27B: 200), a 2k and an 8k
 prompt at 128 tokens, each long prompt twice; thinking off; temperature 0, top_k 1, seed 1). Gemma 4 and Qwen3.6 35B
 through Ollama (`start-ollama.sh` defaults, q8_0 KV cache, hot lists from `ollama/moe-hot`), two loads each; Qwen3.8
 27B through the image's llama-server (32k, q8_0 KV), plain and with its MTP head (one drafted token).
@@ -175,17 +174,18 @@ through Ollama (`start-ollama.sh` defaults, q8_0 KV cache, hot lists from `ollam
 
 Prompt sizes: 2,013 / 8,012 tokens (Gemma), 2,052 / 8,141 (Qwen). All 11 texts are identical between the two loads
 of each Ollama model. Qwen3.8 27B with MTP gives text different from plain in 7 of 11 requests (the verify batch has
-different numerics), coherent in both; compare MTP with MTP. The MTP run fills the card to 8,140 MiB. The Qwen3.5 9B rows (measured 2026-12-05 with `phase0/llm9b.sh`, same image, its llama-server, 32k, q8_0
-KV; the model file carries its own MTP head) replace the 27B as the dense gate model, whose file is no longer kept;
+different numerics), coherent in both; compare MTP with MTP. The MTP run fills the card to 8,140 MiB. The Qwen3.5 9B rows (Qwen3.5-9B-Heretic-Q4_K_M, measured 2026-12-05, same image, its llama-server, 32k,
+q8_0 KV; the model file carries its own MTP head) replace the 27B as the dense gate model, whose file is no longer kept;
 the whole 9B runs on the card, so its rows measure GPU kernels and not the CPU. Its MTP head gains only 1.5%: a
-verify batch of two tokens costs nearly two single-token passes on this stack. Texts and
-timings: `llm/bench/<label>.json`; the md5 is of the JSON list of the six greedy texts.
+verify batch of two tokens costs nearly two single-token passes on this stack. Texts and timings are written by
+`llmbench.py` as one JSON file per run (not published); the md5 is of the JSON list of the six greedy texts.
 
 ## Missing or not measured
 
 - `probe_rocblas.py`'s `NOFREE=1` control does not work with `tools/tc-staleness/_hip.py`: the docstring and README
-  describe it, but only the scratch copy `workspace/scratch/par-1015/S/pad/_hip.py` implements it. Its run here
-  failed at case 225 like the plain invalidate-off run.
+  describe it, but this `_hip.py` does not implement it. Its run here failed at case 225 like the plain
+  invalidate-off run.
 - Triton canary: skipped, the image has no triton.
-- No `test-backend-ops` built from the shipped image's own build tree exists; the binary used was built from the
-  `p148dev` tree (same ggml 0.25.3 and ggml patches; patches 149 and 150 touch only libllama and common).
+- No `test-backend-ops` built from the shipped image's own build tree exists; the binary used was built from a
+  development tree of the same llama.cpp (same ggml 0.25.3 and ggml patches; patches 149 and 150 touch only libllama
+  and common).

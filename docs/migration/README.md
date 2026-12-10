@@ -1,0 +1,110 @@
+# Migration archive: ROCm 6.4.4 to ROCm 10.2
+
+This directory records how the stack moved from ROCm 6.4.4 to ROCm 10.2. AMD dropped gfx803 in ROCm 6.0, so a newer
+release fixes nothing for this card by itself: every layer that carries a gfx803 patch had to be checked against the
+new source, and every patch re-proven on the card. The move ended with one stack: the base, ComfyUI and Ollama images
+all run on ROCm 10.2, and the LLM image is at or above the 6.4.4 stack's speed with the same correctness.
+
+The 6.4.4 stack is kept in branch `rocm-6.4.4`.
+
+## Method
+
+1. **Survey** ([survey/](survey/README.md)): every patch of the 6.4.4 stack read against the source of the target
+   releases, with a verdict (carry, re-port, not needed) and the file and line it rests on. Nothing built.
+2. **Baseline** ([BASELINE.md](BASELINE.md)): reference outputs and speeds of the 6.4.4 images, so every later gate
+   compares against data.
+3. **Spike** (A1): does the card run on the 10.2 runtime at all. Everything else depended on it.
+4. **One variable per phase**, bottom-up: runtime, compiler, math libraries, MIOpen, PyTorch, the images; the
+   llama.cpp rebase as its own track. When a later change forced a rebuild of the chain (R1-R5), the whole gate set
+   ran again on the result.
+5. **Gate on the card**: each phase ends with the original reproducers and checks run on the RX 590 against the
+   baseline. A patch that only applies is not counted as verified.
+
+[ROADMAP.md](ROADMAP.md) is the plan as it ended: targets, rules, the phase record, the decisions and the parity
+tables.
+
+## Phases
+
+| Phase | What it changed | Results | Gate result |
+| --- | --- | --- | --- |
+| S | Source survey of every patch | [survey/](survey/README.md) | Verdicts by source reading; later phases supersede them |
+| 0 | Baseline of the 6.4.4 stack | [BASELINE.md](BASELINE.md), [phase0.md](results/phase0.md) | Every later gate item has a reference number |
+| A1 | ROCR: legacy doorbell, double-mapped AQL ring, no image support on gfx7/8 | [a1.md](results/a1.md) | gfx803 enumerates; 10,000 HIP launches right |
+| A2 | CLR cache-invalidate fix, device printf, image assembly rules | [a2.md](results/a2.md) | Stale-cache probes pass with the fix, fail without; graph replay on the per-command path (D5) |
+| A3 | Four AMDGPU compiler fixes on LLVM 24, comgr | [a3.md](results/a3.md) | Four reproducers pass patched and fail stock |
+| A4 | rocBLAS/Tensile, SGEMM shim, rocSOLVER, rocSPARSE | [a4.md](results/a4.md) | `probe_rocblas` 511/511; small-GEMM patch retired (D6) |
+| A5 | MIOpen 3.6.2 | [a5.md](results/a5.md) | Correctness suite and solver checks pass; weight-gradient speed level |
+| A6 | PyTorch 2.15, torchvision, torchaudio | [a6.md](results/a6.md) | OpInfo and all checks pass with `C10_WARP_SIZE` 64 (D7) |
+| A7 | Base image, ComfyUI image, LoRA training | [a7.md](results/a7.md) | SDXL deterministic, as close to fp32 as 6.4.4; training 2.50 s/step |
+| A8 | LLM image on the 10.2 base | [a8.md](results/a8.md) | Correct; parity reached on R5 with B7 and B8p |
+| R1 | LLVM 0005 (M0 across calls), 0006 (no i8 SLP), shim loads, Tensile WGM fix | [r1.md](results/r1.md) | Compiler gate and part of the card gate pass |
+| R2 | LLVM 0007-0009 | [r2.md](results/r2.md) | Superseded: 0008 on by default spilled more |
+| R3 | 0008 off by default | [r3.md](results/r3.md) | Full card gate passes |
+| R4 | LLVM 0010 (mad24 for Q4_K matmul) | [r4.md](results/r4.md) | Full card gate passes; q4_K at 9-33 columns back to 6.4.4's time |
+| R5 | ROCR SDMA blit and private paged host memory in the base | [sdma.md](results/sdma.md), [hostmem.md](results/hostmem.md) | Full card gate passes; LLM parity with the baseline |
+| SDMA | ROCR SDMA blit for GFX7/8 | [sdma.md](results/sdma.md) | Copies overlap kernels again; Gemma 4 2k read 460.7 tok/s |
+| HOSTMEM | libhsakmt paged host memory `MAP_PRIVATE` | [hostmem.md](results/hostmem.md) | Second-long queue evictions in prompt reads 8 to 0 of 132 requests |
+| B1 | Unpatched llama.cpp b12734 | [b1.md](results/b1.md) | 21004/21004 operator tests; prompts at 5-22% of baseline speed |
+| B2 | Correctness patches and clean carries | [b2.md](results/b2.md) | Re-verified; Gemma 4 outliers are the model, not the backend |
+| B3 | Upstream MoE cache with a calibrated list, scheduler patches | [b3.md](results/b3.md) | Correct; generation up from B2 |
+| B4 | Largest speed patches (MMQ tiles, fp32 GEMM routing, grouped MoE GEMM) | [b4.md](results/b4.md) | Header measurements repeated |
+| B5 | Attention kernels | [b5.md](results/b5.md) | 6421/6421 attention cases |
+| M1 | B3-B5 merged | [m1.md](results/m1.md) | Correct; 75-101% of baseline speed |
+| B6 | Decode path | [b6.md](results/b6.md) | Correct; MoE generation 78-83% of baseline |
+| B7 | Gemma 4 host gaps (151, 152), attention spill rework | [b7.md](results/b7.md) | Generation parity with the baseline |
+| B8p | Expert prefetch slots for prompt reads (154) | [b8p.md](results/b8p.md) | Prompt-read parity on the 6.4.4 base; needs SDMA on 10.2 |
+| OV | Short-prompt expert uploads overlapped (155) | [ov.md](results/ov.md) | 32-263 token prompts 6-24% faster than either stack |
+| P100 | Patch 100's Q5_K/Q6_K table, like for like | [p100.md](results/p100.md) | Narrower table faster or level |
+| B9 | Patch set rebased to b12973 / Ollama 0.40.21 | [b9.md](results/b9.md), surveys [fa](results/b9-survey-fa.md), [mm](results/b9-survey-mm.md), [sched](results/b9-survey-sched.md) | 22431/22431 operator tests; R5 speed; Qwen4 on HIP |
+| B8 | Ollama image packaging and swap | [m2.md](results/m2.md), [ROADMAP.md](ROADMAP.md) | The 10.2 image replaced the 6.4.4 one |
+| P2 | Qwen4 generation (160-162) | [p2.md](results/p2.md) | Qwen4 generation 18-23% faster |
+| P3 | Multi-token decode (156-158) | [p3.md](results/p3.md) | Qwen3.5 9B with MTP 34.1 to 45.9 tok/s |
+| M2 | P2, P3 and 159 in the shipped image | [m2.md](results/m2.md) | Correct; the shipped image |
+| A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
+
+## Decisions
+
+D1-D13 are in [ROADMAP.md](ROADMAP.md) section 5. In one line each:
+
+- **D1** Python 3.12 through `uv` for the move.
+- **D2** PyTorch from AMD's fork, `ROCm/pytorch` `release/2.15`.
+- **D3** rocRAND and rocFFT not rebuilt up front; none needed it.
+- **D4** No OpenCL; HIP only.
+- **D5** HIP graph replays on gfx7/8 use the per-command executor, which carries the cache-invalidate fix.
+- **D6** The rocBLAS small-GEMM assembly patch is retired.
+- **D7** One global wave size of 64 for gfx8 in PyTorch.
+- **D8** The Docker data root moved to a larger volume.
+- **D9** No HIP image or texture objects on gfx803.
+- **D10** Compiler patch 0005 keeps M0 across calls on gfx6-gfx8.
+- **D11** One stack: 10.2 for everything, with LLM parity as A8's gate.
+- **D12** Three expert prefetch slots by default.
+- **D13** llama.cpp b12973 / Ollama 0.40.21 for the shipped stack.
+
+## Parity: the shipped image against the 6.4.4 baseline
+
+Headless, tok/s. Baseline from [BASELINE.md](BASELINE.md); shipped image (M2) from [m2.md](results/m2.md), through
+Ollama 0.40.21. The baseline's Gemma 4 and 35B rows went through Ollama 0.35.1, its 9B rows through llama-server.
+
+| Model | Generation, short set | 2k prompt read | 8k prompt read |
+| --- | --- | --- | --- |
+| Gemma 4 26B-A4B (64k tag) | 31.32 -> 32.53 | 450.6 -> 460.9 | 398.5-414.0 -> 412.5 |
+| Qwen3.6 35B-A3B (32k tag) | 36.19 -> 35.44 | 596.9 -> 604.1 | 568.3 -> 575.1 |
+| Qwen3.5 9B | 31.41 -> 32.72 | 263.7 -> 271.9 | 254.7 -> 263.4 |
+| Qwen3.5 9B, MTP n1 | 31.89 -> 43.34 | 254.6 -> 252.8 | 244.7 -> 246.0 |
+| Qwen4-35B-A3B, MTP | (no 6.4.4 build) 31.54 | 364.1 | 365.3 |
+
+KL divergence against CPU logits (baseline at the default batch, M2 at `-ub 1`): Qwen3.5 9B 0.003833 -> 0.003818, Qwen3.6 35B 0.005327 -> 0.005219, Gemma 4 0.029214
+on the chat stream with control tokens (the 6.4.4 libraries: 0.035110 on that stream), Qwen4 0.014305. The 35B's
+generation is 1-2% above the baseline in the llama-server run on R5 and 2% under it in this Ollama run. The full
+tables, with configs and the R5 llama-server run, are in [ROADMAP.md](ROADMAP.md) section 4.
+
+## What is not in the archive
+
+- The phase driver scripts and the raw logs. The results files give the commands, image ids and numbers; the checks
+  the gates ran are in `tools/` (`tools/gate/{bringup,runtime,compiler,blas,miopen,pytorch}`, `tools/sdxl-check`,
+  `tools/correctness-suite` and others).
+- Working reports whose conclusions went into the patch headers and the results files.
+
+The image tags in these files (`rocm-gfx803:rocm10.2-a6`, `b9-ollama:b12973-r5` and the like) are internal build
+names, deleted once a later stage replaced them. The published images are `rocm-gfx803:rocm10.2`,
+`rocm-gfx803:rocm10.2-toolchain`, `rocm-gfx803-comfyui:latest` and `rocm-gfx803-ollama:latest`.

@@ -1,14 +1,14 @@
 # Runtime layer survey: ROCm 6.4.4 -> TheRock 10.2 (ROCR-Runtime, CLR/HIP, device-libs)
 
 Source survey only. No GPU, no docker, no build. Nothing in the 10.2 clones was modified.
-Sources: `workspace/scratch/rocm10/src/rocm-systems` (tag therock-10.2, 43fa692e), `src/llvm-project`
+Sources: `src/rocm-systems` (tag therock-10.2, 43fa692e), `src/llvm-project`
 (bdc35841, therock-10.2), `src/TheRock` (9a27442c). 6.4.4 comparison files fetched into
-`workspace/scratch/rocm10/src-old/{rocr-644,clr-644}/` (amd_aql_queue.cpp, amd_gpu_agent.cpp, amd_blit_sdma.cpp,
+`src-old/{rocr-644,clr-644}/` (amd_aql_queue.cpp, amd_gpu_agent.cpp, amd_blit_sdma.cpp,
 hsa_ext_amd.h, rocvirtual.cpp, flags.hpp at tag rocm-6.4.4). Kernel check read from linux v6.18 kfd_queue.c.
 All paths below are relative to `src/rocm-systems/projects/` unless noted. "R" = rocr-runtime/runtime/hsa-runtime,
 "C" = clr/rocclr.
 
-Verdict labels: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN as requested. "unverified" = not provable from source.
+Verdict labels: CARRY / RE-PORT / FIXED-UPSTREAM / UNKNOWN. "unverified" = not provable from source.
 
 Note: the repo does NOT preload a stock libhsa. `Dockerfile:1184` is
 `ENV LD_PRELOAD=/opt/rocm/lib/libgfx803_sgemm_shim_batched.so` only; grep for libhsa/hsa-runtime64 in Dockerfile*,

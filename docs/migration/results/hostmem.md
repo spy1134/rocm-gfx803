@@ -1,21 +1,24 @@
 # ROCR patch: pinned host memory mapped private again (rocr-paged-host-mem-private-10.2)
 
-## Status
+## Result
 
-DONE on the card (2026-12-05) with a scratch build of libhsa-runtime64 (all five `patches/rocr/` patches, md5
-a9f89733) mounted over the library of the rocm10.2-r4 images. Not in an image yet: the patch is wired into
-`patches/rocr/build-rocr.sh` (fifth patch, after the SDMA patch, marker check on the built library). Scratch:
-`workspace/scratch/rocm10/sdma/` in the main tree (`lib5/`, `speed3/`, `card/`; `STATUS.md` is the run log).
+Verified on the card 2026-12-05 with a separately built libhsa-runtime64 (all five `patches/rocr/` patches, md5
+a9f89733) mounted over the library of the rocm10.2-r4 images, then built into the base image by R5
+(`patches/rocr/build-rocr.sh`, fifth patch, after the SDMA patch, marker check on the built library). It removes the
+prompt-phase stalls of the speed set (8 to 0) and cuts eviction time inside requests by three quarters. A residue of
+about 1 s evictions under heavy host compaction remains, on 10.2 and on 6.4.4 alike (section 5). Raw logs and the
+measurement scripts are not published.
 
 ## 1. Cause
 
 On the 10.2 base with the SDMA patch, some requests of the llama.cpp speed set took 0.9-3.7 s longer than their
-twins, at random, short prompts as well as 2k-token reads (`speed2/`: 8 of 132 prompt phases; counting generation
-too, 18 of 132 requests had 0.9-3.2 s of eviction). Every slow prompt had 900-3,080 ms of KFD eviction time for
+twins, at random, short prompts as well as 2k-token reads (run "speed2": 8 of 132 prompt phases; counting
+generation too, 18 of 132 requests had 0.9-3.2 s of eviction). Every slow prompt had 900-3,080 ms of KFD eviction time for
 the server process (`/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`) and thousands of pages migrated by
 compaction (`pgmigrate_success`, `compact_isolated` in `/proc/vmstat`) in the same window; requests without the
-stall had neither (`tools/kfdsample.sh`, `tools/stall.py`, `tools/evreq.py`). ROCm 6.4.4 with the same llama.cpp
-showed no prompt stall.
+stall had neither (a sampler of those counters next to the server's request log). In the same speed sets ROCm
+6.4.4 with the same llama.cpp showed no prompt stall; a longer run later showed that 6.4.4 has the residual
+evictions of section 5 too.
 
 The model's expert weights sit in one hipHostMalloc buffer (18.9 GB for Qwen3.6 35B-A3B). On a GPU without
 recoverable page faults libhsakmt registers that memory with KFD as a userptr BO, and the kernel's MMU notifier
@@ -31,8 +34,8 @@ advice value and amounted to `MADV_HUGEPAGE`, so its buffers of 2 MiB and more w
 copy-on-write.) PR #2886 restored `MAP_PRIVATE` upstream for allocation speed and was reverted (#4024).
 
 Not gfx8-specific: every GPU that takes the userptr path (`HSA_USERPTR_FOR_PAGED_MEM`, default on, unless the
-node runs in recoverable-fault mode, which consumer GPUs do not by default) pays it on such a host. Draft upstream
-report in section 5.
+node runs in recoverable-fault mode, which consumer GPUs do not by default) pays it on such a host. Upstream report
+text in section 6.
 
 ## 2. Change
 
@@ -51,23 +54,23 @@ after fork, the same as 6.4.4's 4.8 s), and the child sees the buffer as it was 
 ## 3. Build
 
 `docker build --target rocr-export` of the rocr-builder stage with `patches/rocr/` (five patches; prepare log
-shows both "applied and verified" lines), 8 jobs, nice 15: `lib5/libhsa-runtime64.so.1.21.0`, md5 a9f89733,
-marker string present.
+shows both "applied and verified" lines), 8 jobs: `libhsa-runtime64.so.1.21.0`, md5 a9f89733, marker string
+present.
 
 ## 4. Card results
 
-All runs headless (greeter only), through `workspace/gpu-step.sh`, `GPU_RISKY=1`, lib = `lib5/`. No amdgpu fault,
-timeout or reset in the kernel log (18:35-19:40).
+All runs headless, one step at a time on the card, with the five-patch library mounted. No amdgpu fault, timeout
+or reset in the kernel log.
 
-| Check | Result | Log (`sdma/`) |
-| --- | --- | --- |
-| A1 spike: rocminfo, HSA vadd 1 / 10,000, queue probe, HIP vadd 1 / 10,000, image calls refused | 7/7 PASS | `card/a1run5.out`, `card/a1-*-lib5.log` |
-| Copy sizes (H2D/D2H/D2D, 1 B..256 MiB, offsets) | 2,912 checks, 0 failed | `card/copy-sizes-lib5.log` |
-| A2 probes: tcgraph, loadpaths, tccross, splitk, hostcall, copychurn, mtqueue, evict | all rc 0, results = SDMA-only lib; evict 3,830,001 kernels counted right across 4,778 evictions | `a2b5/` |
-| forkcheck 1 GiB / 4 GiB | PASS; table below | `card/fork*.log` |
-| llama.cpp speed set, 2 rounds x (Gemma 4 26B-A4B, Qwen3.6 35B-A3B) x (prefetch 3 / 2 / off) | 0 steps failed | `speed3/` |
+| Check | Result |
+| --- | --- |
+| A1 spike: rocminfo, HSA vadd 1 / 10,000, queue probe, HIP vadd 1 / 10,000, image calls refused | 7/7 PASS |
+| Copy sizes (H2D/D2H/D2D, 1 B..256 MiB, offsets) | 2,912 checks, 0 failed |
+| A2 probes: tcgraph, loadpaths, tccross, splitk, hostcall, copychurn, mtqueue, evict | all rc 0, results = SDMA-only lib; evict 3,830,001 kernels counted right across 4,778 evictions |
+| forkcheck 1 GiB / 4 GiB | PASS; table below |
+| llama.cpp speed set, 2 rounds x (Gemma 4 26B-A4B, Qwen3.6 35B-A3B) x (prefetch 3 / 2 / off) | 0 steps failed |
 
-### forkcheck (`tools/forkcheck.hip`)
+### forkcheck (a test program, not published)
 
 A HIP process allocates a pinned buffer, the CPU writes pattern A and the GPU sums it; GPU sums run while the
 process calls `system("true")` and `popen()`; a raw `fork()` child sums the buffer before and after the parent
@@ -84,9 +87,9 @@ writes pattern B, while the GPU sums the parent's B; the GPU writes C and the CP
 
 ### Evictions in the speed set
 
-`tools/evreq.py` (request = new prompt to slot release, eviction time of the server inside it), `tools/stall.py`
-(prompt phase only), `tools/evphase.py` (load vs after load). speed2 = SDMA patch only, speed3 = with this patch,
-same image (`b8pr4-ollama:b12734-r4`), same host settings, 12 server runs and 132 requests each.
+Eviction time of the server per request (new prompt to slot release), per prompt phase, and during against after
+model load. speed2 = SDMA patch only, speed3 = with this patch, same image (`b8pr4-ollama:b12734-r4`), same host
+settings, 12 server runs and 132 requests each.
 
 | | speed2 (MAP_SHARED) | speed3 (this patch) |
 | --- | --- | --- |
@@ -118,13 +121,13 @@ In speed3 the remaining jumps all fall in windows where the host migrated 60,000
 speed2, jumps came with as few as 250-4,000); no transparent huge page was migrated in either run
 (`thp_migration_success` 0). The residue is what section 2 names: the ~2% of the buffer that fell back to 4 KiB
 pages when it was faulted in (Gemma's 15.4 GB buffer: 98.3% AnonHugePages in smaps), and the small pinned buffers.
-An attempt to fault the buffer in and `MADV_COLLAPSE` it before the userptr BO is created (`lib6/`) did not
+An attempt to fault the buffer in and `MADV_COLLAPSE` it before the userptr BO is created did not
 change that: the host could not supply the huge pages (`thp_collapse_alloc` +16, `thp_collapse_alloc_failed` +51,
 the 35B buffer kept 411 MB of 4 KiB pages); dropped.
 
 ### Speed (tok/s, mean of 2 requests per kind; greedy = mean generation of 6 short chats)
 
-| Model, prefetch | 6.4.4 (`b8p/out`) p2k / p8k / gen | speed2 p2k / p8k / gen | speed3 p2k / p8k / gen |
+| Model, prefetch | 6.4.4 ([b8p.md](b8p.md)) p2k / p8k / gen | speed2 p2k / p8k / gen | speed3 p2k / p8k / gen |
 | --- | --- | --- | --- |
 | Gemma, 3 slots, round 1 / 2 | 451.6 / 426.9 / 33.41; 457.6 / 427.3 / 33.49 | 413.8 / 430.5 / 30.47; 387.3 / 430.4 / 34.35 | 454.3 / 428.2 / 34.22; 451.7 / 429.0 / 34.25 |
 | Gemma, 2 slots | 442.9 / 422.6; 447.2 / 422.9 | 455.6 / 428.4; 409.2 / 428.6 | 439.7 / 427.2; 450.5 / 427.7 |
@@ -139,9 +142,8 @@ speed3's per-request p2k spread: Gemma 3 slots 449.1-458.6, 35B 3 slots 587.4-59
 (lowest: Gemma 2 slots round 1 p2k 439.7 vs 442.9, Gemma 3 slots round 2 p2k 451.7 vs 457.6), and generation is
 2-3% faster.
 
-## 5. Open
+## 5. Residual evictions and limits
 
-- Not in an image: the next base-image build (R5) picks the patch up through `build-rocr.sh`.
 - Model load time does not depend on the mapping or the stack. Almost all of it is reading the model file into the
   pinned buffer: 78.6 s for the 19.7 GB Qwen3.6 35B file from the array (250 MB/s), 3.8-5.5 s when the file is in
   the page cache, the same on 6.4.4 and on 10.2 with this patch (83-84 s and 8-10 s in all; allocating the buffer
@@ -149,12 +151,22 @@ speed3's per-request p2k spread: Gemma 3 slots 449.1-458.6, 35B 3 slots 587.4-59
   15-19 GB, so how much of the next file is still cached varies from start to start (the read phase ran 4-80 s);
   the allocation phase, where compaction for the huge pages would show, averaged 4.8 s with this patch and 8.8 s
   without.
-- Residual evictions (6 of 132 requests) on a host that compacts this hard; a full fix needs the 4 KiB remainder
-  gone, which the host could not provide here, or a kernel that does not evict queues on a userptr page migration.
+- Residual evictions (6 of 132 requests) on a host that compacts this hard. Repeated Gemma runs on R5, stopped
+  after three evictions of 0.5 s or more, measured both stacks on a host that had been up for days: 10.2 R5 3 in 24
+  minutes (254k pages migrated), 6.4.4 3 in 26 minutes (545k pages); speed the same (gen / p2k / p8k 31.20 / 459.5
+  / 431.8 against 30.39 / 457.0 / 429.0). The model buffer stayed 100% transparent huge pages with about 5 MiB of
+  4 KiB pages through every stall, so compaction moves other userptr memory of the process. On a freshly booted
+  host compaction migrated nothing and no server was evicted in 2.4 hours of requests. With host memory fragmented
+  on purpose (35 GiB of 4 KiB pages, every other one freed) compaction ran 6-10 times harder and the stalls were
+  rarer (2 in 160 minutes). `GPU_PINNED_MIN_XFER_SIZE=1` (CLR pins pageable copies from 1 MiB, as on 6.4.4) was
+  tested as a cause and stalls as well; it is not a fix. The residue is a property of userptr host buffers under
+  host compaction on both stacks, not a 10.2 gap. Lowering `vm.compaction_proactiveness` or keeping compaction away
+  from pinned pages (`mlock` with `vm.compact_unevictable_allowed=0`) are host settings; a host buffer that
+  compaction cannot move would be a design change in ROCR and KFD.
 - A forking process with a large pinned buffer pays eviction for copy-on-write again (as on 6.4.4); a workload
   that forks and writes pinned memory a lot can set `HSA_PAGED_MEM_SHARED=1`.
 
-### Draft upstream report (not filed; for the user)
+## 6. Upstream report (not filed)
 
 Title: libhsakmt: MAP_SHARED paged host memory gets 4 KiB shmem pages; compaction then evicts all queues (~1 s per
 event for large hipHostMalloc buffers)

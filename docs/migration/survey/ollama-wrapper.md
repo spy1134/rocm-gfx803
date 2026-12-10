@@ -2,9 +2,9 @@
 
 Scope: patches/ollama/llama-cpp-sched (9), llama-cpp-server (1), ollama (2), unapplied (1 + README),
 Dockerfile-Ollama, start-ollama.sh, container-args.sh. Source survey only (no GPU, no builds).
-New trees: workspace/scratch/rocm10/src/ollama (v0.40.19) and src/llama.cpp (b12734), never modified.
-Old single files: workspace/scratch/rocm10/src-old/o (ollama b0c1ca4f) and src-old/l (llama.cpp b11232).
-Apply checks were done on a copy of the b12734 tree in the session scratchpad, in build order
+New trees: src/ollama (v0.40.19) and src/llama.cpp (b12734), never modified.
+Old single files: src-old/o (ollama b0c1ca4f) and src-old/l (llama.cpp b11232).
+Apply checks were done on a copy of the b12734 tree, in build order
 (001-llama-cpp-hooks from Ollama's llama/compat first, then 090, 108, 112, 126, 139, 140, 143, 146, 149, 150),
 both cumulatively and one by one against a pristine tree (git apply --check / --reject -v).
 Line numbers below are in the new trees unless marked "old".
