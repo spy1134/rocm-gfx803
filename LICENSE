@@ -1,6 +1,8 @@
 MIT License
 
 Copyright (c) 2026 spy1134
+Copyright (c) 2026 Schaka and contributors (code from
+https://github.com/Schaka/rocm-gfx803; the file NOTICE lists where it is)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -24,14 +26,7 @@ SOFTWARE.
 
 Scope of this license
 
-This license covers the work of the copyright holder above in this
-repository. It does not cover:
-
-- the upstream code that the files under patches/ modify: each patch and the
-  code it produces stay under the license of the project it applies to
-  (LLVM, ROCm, PyTorch, llama.cpp, Ollama, ComfyUI and the others named in
-  the patch);
-- the code written by Schaka for the original rocm-gfx803
-  (https://github.com/Schaka/rocm-gfx803) that some files still contain. The
-  file NOTICE lists those files. That code remains Schaka's, and no license
-  to it is granted here until he agrees to one.
+This license does not cover the upstream code that the files under patches/
+modify: each patch and the code it produces stay under the license of the
+project it applies to (LLVM, ROCm, PyTorch, llama.cpp, Ollama, ComfyUI and
+the others named in the patch).

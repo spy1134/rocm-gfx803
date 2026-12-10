@@ -3,9 +3,9 @@ Files that contain code by Schaka
 
 These files contain lines written by Schaka (https://github.com/Schaka) for
 the original rocm-gfx803 (https://github.com/Schaka/rocm-gfx803), as `git
-blame` attributes them on this branch. Those lines remain Schaka's work and
-are not covered by the MIT license in LICENSE until he agrees to a license.
-Lines in these files written by spy1134 are under the MIT license.
+blame` attributes them. Schaka released that work under the MIT license
+("Copyright (c) 2026 Schaka and contributors"), and LICENSE carries his
+copyright notice next to spy1134's.
 
 Counts skip blank and near-empty lines (fences, lone braces).
 

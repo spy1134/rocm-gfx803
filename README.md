@@ -199,7 +199,6 @@ rests on that work. Thank you, Schaka.
 
 ## License
 
-This repository's own work is under the MIT license ([`LICENSE`](LICENSE)). The patches modify upstream projects,
-and the patched files stay under their upstream projects' licenses. Some files carry code written by Schaka for the
-original rocm-gfx803; that code is his and is not covered by this MIT grant until he agrees. [`NOTICE`](NOTICE)
-lists those files.
+This repository is under the MIT license ([`LICENSE`](LICENSE)). Some files carry code written by Schaka for the
+original rocm-gfx803, which he also released under MIT; [`NOTICE`](NOTICE) lists those files. The patches modify
+upstream projects, and the patched files stay under their upstream projects' licenses.
