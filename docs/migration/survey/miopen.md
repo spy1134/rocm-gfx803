@@ -130,7 +130,7 @@ Files: `schaka/patches/miopen/` has only `reduce-prod-wrong-identity.patch` (byt
 - 10.2: both solvers list only gfx900/906/908 for fp32 (`conv_bin_wino3x3U.cpp:61`: `if(!(name == "gfx900" || name == "gfx906" || name == "gfx908")) return false;`; `conv_bin_winoRxS.cpp:271`: same condition for fp32, `:266` `gfx906||gfx908` for fp16). gfx8 `.inc` kernel sources are deleted (src/kernels lists only gfx9 wheel `.inc`).
 - Apply: `git apply --check` fails (hunk 3x3U:60, "patch failed"); `patch -F3` lands both hunks on the new gates, which are already satisfied. Irrelevant.
 - Verdict: FIXED-UPSTREAM. Effort S: delete patch + driver + Dockerfile step; keep the check.
-- Hardware check: SD1.5 VAE encode std check (docs/FINDINGS.md section 2 "Check": compare `latent_dist.std` GPU vs CPU, 10 encodes) and the 45 min UNet-block replay; `MIOPEN_LOG_LEVEL=6` must never name ConvBinWinograd*; `tools/correctness-suite/conv_solver_sweep.cpp` can confirm with `MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvBinWinograd3x3U` that the solver reports not applicable.
+- Hardware check: SD1.5 VAE encode std check (docs/FINDINGS.md section 11 "Check": compare `latent_dist.std` GPU vs CPU, 10 encodes) and the 45 min UNet-block replay; `MIOPEN_LOG_LEVEL=6` must never name ConvBinWinograd*; `tools/correctness-suite/conv_solver_sweep.cpp` can confirm with `MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvBinWinograd3x3U` that the solver reports not applicable.
 
 ### P4 winograd-f2x3-hip-gfx803 (`patches/miopen/winograd-f2x3-hip-gfx803.{patch,sh}`)
 - What: new solver ConvHipWinogradF2x3: Winograd F(2x2,3x3), 3x3 stride 1 pad 1, fp32/fp16 fwd and bwd-data on gfx8, three HIP transform kernels around one strided-batched rocBLAS GEMM, registered with the Winograd list so Find ranks it against GEMM.

@@ -18,6 +18,11 @@ main cases:
   B9; B3 chose upstream's MoE cache, extended with a calibrated list and fixed placement (patch 140 re-ported onto
   it) ([b3.md](../results/b3.md)).
 
+Line and section numbers that the survey cites in `docs/FINDINGS.md`, `docs/STACK.md` and `docs/KERNEL_BUGS.md`
+refer to their 6.4.4 versions, as they stand on the
+[`rocm-6.4.4` branch](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4/docs); the 10.2 versions are
+reorganised.
+
 One file per area: every patch of the 6.4.4 stack checked against the sources of the target releases (ROCm 10.2 at
 tag `therock-10.2`, PyTorch 2.15.0, llama.cpp b12734, Ollama 0.40.19), with the file and line each verdict rests
 on.

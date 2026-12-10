@@ -2021,7 +2021,7 @@ LDS, runs the 16 small GEMMs from LDS and registers, and transforms the
 output before writing it. This is roughly what MIOpen's binary Winograd
 kernels (`ConvBinWinogradRxS`) do as persistent kernels, and those are
 disabled on gfx803 because they corrupt memory and hang the GPU (FINDINGS
-section 2), so build it as ordinary HIP with ordinary launches. Forward and
+section 11), so build it as ordinary HIP with ordinary launches. Forward and
 backward-data both matter (training).
 
 **Expected gain.** At fp16 at most the 9 ms of input and output transforms
@@ -2262,7 +2262,7 @@ the 14 `aten/` files that use both `C10_WARP_SIZE` and
 `at::cuda::warp_size()` named nine suspect kernels, and a second pass over 18
 more files five more; a GPU-against-CPU sweep (float64 reference, fp32 and
 fp16, shapes chosen to reach each kernel's path) found only the embedding
-one wrong among them. FINDINGS section 5 describes them.
+one wrong among them. FINDINGS section 11 describes them.
 
 Mixing the two values is not a bug by itself: a kernel whose shuffles use
 offsets below 32 and whose shared memory is sized from `blockDim` treats each
@@ -2548,7 +2548,7 @@ bias gradients for more than 128 rows there; native layer_norm then matched a
 CPU float64 reference in 80 of 80 runs, all three gradients included. On 10.2
 (PyTorch 2.15) the global 64-lane value covers it (PT-2): 248 of 248 layer
 norm checks, forward and gradients, against 170 of 248 without it. Details:
-FINDINGS section 5.
+FINDINGS section 5 (and section 11 for the PyTorch 2.8 patches).
 
 ### LLM-1: SDWA dot product in the decode kernels
 
@@ -2709,7 +2709,7 @@ Run what the change can affect, on the image's own binaries:
   then the full UNet, against the CPU); a ComfyUI txt2img compared with a CPU
   run of the same seed (latent relative L2 ~1e-5, image within 1/255); for
   convolution changes, every SD 1.5 conv shape forward and backward-data
-  against CPU float64 and the VAE latent check (FINDINGS section 2).
+  against CPU float64 and the VAE latent check (FINDINGS section 11).
 - **Training:** 20 `gfx803-train` steps (fp16, the default; also with
   `--precision fp32` when a change touches fp32 paths); avr_loss 0.15-0.2 is
   healthy, 3-4 means broken GPU math.

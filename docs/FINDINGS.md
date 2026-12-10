@@ -2,9 +2,11 @@
 
 AMD removed gfx803 (Polaris: RX 470, 480, 570, 580, 590) from ROCm after 6.0.
 The code still compiles for it, but much of the stack no longer produces
-correct results, or runs far below what the hardware can do. This document
-collects what this project found while making SD 1.5 and SDXL LoRA training,
-ComfyUI and Ollama work on a Polaris card, and what it did about each problem.
+correct results, or runs far below what the hardware can do, and ROCm 10.2's
+runtime does not even accept the card as a GPU. This document collects what
+this project found while making SD 1.5 and SDXL LoRA training, ComfyUI and
+Ollama work on a Polaris card, first on ROCm 6.4.4 and now on ROCm 10.2, and
+what it did about each problem.
 
 ## How to read this document
 
@@ -16,18 +18,37 @@ trust. The [glossary](#glossary) covers the terms that recur.
 
 **Shape of a finding.** Most sections follow one pattern: *symptom* (what you
 see), *cause* (as far as it is known, and what was ruled out), *fix or
-mitigation* (with the patch or file that holds it), and *check* (how to
-reproduce the problem or confirm the fix, usually against a float64 CPU
-reference). Where the cause is not known the section says so.
+mitigation* (with the patch or file that holds it), *evidence* (how the
+problem was reproduced and the fix confirmed, usually against a float64 CPU
+reference) and *status*. Where the cause is not known the section says so.
+
+**Which stack.** The images in this tree are built on ROCm 10.2 (LLVM 24,
+MIOpen 3.6.2, PyTorch 2.15, llama.cpp b12973 through Ollama 0.40.21). The
+earlier stack, ROCm 6.4.4 with PyTorch 2.8 and llama.cpp b11232 through Ollama
+0.35.1, lives on the
+[`rocm-6.4.4` branch](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4).
+Each finding says which stack it applies to:
+
+| Marker | Meaning |
+| --- | --- |
+| **Stack: 10.2** | Found on, and fixed in, the ROCm 10.2 stack of this tree. |
+| **Stack: both** | The bug exists on both stacks and each carries a fix (the 10.2 patch file is named; the 6.4.4 one is on the branch). |
+| **Stack: 6.4.4** | Fixed on the 6.4.4 stack only, because the code it fixed is gone on 10.2 or no longer reaches gfx803. These are collected in [section 11](#11-fixed-on-the-rocm-644-stack-only). |
+
+Measurements carry the stack they were taken on. Where a section gives a
+6.4.4 figure without a 10.2 one, the bug and the fix are the same on 10.2 but
+that figure was not taken again; the 10.2 gate checks that confirm the fix are
+named in the section.
 
 **Using it with an AI agent.** The document is written to be searched as well
 as read.
 
-- Start from the index below. Each row is one problem: its status, the section
-  that explains it, and the file that holds the fix. Status words are fixed
-  (see the legend), and a patch or tool is always named in backticks with its
-  path, so `grep` finds both the finding and its code.
-- Paths are relative to the repository root.
+- Start from the index below. Each row is one problem: its status, the stack,
+  the section that explains it, and the file that holds the fix. Status words
+  are fixed (see the legend), and a patch or tool is always named in backticks
+  with its path, so `grep` finds both the finding and its code.
+- Paths are relative to the repository root. Files of the 6.4.4 stack are
+  linked to the `rocm-6.4.4` branch.
 - Treat a finding as a lead, not as a fact about your tree. Read the pinned
   source before trusting "broken" or "fixed": upstream may have changed the
   code, and a patch that applies cleanly proves nothing about correctness. The
@@ -39,20 +60,29 @@ as read.
   gfx803-only patch helps nobody else who hits it. Several rows below are
   marked "all GPUs" for that reason.
 - Trace before you patch: `MIOPEN_ENABLE_LOGGING_CMD=1 MIOPEN_LOG_LEVEL=6`
-  and `MIGRAPHX_TRACE_COMPILE=1` show which solver and graph really ran, and
-  `AMD_SERIALIZE_KERNEL=3` names the kernel behind a GPU trap.
-- A fix that has been re-diffed but not run on a card should say so in its
-  patch header ("NOT YET RE-VERIFIED ON REAL HARDWARE") until the original
+  shows which MIOpen solver really ran, `AMD_SERIALIZE_KERNEL=3` names the
+  kernel behind a GPU trap, and `rocprofv3 --kernel-trace` shows which
+  llama.cpp kernel took the time.
+- A fix that has been re-diffed but not run on a card says so in its patch
+  header ("NOT YET RE-VERIFIED ON REAL HARDWARE") until the original
   reproduction has been run against the new binaries.
 
 **Where the numbers come from.** All measurements are from one RX 590 8 GB
-(Polaris 30, 36 CUs) on a Ryzen 7 2700X host, Arch Linux with the LTS kernel,
-and the ROCm 6.4.4 images built from this repository. Other Polaris cards share
-the chip design and should behave alike; their clocks, memory and firmware
-differ, and none has been tested. Schaka's earlier findings (the rocBLAS
-Tensile bugs, MIOpen's grouped-convolution out-of-bounds read, the ROCr
-allocator patch, which this project does not build (section 4), and more) are in
-[`docs/KERNEL_BUGS.md`](KERNEL_BUGS.md) and not repeated here.
+(Polaris 30, 36 CUs, MEC firmware 730) on a Ryzen 7 2700X host with DDR4-2800,
+Arch Linux with the LTS kernel (6.18), on the images built from this
+repository or, for 6.4.4 figures, from the `rocm-6.4.4` branch. Other Polaris
+cards share the chip design and should behave alike; their clocks, memory and
+firmware differ, and none has been tested. The record of each step of the move
+to ROCm 10.2, with its gate checks, is in
+[`docs/migration/results/`](migration/results/); the 6.4.4 reference numbers
+it was measured against are in [`docs/migration/BASELINE.md`](migration/BASELINE.md).
+Schaka's earlier investigation on the 6.4.4 stack (the rocBLAS Tensile bugs,
+MIOpen's grouped-convolution out-of-bounds read, the allocator-recycling
+analysis and more) is archived in
+[`docs/history/KERNEL_BUGS-6.4.4.md`](history/KERNEL_BUGS-6.4.4.md); the
+method and the root causes that still matter are summarised in
+[section 1](#how-a-silent-gemm-bug-is-found) and
+[section 4](#a-kernel-can-read-stale-data-from-its-cus-caches-across-dispatches).
 
 **Status legend.**
 
@@ -72,92 +102,119 @@ run with wrong numbers, not a crash. "It runs" was never taken as evidence.
 
 ## Index
 
-| Problem | Status | Section | Where |
-| --- | --- | --- | --- |
-| Attention gradients wrong (shim missed batched GEMMs) | Fixed | 1 | `patches/sgemm-shim-batched/` |
-| Shim GEMMs 20x slow at power-of-two sizes | Fixed | 1 | same |
-| Shim large GEMMs at 2.5-3 TFLOPS | Faster (3.8-4.8 TFLOPS, pipelined tiles) | 1 | same |
-| Binary Winograd convs corrupt memory and hang the GPU | Fixed (solvers disabled) | 2 | `patches/miopen/winograd-bin-gfx803-disable.patch` |
-| No fast 3x3 convolution after that | Fixed (new solver) | 2 | `patches/miopen/winograd-f2x3-hip-gfx803.patch` |
-| BatchNorm training wrong when H*W is not a multiple of 4 (generic MIOpen bug) | Fixed | 2 | `patches/miopen/bn-spatial-variant1-unaligned-hw.patch` |
-| fp16 3x3 convolutions slow (GEMM only) | Fixed (same solver, fp16) | 8 | same |
-| rocBLAS fp16 N/T GEMMs 15-25x slow | Fixed (shim fp16 route) | 8 | `patches/sgemm-shim-batched/` |
-| rocBLAS fp16 GEMMs in the other layouts 1.3-1.9x slower than the fp32 shim at equal arithmetic | Fixed (fp16 operands on the shim's fast tiles); fp16 SD1.5 UNet step 602 -> 483 ms | 8 | same |
-| bf16 reported as supported (no bf16 hardware) | Checked: correct; convs 1.7x slower than fp16 | 8 | none needed |
-| PyTorch int8 matmul fails on every call | Fixed (port of Schaka's ROCm 10 fix) | 5 | `patches/pytorch/` |
-| PyTorch layer_norm wrong (warp-size mismatch) | Fixed | 5 | `patches/pytorch/` |
-| PyTorch top-k hangs the GPU (warp-size mismatch in its scan) | Fixed | 5 | `patches/pytorch/` |
-| PyTorch nonzero, masked indexing, unique, large sorts fail to launch (rocPRIM symbol clash with rocSPARSE) | Fixed | 5 | `patches/pytorch/` |
-| PyTorch index_put accumulate drops sums (warp-size mismatch) | Fixed | 5 | `patches/pytorch/` |
-| PyTorch embedding backward wrong or faults (warp-size mismatch) | Fixed | 5 | `patches/pytorch/` |
-| A GPU-side assert resets the whole GPU instead of raising an error | Fixed (host setting: compute-wave save and restore on, the driver default) | 3 | host: `amdgpu.cwsr_enable` |
-| torchvision's roi_align, roi_pool, deform_conv2d and nms had no GPU kernel (the wheel was built CPU-only) | Fixed (torchvision built with its GPU sources) | 5 | `Dockerfile` (`FORCE_CUDA=1`) |
-| PyTorch sparse `coalesce()` wrong for dense widths above 160 | Fixed | 5 | `patches/pytorch/gfx803-sparse-coalesce-block-width.patch` |
-| PyTorch softmax and log_softmax backward wrong for some large dimensions (shared memory sized for 32 lanes, launched 64 wide) | Fixed | 5 | `patches/pytorch/gfx803-logical-warp-smem.patch` |
-| MIGraphX int32 reductions fail to compile for gfx803 | Fixed | 5 | `patches/migraphx/dpp-int32-sum-gfx8.patch` |
-| MIGraphX fp16 matrix products accumulate in fp16 (error 0.7-1% instead of 0.02%) | Fixed | 5 | `patches/migraphx/rocblas-compute-fp32-gfx803.patch` |
-| ONNX Runtime TopK with sorted = 0 fails above K of about 7,800 | Fixed | 5 | `patches/onnxruntime/topk-safe-small-k-smem-bound.patch` |
-| No fused attention in PyTorch on gfx803 | ComfyUI node (inference; its GroupNorm and GEGLU are fp32 only) | 6 | `tools/ComfyUI-gfx803-attention/` |
-| Schaka's patched HSA runtime (va-reuse-defer) page-faults on gfx803 | Not built: the images run AMD's stock runtime, and the bug it targeted is the stale vector L1 below | 4 | git history up to `0e67b7d` |
-| Kernels read stale data from the per-CU vector L1 and scalar cache after a freed address is reused (silent wrong results in rocBLAS, rocSOLVER, torch.linalg, MIOpen reductions) | Fixed (libamdhip64 rebuilt); decode costs about 2.6% | 4 | `patches/clr/` |
-| Device printf and assert() hang (hostcall's doorbell signal never changes) | Fixed (ockl.bc rebuilt) | 4 | `patches/device-libs/` |
-| No-return atomics on fine-grained host memory store their operand instead (user kernels) | Open (hardware; use the returned value) | 4 | none |
-| Non-inlined device functions read implicit kernel arguments from address 0: PyTorch's mixed fp16/fp32 binary ops crash, assert() faults at its trap | Fixed (clang and libamd_comgr rebuilt, PyTorch rebuilt with them) | 4 | `patches/llvm/` |
-| Flat (generic-pointer) accesses to LDS are dropped when M0 is not set (gfx8) | Fixed (same compiler) | 4 | `patches/llvm/` |
-| Dynamic LDS less aligned than CUDA code assumes: unaligned LDS accesses overwrite the variables before it (fp16 `torch.mode` returns an index as its value) | Fixed (same compiler) | 4 | `patches/llvm/0003-*` |
-| A saturating add/sub with a 32-bit literal loses its clamp and wraps (rocPRIM's merge sort: fp16 `torch.sort`/`torch.mode`, thrust sorts of non-numeric keys; rocSPARSE's `csrsort`/`coosort`) | Fixed (same compiler; rocSPARSE rebuilt with it) | 4 | `patches/llvm/0004-*`, `patches/rocsparse/` |
-| rocSOLVER and rocSPARSE ship no gfx803 code, so their kernels silently never run | Fixed (rebuilt for gfx803) | 4 | `patches/rocsolver/`, `patches/rocsparse/` |
-| VRAM exhaustion freezes the desktop | Mitigated (VRAM cap) | 7 | `training/gfx803-train.sh` |
-| llama.cpp prompt processing 10x slow | Fixed | 9 | `patches/ollama/llama-cpp/100-*` |
-| llama.cpp long-context prompts slow | Fixed | 9 | `patches/ollama/llama-cpp/101-*` |
-| llama.cpp q8_0 generation slows with context | Fixed | 9 | `patches/ollama/llama-cpp/102-*` |
-| llama.cpp generation at head size 512 (Gemma 4) on a spilling kernel | Fixed | 9 | `patches/ollama/llama-cpp/144-*` |
-| llama.cpp prompt attention at head size 512 (Gemma 4) at 0.16 TFLOPS | Faster (fp32 GEMMs on the shim) | 9 | `patches/ollama/llama-cpp/145-*` |
-| llama.cpp K-quant generation below memory bandwidth | Fixed | 9 | `patches/ollama/llama-cpp/103-*` |
-| llama.cpp integer dot products built from byte unpacking | Faster (decode kernels) | 9 | `patches/ollama/llama-cpp/104-*`, `105-*` |
-| llama.cpp prompts on emulated int8 (mmq) | Faster (fp32 GEMMs on the shim) | 9 | `patches/ollama/llama-cpp/106-*` |
-| llama.cpp DeltaNet concat reads 32 KiB-strided | Fixed (all GPUs) | 9 | `patches/ollama/llama-cpp/107-*` |
-| MoE prompts: the GPU idles while each layer's experts cross PCIe | Fixed (all GPUs; needs SDMA copies on gfx803) | 9 | `patches/ollama/llama-cpp-sched/108-*`, `HSA_ENABLE_SDMA=1` and `ROC_CPU_WAIT_FOR_SIGNAL=1` in Dockerfile-Ollama |
-| MoE generation: one GPU round trip per tensor handed to the CPU experts | Patch kept but not applied: no speedup in the image; with SDMA on it reset the GPU on kernel 6.18.55 | 9 | `patches/ollama/unapplied/` |
-| GPU resets: `ring sdma0 timeout` with SDMA copies on | Fixed in the image (trigger removed): a kernel waiting for scratch, the page-table update that maps it, and a user SDMA queue polling for a kernel behind it deadlock engine 0 once a second process tips page-table jobs onto that engine; CLR now waits for dependencies on the CPU (prompt speed unchanged). The engine's behaviour remains | 3 | `ROC_CPU_WAIT_FOR_SIGNAL=1` in Dockerfile-Ollama |
-| MoE generation: the GPU idles during the CPU experts, the shared expert waits for them | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/112-*` |
-| MoE generation: Gemma 4's dense MLP waits for the CPU experts | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/146-*` |
-| MoE generation: per-expert scales placed in system RAM with the experts, uploaded on every layer | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp-sched/149-*` |
-| MoE generation: ~1,425 GPU dispatches per token at ~4.3 us each | Faster (all GPUs) | 9 | `patches/ollama/llama-cpp/113-*` to `116-*` |
-| MoE prompts: the DeltaNet recurrence spends a wave per state column (26% of a Qwen3.6 prompt batch) | Faster (all GPUs; prompts +26%) | 9 | `patches/ollama/llama-cpp/117-*` |
-| MoE prompts: expert matmuls on emulated int8 (mmq) | Faster (grouped fp32 GEMM: Q4_K and Q6_K +21%, Gemma 4's Q5_0/Q8_0 down experts +20-28%) | 9 | `patches/ollama/llama-cpp/118-*`, `148-*` |
-| Ollama rejects argument-less tools | Fixed (all GPUs) | 9 | `patches/ollama/ollama/` |
-| llama.cpp reserves a vision projector's memory on the wrong device | Fixed (all GPUs) | 9 | `patches/ollama/llama-cpp-server/` |
-| Ollama keeps stale free-memory figures on slow-starting GPUs | Fixed (all GPUs) | 9 | `patches/ollama/ollama/` |
-| Ollama fills VRAM beside a desktop | Mitigated (margin from amdgpu's counter) | 9 | `start-ollama.sh` |
+| Problem | Status | Stack | Section | Where |
+| --- | --- | --- | --- | --- |
+| ROCR 10.2 skips gfx803 at start-up ("doorbell type 1") | Fixed | 10.2 | 4 | `patches/rocr/rocr-gfx8-legacy-doorbell-10.2.patch` |
+| ROCR 10.2: every queue larger than 64 packets fails | Fixed | 10.2 | 4 | `patches/rocr/rocr-gfx8-double-mapped-aql-ring-10.2.patch` |
+| HIP sees no device on ROCR 10.2 (image support advertised, image library lacks gfx8) | Fixed; HIP image and texture objects unavailable on gfx8 | 10.2 | 4 | `patches/rocr/rocr-gfx8-no-image-support-10.2.patch` |
+| ROCR 10.2 has no SDMA copy engine for gfx7/8: copies run on the compute units and never overlap a kernel | Fixed | 10.2 | 4 | `patches/rocr/rocr-gfx8-sdma-blit-10.2.patch` |
+| 1-3 s stalls: host compaction migrates pinned host memory and evicts every queue | Improved (prompt stalls gone; residual evictions remain) | 10.2 | 4 | `patches/rocr/rocr-paged-host-mem-private-10.2.patch` |
+| Kernels read stale data from the per-CU vector L1 and scalar cache after a freed address is reused (silent wrong results in rocBLAS, rocSOLVER, torch.linalg, MIOpen reductions) | Fixed | both | 4 | `patches/clr/clr-gfx8-tc-invalidate-10.2.patch` |
+| Replayed HIP graphs read stale data (CLR 10.2's batched replay bypasses the cache slot) | Fixed (gfx7/8 graphs replay through the classic executor) | 10.2 | 4 | same |
+| Device printf and assert() hang (hostcall's doorbell signal never changes) | Fixed (ockl.bc and comgr's embedded copy rebuilt) | both | 4 | `patches/device-libs/ockl-gfx8-signal-returning-atomics-10.2.patch` |
+| No-return atomics on fine-grained host memory store their operand instead (user kernels) | Open (hardware; use the returned value) | both | 4 | none |
+| Non-inlined device functions read implicit kernel arguments from address 0 | Fixed | both | 4 | `patches/llvm/0001-*` |
+| Flat (generic-pointer) accesses to LDS are dropped when M0 is not set (gfx8) | Fixed | both | 4 | `patches/llvm/0002-*` |
+| Dynamic LDS less aligned than CUDA code assumes | Fixed | both | 4 | `patches/llvm/0003-*` |
+| A saturating add/sub with a 32-bit literal loses its clamp and wraps (rocPRIM merge sort, rocSPARSE csrsort) | Fixed | both | 4 | `patches/llvm/0004-*` |
+| A non-inlined function that writes M0 returns without restoring it; the caller's LDS accesses are dropped (gfx6-8) | Fixed | 10.2 | 4 | `patches/llvm/0005-*` |
+| LLVM 24 vectorizes int8 code on gfx8 and doubles its registers (`torch._int_mm` 2x slower) | Faster | 10.2 | 4 | `patches/llvm/0006-*` |
+| LLVM 24's GCN scheduler keeps a schedule that spills (llama.cpp IQ4_XS prompts 46x slower) | Faster (upstream backport) | 10.2, all GPUs | 4 | `patches/llvm/0007-*` |
+| GCN scheduler picks the schedule with the lower peak when both spill (flash-attention tile kernels 1.9x slower) | Faster (opt-in, llama.cpp only) | 10.2, all GPUs | 4 | `patches/llvm/0008-*` |
+| SLP cost model credits 16-bit casts on gfx8 (Q2_K prompt kernel 2.7x slower) | Faster | 10.2 | 4 | `patches/llvm/0009-*` |
+| LLVM 24 stops forming mad24 for byte products on SDWA targets (Q4_K at 9-127 columns 9x slower, chat prompts 1.2-1.9x slower) | Faster | 10.2 | 4 | `patches/llvm/0010-*` |
+| Stock ROCm 10.2 rocBLAS, rocSOLVER and rocSPARSE carry no gfx803 code | Fixed (rebuilt for gfx803) | both | 4 | `patches/rocblas/`, `patches/rocsolver/`, `patches/rocsparse/` |
+| rocSOLVER `gecon` returns half the condition estimate for n >= 33 (32-lane WarpSize on gfx8) | Fixed | 10.2 | 4 | `patches/rocsolver/rocsolver-gfx8-wavesize-10.2.patch` |
+| Tensile assembly GEMMs with WorkGroupMapping > 1 return wrong results (register clash in the kernel writer) | Fixed | both (6.4.4: worked around) | 1 | `patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch` |
+| Attention gradients wrong (shim missed batched GEMMs) | Fixed | both | 1 | `patches/sgemm-shim-batched/` |
+| Shim GEMMs 20x slow at power-of-two sizes | Fixed | both | 1 | same |
+| Shim large GEMMs at 2.5-3 TFLOPS | Faster (3.8-4.8 TFLOPS, pipelined tiles) | both | 1 | same |
+| Shim fp32 interior tiles slow under LLVM 24 (m=64, large k: 15.5 ms instead of 2.2) | Faster | 10.2 | 1 | same |
+| rocBLAS fp32 and fp16 GEMMs 1.7-2.9x slower than the shim | Faster (the shim stays preloaded) | both | 1, 8 | same |
+| MIOpen 3.6 offers gfx803 no Winograd solver for 3x3 convolutions | Fixed (new solver, fp32 and fp16) | both | 2, 8 | `patches/miopen/winograd-f2x3-hip-gfx803-10.2.patch` |
+| BatchNorm training wrong when H*W is not a multiple of 4 | Fixed (all GPUs) | both | 2 | `patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.patch` |
+| Fused direct convolution reads past the weights for grouped convolutions | Fixed (all GPUs) | both | 2 | `patches/miopen/conv-direct-fwd-grouped-oob-10.2.patch` |
+| MIOpen's product reduction returns zeros | Fixed (all GPUs) | 10.2 | 2 | `patches/miopen/reduce-prod-wrong-identity-10.2.patch` |
+| MIOpenDriver reports correct batch-norm backward results as failed | Fixed (all GPUs) | 10.2 | 2 | `patches/miopen/miopendriver-bn-reference-epsilon-10.2.patch` |
+| fp16 3x3 convolutions slow (GEMM only) | Fixed (same solver, fp16) | both | 8 | same as the Winograd solver |
+| rocBLAS fp16 N/T GEMMs 15-25x slow | Fixed (shim fp16 route) | both | 8 | `patches/sgemm-shim-batched/` |
+| rocBLAS fp16 GEMMs in the other layouts slower than the fp32 shim at equal arithmetic | Fixed (fp16 operands on the shim's fast tiles) | both | 8 | same |
+| bf16 reported as supported (no bf16 hardware) | Checked: correct; convs 1.7x slower than fp16 | 6.4.4 measured | 8 | none needed |
+| PyTorch kernels that assume 32-lane warps on gfx8: layer_norm, top-k, kthvalue/median, index_put, embedding backward, sparse coalesce, softmax, block reductions | Fixed (device-side `C10_WARP_SIZE` 64 on gfx8) | both (6.4.4: per-site patches) | 5 | `patches/pytorch/gfx803-c10-warp-size-64-2.15.patch` |
+| PyTorch int8 matmul fails on every call (hipBLASLt has no gfx803 kernels) | Fixed | both | 5 | `patches/pytorch/gfx803-int8-gemm-rocblas-2.15.patch` |
+| torchvision's roi_align, roi_pool, deform_conv2d and nms had no GPU kernel | Fixed (built with its GPU sources) | both | 5 | `Dockerfile` (`FORCE_CUDA=1`) |
+| PyTorch extensions built during `docker build` target gfx906 | Fixed (`PYTORCH_ROCM_ARCH=gfx803`) | 10.2 | 5 | `Dockerfile` |
+| PyTorch built without torch.distributed breaks accelerate and training scripts | Worked around | both | 5 | `runtime/python/` |
+| A GPU-side assert resets the whole GPU instead of raising an error | Fixed (host setting: compute-wave save and restore on, the driver default) | both | 3 | host: `amdgpu.cwsr_enable` |
+| GPU resets: `ring sdma0 timeout` with SDMA copies on | Fixed in the image (trigger removed) | both | 3 | `ROC_CPU_WAIT_FOR_SIGNAL=1` in `Dockerfile-Ollama` |
+| Long unbroken compute beside a desktop session ends in a reset storm | Mitigated (no long single dispatches with a desktop up) | both | 3 | none |
+| amdgpu workers hang for good after a process with a large userptr buffer is killed during load | Open (generic kernel bug, not fixed here) | both | 3 | none |
+| VRAM exhaustion freezes the desktop | Mitigated (VRAM cap) | both | 7 | `training/gfx803-train.sh` |
+| No fused attention in PyTorch on gfx803 | ComfyUI node (inference; its GroupNorm and GEGLU are fp32 only) | both | 6 | `tools/ComfyUI-gfx803-attention/` |
+| llama.cpp prompt processing 10x slow (K-quant tiles spill) | Fixed | both | 9 | `patches/ollama/llama-cpp/100-*` |
+| llama.cpp long-context prompts slow | Fixed | both | 9 | `patches/ollama/llama-cpp/101-*` |
+| llama.cpp q8_0 generation slows with context | Fixed | both | 9 | `patches/ollama/llama-cpp/102-*` |
+| llama.cpp generation at head size 512 (Gemma 4) on a spilling kernel | Fixed | both | 9 | `patches/ollama/llama-cpp/144-*` |
+| llama.cpp prompt attention at head size 512 (Gemma 4) at 0.16 TFLOPS | Faster (fp32 GEMMs on the shim) | both | 9 | `patches/ollama/llama-cpp/145-*` |
+| llama.cpp K-quant generation below memory bandwidth | Fixed | both | 9 | `patches/ollama/llama-cpp/103-*` |
+| llama.cpp integer dot products built from byte unpacking | Faster (decode kernels) | both | 9 | `patches/ollama/llama-cpp/104-*`, `105-*` |
+| llama.cpp prompts on emulated int8 (mmq) | Faster (fp32 GEMMs on the shim) | both | 9 | `patches/ollama/llama-cpp/106-*` |
+| llama.cpp DeltaNet concat reads 32 KiB-strided | Fixed (all GPUs) | both | 9 | `patches/ollama/llama-cpp/107-*` |
+| A fully masked attention row comes out NaN in the gfx803 attention kernels | Fixed | both | 9 | guards in `patches/ollama/llama-cpp/102-*`, `129-*` to `131-*`, `136-*`, `145-*`, `153-*` |
+| MUL_MAT_ID reads the weights at expert -1 instead of skipping the slot | Fixed (all GPUs) | both | 9 | `patches/ollama/llama-cpp/141-*` |
+| MoE prompts: the GPU idles while each layer's experts cross PCIe | Faster (all GPUs; needs SDMA copies on gfx803) | both | 9 | `patches/ollama/llama-cpp-sched/154-*` |
+| MoE chat-length prompts copy the selected experts with nothing computing | Faster (all GPUs) | 10.2 | 9 | `patches/ollama/llama-cpp-sched/155-*` |
+| MoE generation: the CPU experts start only after the whole GPU split (device slot map) | Faster (all GPUs) | 10.2 | 9 | `patches/ollama/llama-cpp-sched/151-*` |
+| MoE list cache served only one-token batches; a drafter's 2-token verify ran every expert on the CPU | Faster | 10.2 | 9 | `patches/ollama/llama-cpp-sched/159-*` |
+| Multi-token decode (MTP / drafter verify) costs nearly two single-token passes without an int8 dot | Faster | 10.2 | 9 | `patches/ollama/llama-cpp/156-*`, `157-*`, `llama-cpp-sched/158-*` |
+| Qwen4-35B-A3B generation: BF16 hyper-connection mat-vecs, shared expert after the CPU experts, eight small dispatches | Faster | 10.2 | 9 | `patches/ollama/llama-cpp/160-*`, `162-*`, `llama-cpp-sched/161-*` |
+| MoE generation: the GPU idles during the CPU experts, the shared expert waits for them | Faster (all GPUs) | both | 9 | `patches/ollama/llama-cpp-sched/112-*` |
+| MoE generation: Gemma 4's dense MLP waits for the CPU experts | Faster (all GPUs) | both | 9 | `patches/ollama/llama-cpp-sched/146-*` |
+| MoE generation: ~1,425 GPU dispatches per token at ~4.3 us each | Faster (all GPUs) | both | 9 | `patches/ollama/llama-cpp/113-*`, `115-*`, `116-*` |
+| MoE prompts: the DeltaNet recurrence spends a wave per state column | Faster (all GPUs) | both | 9 | `patches/ollama/llama-cpp/117-*` |
+| MoE prompts: expert matmuls on emulated int8 (mmq) | Faster (grouped fp32 GEMM) | both | 9 | `patches/ollama/llama-cpp/118-*`, `148-*` |
+| A hot-expert list keeps calibrated experts on the card | Faster | both | 9 | `patches/ollama/llama-cpp-sched/140-*` |
+| Ollama rejects argument-less tools | Fixed (all GPUs) | both | 9 | `patches/ollama/ollama/tool-parameters-empty-schema.patch` |
+| llama.cpp reserves a vision projector's memory on the wrong device | Fixed (all GPUs) | both | 9 | `patches/ollama/llama-cpp-server/` |
+| Ollama's fit does not count a draft model's memory | Fixed | 10.2 | 9 | `patches/ollama/ollama/draft-fit-pad.patch` |
+| Ollama fills VRAM beside a desktop | Mitigated (margin from amdgpu's counter) | both | 9 | `start-ollama.sh` |
+| Gemma 4 KL divergence: two token streams give 0.011 and 0.030-0.035 | Checked: the model is ill-conditioned at its turn markers, no backend defect | both | 9 | none needed |
+| Fixed on the 6.4.4 stack only: MIOpen's binary Winograd kernels, MIGraphX, ONNX Runtime, the PyTorch 2.8 per-site warp patches, the rocPRIM symbol clash, the small-GEMM dispatch patch, the va-reuse-defer runtime, Gemma 4's scale placement (149, 150), patch 109 | see the list | 6.4.4 | 11 | `rocm-6.4.4` branch |
 
 ## Glossary
 
 | Term | Meaning here |
 | --- | --- |
-| Wavefront, warp | The group of GPU lanes that execute together. GCN hardware (gfx803 included) runs 64-lane wavefronts; PyTorch's `C10_WARP_SIZE` is 64 only for gfx9 and 32 for other AMD targets, which is the root of several findings in section 5. |
+| Wavefront, warp | The group of GPU lanes that execute together. GCN hardware (gfx803 included) runs 64-lane wavefronts; PyTorch's device-side `C10_WARP_SIZE` is 64 only for gfx9 upstream and 32 for other AMD targets, which is the root of the findings in section 5. |
 | LDS | Local data share: the per-workgroup scratch memory on a compute unit (64 KiB on gfx803). |
-| Tensile | rocBLAS's kernel generator. Its fp32 GEMM kernels return wrong results on gfx803. |
-| Shim | `LD_PRELOAD` library that replaces rocBLAS GEMM entry points with gfx803-correct kernels (`patches/sgemm-shim-batched/`). |
+| M0 | A scalar register that gfx6-gfx8 use as the upper bound of every LDS access; an access at or above it is dropped without a fault. |
+| SDWA | Sub-dword addressing: gfx8 and gfx9 instruction operands that select a byte or half-word of a register. |
+| Tensile | rocBLAS's kernel generator; its assembly kernels for gfx803 come from the r9nano logic. |
+| Shim | `LD_PRELOAD` library that replaces rocBLAS GEMM entry points with gfx803-tuned kernels (`patches/sgemm-shim-batched/`). |
 | MIOpen, Find | AMD's convolution library; Find benchmarks solvers for a shape and stores the winner in a find-db. |
-| Winograd | A convolution algorithm that trades multiplications for transforms; the binary (hand-written assembly) variants are what hang gfx803. |
+| Winograd | A convolution algorithm that trades multiplications for transforms. |
 | mmq, mmvq | llama.cpp's matmul kernels for prompts (quantized matrix times matrix) and for generation (matrix times a few vectors). |
 | dp4a | Integer dot-product instruction; gfx803 has none, so llama.cpp's int8 paths emulate it. |
 | KFD, BACO | The kernel's compute driver interface, and the GPU reset the driver falls back to when a queue cannot be preempted. |
 | SDMA | The GPU's DMA copy engines, which move data without occupying compute units. |
-| HSA runtime | `libhsa-runtime64`, ROCm's user-space runtime beneath HIP; the images run AMD's stock build (section 4). |
+| ROCR, CLR | `libhsa-runtime64`, ROCm's user-space HSA runtime (with libhsakmt, its kernel interface), and the HIP runtime above it (`libamdhip64`). The images build both from source (section 4). |
+| comgr | `libamd_comgr`, the code-object manager that hipRTC and MIOpen compile through at run time; it embeds its own copy of the compiler and the device libraries. |
+| kpack | ROCm 10's packaging of device code in archives beside the libraries, one per target; gfx803 has none. |
+| userptr | System memory that KFD maps for the GPU; the kernel's MMU notifier evicts the owning process's queues whenever one of its pages moves. |
 
-**Speed, start to finish** (RX 590 8 GB; the front page's table):
+**Speed, start to finish** (RX 590 8 GB).
+
+On the ROCm 6.4.4 stack, from the first correct setup to its final images:
 
 - **SD 1.5 image, 20 denoising steps at 512 px**, ComfyUI fp32,
   `--use-split-cross-attention`, classifier-free guidance, timed on a second
   run in the same process: 1758 ms per step on an image from just after the
   first shim speed fix (batched GEMMs covered, the coalesced 16x16 kernel,
-  binary Winograd disabled, convolutions on MIOpen's GEMM path), 644 ms now,
-  526 ms with the ComfyUI node (section 6): 35 s -> 12.9 s / 10.5 s.
+  binary Winograd disabled, convolutions on MIOpen's GEMM path), 644 ms at the
+  end, 526 ms with the ComfyUI node (section 6): 35 s -> 12.9 s / 10.5 s.
 - **SD 1.5 LoRA training step**, 512 px, 4 accumulated images: 12.1 s in the
   first setup with correct results (extended shim, binary Winograd disabled),
-  about 2.5 s now in fp16 mixed precision, `gfx803-train`'s default, and
+  about 2.5 s in fp16 mixed precision, `gfx803-train`'s default, and
   2.9 s in fp32 (section 8). The original stack ran about 8 s per step with
   wrong attention gradients, GPU hangs and corrupted latents.
 - **Ollama / llama.cpp**, Qwen3 8B Q4_K_M, q8_0 KV cache, flash attention,
@@ -165,15 +222,145 @@ run with wrong numbers, not a crash. "It runs" was never taken as evidence.
   against patches 100-107: prompt (512 tokens) 14.0 -> 222.8 tokens/s; a
   12,288-token prompt 11.4 -> 172.7 tokens/s (1074 s -> 71 s); generation
   (128 tokens, short context) 27.3 -> 30.5 tokens/s. Qwen2.5-Coder 7B Q4_K_M:
-  15.0 -> 230.5 and 29.7 -> 33.2. Generation 8k tokens deep: 20.9 -> 26.5
-  tokens/s (Qwen3 8B, before patch 104).
+  15.0 -> 230.5 and 29.7 -> 33.2.
 
-## 1. fp32 GEMM: the SGEMM shim and its gaps
+On the ROCm 10.2 stack, against the final 6.4.4 images
+([`BASELINE.md`](migration/BASELINE.md)):
 
-**Background.** rocBLAS's Tensile fp32 GEMM kernels return wrong results on
-gfx803 (Schaka's finding, see `docs/KERNEL_BUGS.md`). Schaka's fix is an
-`LD_PRELOAD` shim that replaces `rocblas_sgemm` and `rocblas_gemm_ex` with a
-plain, correct kernel.
+- **SD 1.5 UNet step** with the attention node: 342.3 ms against 343.1 ms
+  ([r1.md](migration/results/r1.md)). **LoRA training step**, SD 1.5, warm:
+  2.60 s against 2.60 s (R5 gate, [ROADMAP.md](migration/ROADMAP.md)).
+- **LLMs**, headless, Ollama with `start-ollama.sh` defaults (q8_0 KV cache,
+  expert lists), `start-qwen4.sh` for Qwen 4; tok/s; "short" = the six greedy
+  short answers, "2k" / "8k" = prompt read and generation after it
+  ([m2.md](migration/results/m2.md); 6.4.4 figures from BASELINE.md):
+
+| Model | short | 2k read | gen after 2k | 8k read | gen after 8k | 6.4.4: short / 2k read |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k | 32.53 | 460.9 | 35.72 | 412.5 | 34.88 | 31.32 / 450.6 |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 35.44 | 604.1 | 38.24 | 575.1 | 37.93 | 36.19 / 596.9 |
+| Qwen3.5-9B-Heretic-Q4_K_M, 32k | 32.72 | 271.9 | 32.31 | 263.4 | 31.89 | 31.41 / 263.7 |
+| same, MTP head (one draft token) | 43.34 | 252.8 | 39.16 | 246.0 | 45.66 | 31.89 / 254.6 |
+| Qwen4-35B-A3B-Uncensored-Q4_K_M, no drafter | 27.09 | 400.6 | 29.03 | 402.8 | 27.03 | (needs llama.cpp b12969 or newer) |
+| same, MTP (one draft token) | 31.54 | 364.1 | 32.20 | 365.3 | 30.13 | |
+
+The 6.4.4 rows ran through Ollama 0.35.1's own server and the 10.2 rows
+through Ollama 0.40.21's, so differences of a few percent are method.
+
+## 1. GEMM: rocBLAS, Tensile and the SGEMM shim
+
+**Background.** On the 6.4.4 stack rocBLAS's Tensile fp32 GEMM kernels
+returned wrong results on gfx803 (Schaka's finding, archived in
+[`KERNEL_BUGS-6.4.4.md`](history/KERNEL_BUGS-6.4.4.md)), and Schaka's fix was
+an `LD_PRELOAD` shim that replaces `rocblas_sgemm` and `rocblas_gemm_ex` with
+a plain, correct kernel. Two causes were found behind those wrong results:
+the stale per-CU caches of
+[section 4](#a-kernel-can-read-stale-data-from-its-cus-caches-across-dispatches),
+which every small rocBLAS kernel could hit, and a register clash in the
+assembly kernels with WorkGroupMapping > 1 (below). With both fixed, rocBLAS's
+own Tensile path returns the right products on every shape tried on 10.2
+(138 of 138 GEMM cases with the shim disabled, every forced solution of the
+sweeps below; [a4.md](migration/results/a4.md) sections 3-4). The shim stays
+preloaded in the images because it is faster (end of this section).
+
+### How a silent GEMM bug is found
+
+Schaka's method for the 6.4.4 GEMM bugs is the one to reuse for the next
+silent wrong answer in a BLAS library (full write-up with code in the
+[archive](history/KERNEL_BUGS-6.4.4.md#how-we-found-the-pervasive-gemm-bug)):
+
+1. **Minimal repro, no framework.** Call the library entry point directly
+   (`rocblas_gemm_ex`) with fixed operands and compare against a CPU product
+   computed in double. Debugging through PyTorch, MIOpen or ONNX Runtime adds
+   four layers of possible causes.
+2. **Enumerate every solution, not just the default pick.**
+   `rocblas_gemm_ex_get_solutions` (beta API) lists every solution index that
+   can solve a problem; run each one by index
+   (`rocblas_gemm_algo_solution_index`), many times each. A bug in one kernel
+   class shows as a pattern over the list.
+3. **Correlate the index with the kernel.** Map the failing indices to kernel
+   names (assembly or source, tile, WorkGroupMapping, GlobalSplitU) and look
+   for the parameter they share.
+4. **Rule out the obvious by experiment.** Shapes that are exact multiples of
+   every tile size (not a remainder bug), split-K forced to 1 (not
+   GlobalSplitU), fresh buffers against recycled ones (not stale memory), one
+   process per call.
+5. **Force the suspect solutions on many shapes, against the CPU in double.**
+   `tools/repros/rocblas_sweep.cpp` does that for fp32 NN shapes;
+   `tools/gate/blas/wgmsweep.cpp` and `tools/gate/blas/smallgemm.cpp` are the
+   10.2 versions for the WorkGroupMapping and small-shape cases. Refill the
+   buffers before every call and free and reallocate them between shapes, or
+   the stale-cache bug either hides or appears where it does not belong.
+
+The method found the WorkGroupMapping bug below; the same sweeps showed on
+10.2 that the small-shape failures had no cause beyond the stale caches.
+
+### Tensile assembly GEMMs with WorkGroupMapping > 1 return wrong results
+
+**Stack: both** (6.4.4: worked around; 10.2: fixed in the generator).
+
+*Symptom.* Tensile's assembly (KLA) GEMM kernels for gfx803 with
+WorkGroupMapping (WGM) > 1 return wrong results at every problem size, down to
+a single workgroup, with `rocblas_status_success`. The same solutions built
+from source (KLS) are right, and so are assembly kernels with WGM 1.
+
+*Cause.* A register clash in Tensile's kernel writer, not the WGM
+arithmetic. The WGM block (`graWorkGroup`) divides the workgroup ids with
+`sMagicDiv`, whose 64-bit multiply uses `s_mul_hi_u32` where the ISA has it
+(gfx9 and newer). gfx803, the one ISA of the assembly writer without it, falls
+back to `v_mul_hi_u32` / `v_mul_lo_u32` / `v_readfirstlane_b32` on two VGPRs
+it checks out of the VGPR pool and back in. The "init code optimization"
+(`isInitCodeOptLW`) moves the global-read tile assignment and the local-write
+address code ahead of `graWorkGroup` in the emitted kernel, while the writer
+still generates `graWorkGroup` first, so the tile assignment is handed the
+same pool VGPRs the WGM block has just returned, and in the emitted order the
+WGM block runs between the code that sets them and the code that reads them.
+In `Cijk_Ailk_Bljk_SB_MT64x64x16_..._WGM8` the row of A each thread loads
+(`groA0I`, in `v4`) receives the magic number, so every thread loads A from
+the same wrong row and K offset. The emitted WGM instructions themselves map
+workgroups to tiles one to one on gfx8. In gfx803's assembly logic (rocBLAS
+`asm_full/r9nano`) 74 of 219 assembly solutions have WGM > 1 (fp32: 53 WGM 8
+and 13 WGM 4; fp64: all 8, WGM 8).
+
+*Fix.* [`tensile-gfx803-wgm-vgpr-clobber-10.2.patch`](../patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch)
+turns the init-code optimization off when `graWorkGroup` emits the WGM block
+on an ISA without `s_mul_hi_u32`, as the writer already does where
+`graWorkGroup`'s registers are needed before that code. Kernels with WGM 1,
+and every kernel for other GPUs, are generated as before. The 6.4.4 stack
+rewrote every solution's WGM to 1 in the logic files instead
+([`wgm-miscompute.sh`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/rocblas/wgm-miscompute.sh)
+on the `rocm-6.4.4` branch). That rewrite also reaches the source-kernel logic
+and costs speed: on 10.2 it made the default fp64 NT/TT GEMMs at 2048 2.0x
+and 2.6x slower and fp32 TT 18% slower (raw timing log not published), while
+the fixed WGM 8 kernels run as fast as WGM 1 (0.98-1.10x the time, patch
+header).
+
+*Evidence.* Every WGM > 1 assembly solution rocBLAS can run (the 53 fp32 WGM 8
+ones in `tools/gate/blas/wgm-solutions-gfx803.txt`), forced by index with
+`tools/gate/blas/wgmsweep.cpp` on 17 shapes from 1x1x1 to 1024^3 and
+768x768x3072, all four transposes, 3 calls each, against a CPU reference in
+double (the GlobalSplitU > 1 ones with atomics allowed): stock generator 823
+of 824 shape/solution pairs wrong, this patch 0 of 824.
+`tools/repros/rocblas_sweep.cpp` (21 fp32 NN shapes): 0 of 235 wrong (stock
+95, exactly the five WGM 8 assembly solutions on every shape they apply to).
+The images built with the patch repeat 0 of 824
+([r4.md](migration/results/r4.md), R5 row of
+[ROADMAP.md](migration/ROADMAP.md)).
+
+*Status.* Fixed. 21 of the 74 WGM > 1 solutions (13 fp32 WGM 4 and all 8
+fp64) have empty size tables, so rocBLAS never selects them and they were
+never run.
+
+### The shim
+
+**Stack: both.** The source is
+[`patches/sgemm-shim-batched/`](../patches/sgemm-shim-batched/); the four
+hooked prototypes are unchanged in ROCm 10.2's headers and the shim builds
+against them unmodified. On 10.2 it is checked against the CPU on 46 shapes x
+three entry-point families (138 of 138 right, every call taken by the shim),
+and bit for bit against the 6.4.4 shim's outputs ([a4.md](migration/results/a4.md)
+section 3, [r1.md](migration/results/r1.md)). The findings below were made and
+measured on the 6.4.4 stack.
 
 **Gap: strided-batched GEMMs.** PyTorch's `bmm`/`baddbmm`, which attention uses,
 call `rocblas_sgemm_strided_batched` and `rocblas_gemm_strided_batched_ex`.
@@ -231,91 +418,217 @@ rows by 16 floats takes them to 3.6-4.1. llama.cpp's prompt path does that
 
 fp16 is covered too; see section 8.
 
-## 2. MIOpen's binary Winograd kernels: memory corruption and GPU hangs
+**Interior tiles under LLVM 24.** **Stack: 10.2.** The fp32 NN kernel of the
+32x32 tile (`gfx803_sgemm_p2_fast_kernel`) ran 44-93% slower when built with
+LLVM 24: MIOpen's forward GEMM at 8x8 (m=64, n=1280, k=11520 or 23040) took
+1.67 against 1.16 ms and 5.06 against 2.62 ms, with the same source and 36
+instead of 34 VGPRs ([a5.md](migration/results/a5.md) section 6). Interior K
+slices of the tile now load A and B without bounds checks, back to back, and
+only edge tiles keep the guarded loads: m=64 n=1280 k=23040 15.3-15.8 ->
+2.15-2.17 ms, outputs bit-identical on the 46 `shim_equal` shapes and the 138
+gate cases ([r1.md](migration/results/r1.md) section 1). Why that shape ran
+bimodally slow before is not explained.
 
-**Symptoms.** Two, which turned out to share a cause:
+**Speed against rocBLAS on 10.2.** `tools/gate/blas/gemm.py speed`, the five
+`blas4` shapes as `torch.mm(x, w.t())` (rocBLAS TN), median of 20 calls
+([a4.md](migration/results/a4.md) section 8):
 
-- *Corruption.* Some cached SD 1.5 latents were garbage (standard deviation
-  from 80 up to 6.6 million, against a healthy 4.5), and training on them gave
-  a loss of 0.6-1.2. Encoding the same images again corrupted a different
-  subset; on the CPU, none.
-- *Hangs.* Under sustained training load the GPU stalled: 100% busy while power
-  fell from about 170 W to 95 W, one dispatch in flight that never completed,
-  then a driver timeout and reset that often failed to recover the display.
+| M,N,K | 6.4.4 shim fp32 / fp16 TFLOPS | 10.2 shim fp32 / fp16 | 10.2 rocBLAS alone fp32 / fp16 |
+| --- | --- | --- | --- |
+| 2560,8192,320 | 4.29 / 5.20 | 4.72 / 5.99 | 1.72 / 3.23 |
+| 5120,2048,640 | 4.24 / 5.36 | 4.25 / 5.91 | 1.73 / 2.95 |
+| 640,2048,2560 | 3.57 / 4.76 | 3.83 / 4.96 | 1.31 / 2.90 |
+| 1280,512,5120 | 3.19 / 3.71 | 3.23 / 3.93 | 1.27 / 1.69 |
+| 10240,512,1280 | 4.08 / 4.88 | 4.09 / 6.01 | 1.73 / 2.79 |
 
-**Cause.** MIOpen's two binary Winograd solvers, `ConvBinWinogradRxS` and
-`ConvBinWinograd3x3U`, are its first choice for nearly every fp32 3x3
-convolution on gfx803. Both run hand-written GCN assembly with a persistent
-launch (one 512-thread workgroup per CU, all 64 KiB of LDS each, raised wave
-priority).
+Without the shim rocBLAS's fp32 TN is 2.4-2.9x slower and fp16 1.7-2.3x
+slower, so the images preload it.
 
-- Every decoded hang (see the tools at the end) had `ConvBinWinogradRxS` as the
-  stuck dispatch, with identical code bytes across captures, while the shader
-  clock jumped to its top state and power fell: the waves were waiting, not
-  executing.
-- In the corruption, memory last written by the Winograd kernel *reverts to
-  that kernel's data* after later kernels overwrite it. In the VAE encoder, when
-  PyTorch's caching allocator reused the encoder output's block for the log-
-  variance, every wrong element equaled the old encoder value at the same
-  address (333 of 333, 335 of 335, 328 of 328 in three runs); keeping the
-  encoder output alive made everything correct. The errors come in runs of 4
-  floats, one 16-byte store.
-- `MIOPEN_DEBUG_CONV_WINOGRAD=0` removes both: 0 of 10 corrupt encodes, and a
-  45-minute full-load stress run that had crashed 5 times out of 5 ran clean.
-  Disabling only `ConvBinWinogradRxS` is not enough (7 of 10 still corrupt),
-  because MIOpen falls back to `ConvBinWinograd3x3U` from the same family.
+**The small-GEMM dispatch patch is not needed.** **Stack: 10.2** (the 6.4.4
+stack carries it; [section 11](#11-fixed-on-the-rocm-644-stack-only)).
+`tools/gate/blas/smallgemm.cpp` forces every rocBLAS solution for fp32
+strided-batched GEMMs (NN at m, n, k = 1..16 and NT/TN/TT at 1..8, batch 4),
+with buffers freed and allocated again per shape and refilled before every
+call, against exact integer products: 0 wrong of 159,928 calls with the cache
+fix, 151,573 wrong with `CLR_GFX8_TC_INVALIDATE=0`
+([a4.md](migration/results/a4.md) section 4). The small shapes that patch
+steered away from the assembly kernels are exact once the caches are
+maintained.
 
-What it is not: not a copy race (still wrong after a full synchronize, and wrong
-when read by a GPU kernel), not the shim, not the patched runtime, not kernel
-ordering (same with `AMD_SERIALIZE_KERNEL=3`). Bounding the kernel's output
-buffer descriptor to the real size, and marking its stores `glc`, changed
-nothing; every MIOpen gfx8 assembly kernel uses the same descriptor format, so
-the persistent launch is what sets these two apart. The kernel-level root cause
-is unknown.
+## 2. MIOpen
 
-**Fix.** [`winograd-bin-gfx803-disable.patch`](../patches/miopen/winograd-bin-gfx803-disable.patch)
-makes both solvers not applicable on gfx803, so MIOpen uses its GEMM solvers
-(which run on the shim). That alone cost speed: with Winograd off every 3x3
-convolution is a GEMM.
+The images build MIOpen 3.6.2 (rocm-libraries 8faffed0, `projects/miopen`)
+from source with five patches (`patches/miopen/`, built by
+`build-miopen-10.2.sh`; hipBLASLt, hipconv, Composable Kernel and MLIR off).
+The stock library runs on gfx803, because MIOpen compiles nearly all of its
+kernels at run time from embedded HIP source through hipRTC and comgr, but it
+carries no gfx803 code, find-db or kernel database, and the run-time compiles
+go through comgr's embedded copy of the compiler, so the rebuilt comgr of
+section 4 is what makes MIOpen's kernels correct on this card
+([a5.md](migration/results/a5.md) sections 1, 5).
 
-[`winograd-f2x3-hip-gfx803.patch`](../patches/miopen/winograd-f2x3-hip-gfx803.patch)
-adds `ConvHipWinogradF2x3`: F(2x2,3x3) for 3x3 stride-1 pad-1 fp32
-convolutions, forward and backward-data, as three small HIP transform kernels
-around one strided-batched GEMM. MIOpen's Find picks it where it is faster
-(about 2x on most SD 1.5 UNet convolutions; GEMM stays for the smallest). It is
-correct on 17 of 17 shapes in both directions, has lower rounding error than
-the GEMM path, and cut training from 4.75 to 4.05 s/step. Weight gradients are
-not implemented: LoRA training freezes convolution weights and never needs
-them. After installing a build with it, delete MIOpen's user find-db
+### No Winograd solver for 3x3 convolutions
+
+**Stack: both.**
+
+*Symptom.* Every 3x3 convolution runs on MIOpen's GEMM solvers
+(`GemmFwdRest`, `GemmBwdRest`: an im2col copy that expands the input nine
+times, then one large GEMM). With Winograd off, fp32 forward convolutions over
+the 17 `conv_check16` shapes take 44.2 ms against 29.5 ms with the solver
+below, and fp16 forward 35.6 against 19.4 ms ([a5.md](migration/results/a5.md)
+section 6).
+
+*Cause.* MIOpen 3.6 offers gfx803 no Winograd solver: the binary solvers
+(`ConvBinWinograd3x3U`, `ConvBinWinogradRxS`) list gfx900, gfx906 and gfx908
+only and their gfx8 kernel sources are gone, and the multi-pass and Fury/Rage
+solvers are gfx9 and newer. Forced, the binary solvers report not applicable
+on every shape. On the 6.4.4 stack the binary solvers were applicable to
+gfx803 and corrupted memory and hung the GPU; that finding and its fix
+(disabling them) are in [section 11](#11-fixed-on-the-rocm-644-stack-only).
+
+*Fix.* [`winograd-f2x3-hip-gfx803-10.2.patch`](../patches/miopen/winograd-f2x3-hip-gfx803-10.2.patch)
+adds `ConvHipWinogradF2x3`: F(2x2,3x3) for 3x3 stride-1 pad-1 fp32 and fp16
+convolutions, forward and backward data, as three small HIP transform kernels
+around one strided-batched GEMM (filter transform into U[16][K][C], input
+transform into V[16][C][P], 16 GEMMs, output transform). The GEMM runs on the
+SGEMM shim in fp32 and fp16. The solver is in the Winograd list, so Find
+measures it against the GEMM solvers and keeps the faster one per shape; the
+registration goes after the last solver, so existing solver ids do not move.
+For fp16 the workspace is fp16 and the transforms compute in fp32. Weight
+gradients are not implemented: LoRA training freezes convolution weights.
+After installing a build with it, delete MIOpen's user find-db
 (`*.ufdb.txt`) once, or old records keep the GEMM choice.
 
-**Check.** Encode a few images with the SD 1.5 VAE on GPU and CPU and compare
-`latent_dist.std`, not only the mean: the corruption showed only in the std.
+*Evidence.* MIOpenDriver with the CPU reference (`-V 1`), the solver forced,
+forward and input gradient: 34 of 34 in fp32 (error 2.2e-8 to 2.5e-7) and in
+fp16 (1.3e-4 to 3.9e-4); `conv_check16` shapes through Find 51 of 51 in each
+type ([a5.md](migration/results/a5.md)). On 6.4.4 it was correct on 17 of 17
+shapes in both directions, had lower rounding error than the GEMM path, and
+cut SD 1.5 training from 4.75 to 4.05 s/step. Sums over the 17 shapes, ms:
 
-**BatchNorm training at H*W not a multiple of 4.** MIOpen's spatial
-BatchNorm (variant 1, NCHW: H*W above 1024 for backward, 4096 or more for
-forward training) reads its input four elements at a time across N*H*W.
-When H*W is not a multiple of 4 those reads cross from one channel plane
-into the next, so the statistics and gradients include elements of the
-wrong channel and miss the first elements of each plane. At 33x33 and
-65x65 the weight and bias gradients were off by 1.3e-2 to 1.4e-1 (fp32,
-against a float64 reference); forward training at 65x65 and 129x129 was
-off by up to 4e-3. `MIOpenDriver bnorm ... -V 1` shows the error yet
-reports "verification passed", because its tolerance is loose. The bug is
-in the kernels' index arithmetic, not gfx803-specific, and is unchanged on
-upstream's `release/rocm-rel-7.1` and `release/rocm-rel-7.2`; `develop` has
-fixed the backward kernel only.
-[`bn-spatial-variant1-unaligned-hw.patch`](../patches/miopen/bn-spatial-variant1-unaligned-hw.patch)
-uses scalar reads for those shapes; aligned shapes and NHWC compile to the
-same code as before. It also corrects the vector remainder of the backward
-kernel for recomputed statistics (`MIOpenDriver -s 0`; PyTorch always passes
-saved statistics and never reaches it), which indexed four-element loads at
-one-element stride. After it the GPU matches the reference at every tested
-shape, at the same speed, with saved and with recomputed statistics.
+| | 6.4.4 | 10.2 | 10.2 without F2x3 |
+| --- | --- | --- | --- |
+| fp32 forward | 27.05 | 29.51 | 44.22 |
+| fp32 input gradient | 22.92 | 23.37 | 36.82 |
+| fp16 forward | 19.05 | 19.35 | 35.56 |
+| fp16 input gradient | 18.32 | 18.48 | 30.84 |
 
-## 3. Host crashes under load, and what was ruled out
+The fp32 forward gap was the shim's 8x8 GEMM under LLVM 24
+([section 1](#1-gemm-rocblas-tensile-and-the-sgemm-shim)); after the shim fix
+the R1 gate reads the fp32 forward total at 28.7 ms ([r1.md](migration/results/r1.md)).
+Weight gradients run `GemmWrwUniversal` on both stacks at equal per-kernel
+times in fp32 and 3-14% faster in fp16 on 10.2; MIOpen 3.6 removed
+`ConvOclBwdWrW2` and `ConvOclBwdWrW1x1`, which 6.4.4's Find never picked for
+these shapes. `MIOPEN_DEBUG_CONV_HIP_WINOGRAD_F2X3=0` gives the GEMM-only path
+for comparisons.
 
-Before the Winograd cause was found, the machine also crashed outright under
+*Status.* Fixed (new solver).
+
+### Batch-norm training wrong when H*W is not a multiple of 4
+
+**Stack: both. all GPUs.**
+
+*Symptom.* MIOpen's spatial batch norm, variant 1 (NCHW, H*W above 1024 and
+N*H*W below 32M: one workgroup per channel looping over N*H*W), gives wrong
+statistics and outputs when H*W is not a multiple of 4. On 10.2 forward
+training at H*W >= 4096 is off by 5.6e-4 to 1.2e-3 in the output and up to
+2.2e-2 in the mean, and backward with recomputed statistics by up to 0.25 in
+dx and 0.30 in dscale. On 6.4.4 the weight and bias gradients at 33x33 and
+65x65 were off by 1.3e-2 to 1.4e-1, and forward training at 65x65 and 129x129
+by up to 4e-3.
+
+*Cause.* Index arithmetic in architecture-independent kernel source. Forward
+training (`MIOpenBatchNormFwdTrainSpatial.cpp`) reads four elements at a time
+for H*W >= 4096, lane l starting at 4*l, so the last read of a plane runs into
+the next channel's plane. Backward without saved statistics
+(`MIOpenBatchNormBwdSpatial.cpp`, `MIO_BN_USESAVED == 0`, H*W >= 4096) already
+reads one element per lane when H*W is not a multiple of 4, but each lane
+still starts at 4*l: elements at positions that are not a multiple of 4 are
+never read and others are read several times. MIOpen 3.6 fixed the 6.4.4
+backward defects and kept these two. PyTorch passes saved statistics and does
+not reach the second; direct MIOpen callers that pass none do.
+
+*Fix.* [`bn-spatial-variant1-unaligned-hw-10.2.patch`](../patches/miopen/bn-spatial-variant1-unaligned-hw-10.2.patch)
+takes the four-wide forward branch only when `hw % 4 == 0` and starts each
+backward lane at `lid * read_size`, as the dscale/dbias loop of the same
+kernel does. Aligned shapes and NHWC compile to the same code as before.
+
+*Evidence* ([a5.md](migration/results/a5.md) sections 3.5, 4):
+`tools/gate/miopen/bn_fwd_train.cpp` (11 shapes against float64) 6 wrong
+without, 11 of 11 with (at most 3.7e-7); `bn_bwd_sweep` (45 shapes, saved and
+recomputed) 3 wrong without, 90 of 90 with; `tools/gate/miopen/bn_drv.sh`
+(30 MIOpenDriver commands) 5 fail without, 30 of 30 with.
+
+*Status.* Fixed.
+
+### MIOpenDriver reports correct batch-norm backward results as failed
+
+**Stack: 10.2. all GPUs.** MIOpenDriver's host reference for batch-norm
+backward without saved statistics (`batchNormSpatialHostBwdTrain` and
+`batchNormPerActHostBwdTrain` in `test/fusionHost.hpp`) computes the inverse
+variance as 1/sqrt(variance), while the GPU computes 1/sqrt(variance +
+epsilon) with the driver's epsilon of 1e-3. Every `-s 0` run differs by about
+epsilon/2 relative on any GPU (dx and dscale 4.6e-4 to 7.8e-4 against a
+tolerance of 1e-4) and reports "verification FAILED" for a correct result.
+[`miopendriver-bn-reference-epsilon-10.2.patch`](../patches/miopen/miopendriver-bn-reference-epsilon-10.2.patch)
+adds epsilon in the reference: 30 of 30 commands pass, with `-s 0` errors of
+1e-8 to 1.4e-7 ([a5.md](migration/results/a5.md) section 3.6). The 6.4.4
+driver passed these commands with errors of about 2e-3 under a looser
+tolerance. Fixed; it changes the test tool, not the library.
+
+### The product reduction returns zeros
+
+**Stack: 10.2. all GPUs.** `miopenReduceCalculationForward` with
+`MIOPEN_REDUCE_CALCULATION_PROD` returns all zeros for every input.
+`src/kernels/MIOpenReduceCalculation.cpp` implements Sum and Prod with one
+kernel template, and both kernels (`CalculationFwdContiguous`,
+`CalculationParallelFwdContiguous`) seed the accumulator with 0, so a product
+never leaves 0. The kernels are the same in MIOpen 3.4 (ROCm 6.4.4), where the
+bug went unseen: the correctness suite's `cos_sim` returned 1 when either
+vector was all zeros, so an all-zero result counted as a match. The suite now
+returns 1 only when both are zero.
+[`reduce-prod-wrong-identity-10.2.patch`](../patches/miopen/reduce-prod-wrong-identity-10.2.patch)
+seeds the accumulator with the op's identity, 1 for Prod: `reduce_sweep`
+(Sum and Prod, reduced length 1 to 1000, against float64) all 8 Prod cases 0
+without, 16 of 16 right with. Fixed.
+
+### Grouped convolutions read past the weights in the fused direct solver
+
+**Stack: both. all GPUs.**
+
+*Symptom.* A grouped or depthwise convolution run through a fusion plan
+(convolution with bias, batch norm or an activation) reads up to G times past
+the end of the weights buffer: a GPU page fault when the read leaves the
+allocation, a wrong result when it does not. On 6.4.4 a depthwise 3x3
+convolution with 240 groups faulted on the first execute (ONNX Runtime's
+`ConvActivationFusion`); Schaka's investigation of it is in the
+[archive](history/KERNEL_BUGS-6.4.4.md#miopen-convactivationfusion-investigation).
+
+*Cause.* `fusion::ConvHipDirectFwdFused` (`conv_hip_dir2Dfwd_fused.cpp`) runs
+`MIOpenConvUniBatchNormActiv`, which indexes the weights as if every filter
+spanned all input channels, while its applicability check delegates to
+`ConvHipDirectFwd`, which accepts grouped convolutions. The plain kernel
+handles groups. `ConvHipDirectFwd` is applicable on gfx8, gfx90x and gfx103x
+only, so the fused path reaches these GPUs. On 6.4.4 the same kernel was
+OpenCL C under `ConvOclDirectFwdFused`.
+
+*Fix.* [`conv-direct-fwd-grouped-oob-10.2.patch`](../patches/miopen/conv-direct-fwd-grouped-oob-10.2.patch)
+makes `ConvHipDirectFwdFused::IsApplicable` reject a group count other than
+1; the fusion plan then fails to compile, the caller runs the operations
+separately, and grouped convolutions on their own keep `ConvHipDirectFwd`.
+`tools/gate/miopen/fusion_grouped.cpp` (convolution + bias + ReLU through a
+fusion plan against a float64 host reference, the weights followed by NaN so
+an out-of-bounds read shows as NaN): without the patch the 4 grouped shapes
+(depthwise 240 groups, 2, 4 and 8 groups, 3x3 and 5x5) return NaN; with it
+they are not fused, and the 3 plain shapes are fused and right (error at most
+5.6e-7) ([a5.md](migration/results/a5.md)). Fixed.
+
+## 3. Host crashes, GPU resets and host caveats
+
+### Host crashes under training load (6.4.4)
+
+**Stack: 6.4.4.** Before the Winograd cause of
+[section 11](#miopens-binary-winograd-kernels-memory-corruption-and-gpu-hangs) was found, the machine also crashed outright under
 the same load: an instant black screen with GPU power still normal and no
 kernel message, once ending in a data-fabric sync flood (the next boot logged
 "an uncorrected error caused a data fabric sync flood event" with fatal machine
@@ -335,6 +648,13 @@ made the failure rarer; disabling the binary Winograd kernels is what removed
 it, at full clocks and power.
 
 ### GPU resets from the SDMA engine (`ring sdma0 timeout`)
+
+**Stack: both.** The deadlock below was traced and its fix measured on the
+6.4.4 stack. ROCm 10.2's runtime has no SDMA copy engine for gfx8 until the
+images' ROCR patch restores one ([section 4](#rocr-102-has-no-sdma-copy-engine-for-gfx78));
+with it the Ollama image again runs copies on user SDMA queues
+(`HSA_ENABLE_SDMA=1`) and keeps `ROC_CPU_WAIT_FOR_SIGNAL=1`, which removes the
+trigger described here. The reproduction below has not been run on 10.2.
 
 With `HSA_ENABLE_SDMA=1`, which runs ROCm's copies on user SDMA queues,
 loading a model in Ollama can deadlock SDMA engine 0. Ten seconds later the
@@ -467,6 +787,8 @@ clean.
 
 ### A device-side trap resets the GPU when compute-wave save and restore is off
 
+**Stack: both** (a host setting; measured on 6.4.4).
+
 A kernel that executes a trap should end only its own process: a failed
 `CUDA_KERNEL_ASSERT` in PyTorch (which ROCm builds as `abort()`) or a
 `__builtin_trap()` makes the HIP runtime report `HSA_STATUS_ERROR_EXCEPTION`
@@ -504,37 +826,210 @@ and reboot. To check, run a HIP kernel in which one lane calls
 `__builtin_trap()`. The process should report `HSA_STATUS_ERROR_EXCEPTION`,
 and `journalctl -k` should show no `qcm fence` line after the trap.
 
-## 4. The HSA runtime: AMD's stock build
+### Long unbroken compute beside a desktop session ends in a reset storm
 
-The images run AMD's stock `libhsa-runtime64` (`.so.1.15.60404`) from the ROCm
-base image. Schaka's gfx803 tree patches it with a "va-reuse-defer" change
-to how freed GPU virtual addresses are reused
-(`patches/rocr/va-reuse-defer.patch` in git history up to commit `0e67b7d`;
-investigation in `KERNEL_BUGS.md`), written for MIOpen's CK reduction kernels
-reading stale data when a freed address is reused at once (ONNX Runtime's
-`ReduceSum` test). The images do not build it, for two reasons.
+**Stack: both. Mitigated.** When this card also drives the display, a compute
+job that keeps it busy without a break for tens of seconds can starve the
+desktop's own GPU work: the compositor's or a client's ring times out
+(`ring gfx timeout` or `ring comp timeout`), the driver resets the card, and
+the desktop then times out and resets it again every ten seconds or so until
+the session ends. Two such storms were seen on the 10.2 stack, each with a
+desktop session up: 204 back-to-back fp64 DGEMM calls at 4096^3 (about 68 s
+of unbroken GPU work), and a single `test-backend-ops perf` attention case
+whose one dispatch ran about two minutes. Headless, the same fp64 DGEMM ran 1,
+5 and 50 calls clean (341 ms per call, results exact to 8.7e-13), so the
+kernels are not at fault; starvation of the desktop is the best reading, not
+proven. Ending the session while a reset was in progress once left the
+amdgpu reset worker deadlocked, and only a reboot recovered the card. Keep
+long GPU runs, and anything whose single dispatch takes more than a few
+seconds, to a machine without a desktop session on that card. (Raw logs not
+published.)
 
-It page-faults on this card ("Page not present", writes from the texture
-cache) in workloads that free and reallocate GPU memory in particular
-patterns: a synthetic GEGLU op test (`gfx803_unet_check.py --only GEGLU`), and
-wide GEMMs followed by a 4.9M-element transposed copy, every run, where the
-stock runtime passes. Ollama's llama-server crashed on the same faults
-mid-prompt (a 17k-token Qwen Code request on Qwen3.5 9B: ten
-`VM fault ... write from 'TC*'` lines, then an interrupt ring overflow), and a
-storm of such faults in several processes overflowed the interrupt ring and
-froze the desktop until a reboot. The GEGLU test still faults with the CLR fix
-below in place, so the faults are the patch's own. ComfyUI faulted twice on
-the second generation after a model reload while it ran the patched runtime,
-which fits the same pattern but is not proven.
+### amdgpu workers hang after a process with a large userptr buffer is killed
 
-And the bug it was written for is the stale vector L1 described next: with
-CLR's cache invalidate, the MIOpen reduce programs pass on the stock runtime.
+**Stack: both. Open, generic, not fixed here.** Killing a llama.cpp server
+while it loads a MoE model into a large pinned host buffer (a userptr
+allocation of many GB) left three amdgpu kernel workers in uninterruptible
+sleep for good (`restore_userptr_worker` and the page-table fence work), the
+dead process's 1.5 GB of VRAM still allocated, and a load average floor of
+about 3; only a reboot cleared it. The restore path that revalidates userptr
+buffers after an MMU-notifier eviction updates the page tables of a VM whose
+process is being torn down; the kernel's `amdgpu_vm_ready` entity check
+guards the unmap path but not this one, in 6.18.57 and on upstream master
+(source reading). It is a kernel bug, not gfx803-specific, and nothing in this
+repository changes it. Avoid killing a server during a model load; stop it
+after the load finishes. (Raw logs not published.)
 
-Profilers work on the stock runtime: `rocprof --hip-trace --stats`,
-`rocprofv3 --kernel-trace --stats` and `torch.profiler` record kernels, with
-or without the SGEMM shim preloaded.
+## 4. The runtime, the compiler and the math libraries
+
+The images build their own runtime (ROCR with libhsakmt, CLR), compiler (LLVM
+24 with comgr and the device libraries) and the gfx803 builds of rocBLAS,
+rocSOLVER and rocSPARSE. `docs/STACK.md` describes the stages; this section
+describes the bugs that made each rebuild necessary.
+
+### ROCR 10.2 does not accept gfx803 as a GPU
+
+**Stack: 10.2. Fixed** by three patches to ROCR-Runtime (rocm-systems tag
+therock-10.2, commit 43fa692e), applied in order by `patches/rocr/build-rocr.sh`
+([a1.md](migration/results/a1.md)).
+
+1. *Doorbell type.* KFD reports doorbell type 1 for Carrizo, Fiji, Polaris and
+   Vegam (0 for Kaveri, Hawaii and Tonga, 2 for Vega and newer). The 10.2
+   `GpuAgent` accepts only type 2, so the stock runtime prints
+   `ROCm/HSA: Skipping unsupported GPU: Polaris10 (node 1). The GPU node uses
+   unsupported doorbell type 1 (only type 2 is currently supported).`,
+   `rocminfo` lists only the CPU and every HIP program sees zero devices.
+   Accepting the type is not enough: a legacy CP takes a 32-bit doorbell value
+   as its new write pointer and reloads it from
+   `max_legacy_doorbell_dispatch_id_plus_1` after preemption, which the device
+   library's own doorbell code updates under `legacy_doorbell_lock`; legacy
+   doorbells are 4 bytes wide and packed 4 bytes apart, and 10.2's 8-byte store
+   also rings the neighbouring queue.
+   [`rocr-gfx8-legacy-doorbell-10.2.patch`](../patches/rocr/rocr-gfx8-legacy-doorbell-10.2.patch)
+   accepts types 0 and 1 and rings them with that protocol on the host side.
+   Only type 1 has run.
+2. *Double-mapped ring.* A gfx7/8 CP masks its pointers to the ring size, so
+   KFD gives it a ring of twice the size whose upper half maps the same pages,
+   and requires the ring's mapping to be exactly half the queue size. ROCR 10.2
+   no longer allocates it that way (`AllocateDoubleMap` is deprecated and never
+   reaches KFD), so only a one-page ring passes KFD's check: every
+   `hsa_queue_create` above 64 packets fails with
+   `HSA_STATUS_ERROR_OUT_OF_RESOURCES`.
+   [`rocr-gfx8-double-mapped-aql-ring-10.2.patch`](../patches/rocr/rocr-gfx8-double-mapped-aql-ring-10.2.patch)
+   allocates gfx7/8 rings double-mapped again (`AllocateDoubleMap`, which
+   sets libhsakmt's `AQLQueueMemory`) and gives KFD the doubled size: every
+   size from 64 to 131,072 packets is created, and rings of 64, 128 and 1,024
+   packets filled exactly to capacity complete.
+3. *Image support.* With the first two, the card is an HSA agent but HIP
+   reports no device (`populateOCLDeviceConstants failed for HSA device
+   gfx803`). ROCR advertises `HSA_EXTENSION_IMAGES` for every GPU, CLR then
+   reads the image limits, and every query fails because the image library's
+   address library lost its SI/CI/VI code (only gfx9-gfx12 remain), so the
+   image manager for a gfx8 agent cannot be built.
+   [`rocr-gfx8-no-image-support-10.2.patch`](../patches/rocr/rocr-gfx8-no-image-support-10.2.patch)
+   makes gfx7/8 agents report no image support and lets the image runtime keep
+   serving other GPUs when one agent has no manager. Porting the old address
+   library back was not done: no workload of these images uses HIP images.
+   **Consequence:** on gfx803, `hipMallocArray`, `hipCreateTextureObject` and
+   the other image and texture calls return 801 (`hipErrorNotSupported`), and
+   the texture size limits read 0.
+
+*Evidence.* `tools/gate/bringup/gate.sh`, two rounds, each step in a fresh
+container, kernel log clean after every step: `rocminfo` lists gfx803 as a
+`KERNEL_DISPATCH` agent; vector adds through HSA alone and through HIP are
+right in every element for one dispatch over 16M elements and for 100 and
+10,000 dispatches; `tools/gate/bringup/notex.hip` gets 801 from the image
+calls and a kernel runs right afterwards. Not run: a gfx9 or newer GPU in the
+same system, gfx7.
+
+### ROCR 10.2 has no SDMA copy engine for gfx7/8
+
+**Stack: 10.2. Fixed.**
+
+*Symptom.* Every host-to-device and device-to-host copy runs as a blit kernel
+on the compute units, even with `HSA_ENABLE_SDMA=1`; the process has compute
+queues only. Copies compete with the computation instead of running beside it,
+and are slower on their own. Pinned buffer, two non-blocking HIP streams,
+1 GiB in 3.5 MiB pieces against a 400 ms kernel on the other stream
+([sdma.md](migration/results/sdma.md)):
+
+| | H2D 64 MiB | H2D 256 KiB | D2H | copy hidden behind the kernel |
+| --- | --- | --- | --- | --- |
+| ROCm 6.4.4, SDMA | 12.42 GiB/s | 10.76 | 13.33 | 99% |
+| ROCm 6.4.4, blit kernel | 10.52 | 6.22 | 8.03 | 2-33% |
+| ROCm 10.2 stock, `HSA_ENABLE_SDMA=1` | 10.47 | 6.06 | 7.88 | 20-23% |
+| ROCm 10.2 with the patch | 12.47 | 10.42 | 13.32 | 99-100% |
+
+A program that prefetches on a second stream gains nothing without it:
+llama.cpp's MoE expert prefetch (patch 154, section 9) reads a 2,000-token
+Gemma 4 26B-A4B prompt at 363.8 tok/s against 451.6-457.6 on ROCm 6.4.4. The
+6.4.4 runtime with `HSA_ENABLE_SDMA=0` reproduces the 10.2 numbers.
+
+*Cause.* `GpuAgent::CreateBlitSdma` covers ISA majors 9 to 12 only. ROCm
+6.4.4 created `BlitSdmaV2V3` for majors 7 and 8: the SDMA template with
+32-bit ring offsets that wrap at the end of the ring and a count field equal to
+the byte count. 10.2 rewrote the blit around 64-bit monotonic pointers and
+doorbells and a count of bytes - 1, and dropped that instantiation.
+
+*Fix.* [`rocr-gfx8-sdma-blit-10.2.patch`](../patches/rocr/rocr-gfx8-sdma-blit-10.2.patch)
+creates an SDMA blit for gfx7/8 again (`BlitSdmaV2V3`): 32-bit wrapped byte
+offsets for the write pointer and the doorbell, through 32-bit stores, the read
+index recovered as ROCm 6.4.4 did, and byte counts in the copy and fill
+packets. The default for gfx8
+stays off; the Ollama image sets `HSA_ENABLE_SDMA=1` (together with
+`ROC_CPU_WAIT_FOR_SIGNAL=1`, [section 3](#gpu-resets-from-the-sdma-engine-ring-sdma0-timeout)).
+
+*Evidence.* 2,800 byte-exact copies (H2D, D2H and D2D, pinned and pageable,
+1 byte to 64 MiB + 7, both sides of the 0x3fffe0 packet limit, offsets 0-7 and
+4093, sync and async, 16 guard bytes on each side), three 1 GiB + 13 byte
+copies, 100,000 round trips on two SDMA queues, 20,000 round trips that wrapped
+the 1 MiB ring twice: 0 wrong bytes. The bring-up gate and the runtime probes
+pass as with the stock library. Gemma 4 2,000-token prompt with prefetch
+363.8 -> 460.7 tok/s, Qwen3.6 35B-A3B 492.8 -> 587.3 (6.4.4: 583.2-587.9); 66
+of 66 generated texts identical. Not run: gfx7, rect copies, P2P.
+
+### Stalls of 1-3 s: compaction evicts the queues of a process with a large pinned buffer
+
+**Stack: 10.2** (the patch); the residual stalls below occur on both stacks.
+**Improved; all GPUs.**
+
+*Symptom.* A llama.cpp server that keeps 18.9 GB of expert weights in pinned
+host memory stops for 0.9 to 3.2 s in random requests, short prompts as well
+as 2,000-token ones: 18 of 132 requests of a benchmark. Each time KFD's
+eviction counter of the process
+(`/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`) rises by about a second,
+and the host's compaction counters (`pgmigrate_success`, `compact_isolated` in
+`/proc/vmstat`) jump by thousands of pages in the same window
+([hostmem.md](migration/results/hostmem.md)).
+
+*Cause.* On a dGPU without recoverable page faults, `hipHostMalloc` memory is
+paged host memory that libhsakmt registers with KFD as a userptr buffer. The
+kernel keeps an MMU notifier on it, and whenever one of its pages moves it
+evicts the buffer and with it every user queue of the process until the
+restore worker has faulted the whole buffer in again: about a second for
+tens of GB. libhsakmt 10.2 maps that memory `MAP_ANONYMOUS | MAP_SHARED`
+(rocm-systems 53ba025a2e, so that a forked child can reach the parent's pinned
+memory). Shared anonymous memory is shmem, which gets transparent huge pages
+only under `/sys/kernel/mm/transparent_hugepage/shmem_enabled`, "never" by
+default, so the buffer is millions of 4 KiB pages, and compaction migrates
+them whenever the host needs contiguous memory. ROCm 6.4.4 mapped the same
+memory `MAP_PRIVATE`; private memory gets the huge pages it asks for (the
+Gemma 4 server's 15.4 GB buffer is 98% huge pages), and compaction does not
+move those. Nothing here is specific to gfx803: every GPU that takes the
+userptr path for paged memory pays it.
+
+*Fix.* [`rocr-paged-host-mem-private-10.2.patch`](../patches/rocr/rocr-paged-host-mem-private-10.2.patch)
+maps paged memory `MAP_PRIVATE` when shmem cannot get huge pages, and keeps
+`MAP_SHARED` where it can. `HSA_PAGED_MEM_SHARED=1` or `=0` forces either
+choice. With `MAP_PRIVATE` a raw `fork()` child sees the buffer as it was at
+the fork, and the parent's next writes evict its queues (2.2 s for 1 GiB,
+4.6 s for 4 GiB; 4.8 s on 6.4.4); `system()` and `popen()` cost nothing.
+
+*Evidence.* The same 12 server runs (132 requests), without and with the
+patch: requests with 0.5 s or more of eviction 18 -> 6; eviction time inside
+requests 30.2 -> 7.5 s; prompt phases with 0.5 s or more of eviction 8 -> 0;
+the slowest greedy generation of 72 rose from 15.5 to 26.1 tok/s. Prompt speed
+is within 1.5% of ROCm 6.4.4 or above it, generation 2-3% above (2k prompts
+454 / 592 tok/s, generation 34.2 / 39.3 tok/s, Gemma 4 26B-A4B / Qwen3.6
+35B-A3B). Model load time is the time to read the file on both stacks (83-84 s
+from disk, 8-10 s from the page cache).
+
+*Status.* Improved. Evictions of about a second still occur, in generation
+rather than prompts: the ~2% of the buffer left in 4 KiB pages and the small
+pinned buffers can still be migrated. ROCm 6.4.4 shows them too (3 in 26
+minutes of the same benchmark under the same load); forcing all transfers
+through pinned staging (`GPU_PINNED_MIN_XFER_SIZE=1`) does not remove them.
+Setting `vm.compaction_proactiveness=0` turns off the proactive compaction
+that most likely triggers them; it is a host setting, not part of the images,
+and its effect is not measured. (The 6.4.4 count and the staging result: raw
+logs not published.)
 
 ### A kernel can read stale data from its CU's caches across dispatches
+
+**Stack: both. Fixed.** The account below was worked out and measured on the
+6.4.4 stack; the 10.2 runtime has the same defect plus one more path (HIP
+graph replay), and the 10.2 results follow at the end. The patch is
+[`clr-gfx8-tc-invalidate-10.2.patch`](../patches/clr/clr-gfx8-tc-invalidate-10.2.patch).
 
 Symptom: a rocBLAS call returns `rocblas_status_success` with wrong numbers.
 `rocblas_sgemm_strided_batched` with m=n=k=8 and batch 4 comes out with a
@@ -595,13 +1090,16 @@ a NaN-padded buffer give different garbage at the same case, so this is not an
 out-of-bounds read), serialising launches does not cure it, and neither do SDMA,
 the SGEMM shim or the workspace size.
 
-Fix: `patches/clr/` rebuilds `libamdhip64` from ROCm/clr at the rocm-6.4.4 tag
-with one PM4 `ACQUIRE_MEM` packet, published in its own AQL ring slot ahead of
-every kernel dispatch, that invalidates the vector L1 and the scalar cache
-(`CP_COHER_CNTL` = `TCL1_ACTION_ENA | SH_KCACHE_ACTION_ENA`). Only the one
-library is replaced; the Ollama image carries the identical stock file, so
-the same rebuilt file fits it. `CLR_GFX8_TC_INVALIDATE=0` switches the packet off in the same
-binary, which is how the fix is measured against itself.
+Fix: the images rebuild `libamdhip64` (CLR) with one PM4 `ACQUIRE_MEM`
+packet, published in its own AQL ring slot ahead of every kernel dispatch,
+that invalidates the vector L1 and the scalar cache (`CP_COHER_CNTL` =
+`TCL1_ACTION_ENA | SH_KCACHE_ACTION_ENA`); the same slot also goes inside
+`releaseGpuMemoryFence()` and ahead of an event-record barrier. On 10.2 the
+slot is reserved together with the dispatch packet in one ring reservation,
+because with `GPU_MAX_HW_QUEUES` 4 several streams share a hardware queue.
+`CLR_GFX8_TC_INVALIDATE=0` switches the packet off in the same binary, which
+is how the fix is measured against itself; `CLR_GFX8_TC_RECORD_FENCE` controls
+the event-record site alone.
 
 The slot starts with an `EVENT_WRITE CS_PARTIAL_FLUSH`. The CP runs a PM4 slot
 as soon as it reaches it, without waiting for the dispatch ahead of it (only
@@ -640,8 +1138,8 @@ rebuilt and the assembly kernels edited, and it leaves precompiled code
 uncovered. Either would save only the packet's cost per dispatch (RT-1 in
 `OPTIMIZATION_TARGETS.md`).
 
-Measured on the RX 590 with the stock HSA runtime, the same binary and only
-`CLR_GFX8_TC_INVALIDATE` toggled:
+Measured on the 6.4.4 stack (RX 590, stock HSA runtime, the same binary and
+only `CLR_GFX8_TC_INVALIDATE` toggled):
 
 | Test | Packet off | Packet on |
 | --- | --- | --- |
@@ -679,21 +1177,49 @@ clean on this stack with the packet off as well, because PyTorch's kernels load
 through flat instructions. `loadpaths.hip` and the rocBLAS probe isolate the
 bug, together with the rocBLAS and reduce programs in the table.
 That MIOpen's reduce failures and rocBLAS's wrong results on small fp32 GEMMs
-(`KERNEL_BUGS.md`) are this bug follows from the table, and the patches
-written for them before its cause was known have nothing left to fix. On the
-stock runtime with the packet, the MIOpen reduce programs pass every shape in
-five runs each (10 and 11 of 52 shapes fail with it off), so the
-va-reuse-defer runtime change is not needed. Every rocBLAS solution for fp32
-strided-batched GEMMs of 1 to 16 cubed (batch 4), forced one at a time by
+(the [archive](history/KERNEL_BUGS-6.4.4.md)) are this bug follows from the
+table, and the changes written for them before its cause was known have
+nothing left to fix. On the stock runtime with the packet, the MIOpen reduce
+programs pass every shape in five runs each (10 and 11 of 52 shapes fail with
+it off), so the va-reuse-defer runtime change is not needed
+([section 11](#11-fixed-on-the-rocm-644-stack-only)). Every rocBLAS solution for
+fp32 strided-batched GEMMs of 1 to 16 cubed (batch 4), forced one at a time by
 index on buffers refilled before each call, returns the exact product in 300
 of 300 calls; with the packet off nearly all of them are wrong in most calls,
-including the assembly kernels that the small-shape rocBLAS patch steers away
-from, so its detour is not needed either; that rocBLAS patch is still in the
-images. The faults of the patched HSA runtime have not been explained. The intermittent
+including the assembly kernels that the 6.4.4 small-shape rocBLAS patch steers
+away from, so its detour is not needed either; the 10.2 images do not carry it
+([section 1](#1-gemm-rocblas-tensile-and-the-sgemm-shim)). The intermittent
 training fault in section 10 has not recurred with the fix in 25 runs of the
 setup it occurred in; whether this bug caused it is still open.
 
+**On ROCm 10.2.** The contract and its gap are unchanged: nothing in CLR 10.2
+emits `TCL1_ACTION_ENA`, and ROCR 10.2 has no SDMA engine for gfx8 without the
+patch above, so every copy reaches the page through L2. One more path appears.
+CLR 10.2 replays an instantiated HIP graph through a segmented executor that
+writes the recorded packets in bulk (`dispatchAqlPacketBatchFlat`), past the
+per-dispatch code that publishes the slot, so replayed kernels read stale data
+with the flag on. The patch builds the classic executor for graphs on gfx7/8,
+so every replayed kernel node goes through the per-dispatch path; graph
+replays then cost what direct launches cost. Results on one binary with the
+flag toggled ([a2.md](migration/results/a2.md), [a4.md](migration/results/a4.md)):
+
+| Probe | flag on | flag off |
+| --- | --- | --- |
+| `tools/tc-staleness/loadpaths.hip`, buffer and scalar buffer loads with bit 27 clear, 1,000 trials | 0 stale | 999 and 989 |
+| `tools/gate/runtime/splitk.hip`, split-K style atomic accumulation read on every CU, 300 iterations | 0 of 5,529,600 elements wrong | all wrong |
+| `tools/gate/runtime/tcgraph.hip`, 1,000 steps, direct launches and graph replays | 0 and 0 | 999 and 1,000 |
+| same, the patch without its graph routing | replays 999 of 1,000 (0 with `DEBUG_HIP_GRAPH_CLASSIC_PATH=1`) | |
+| `tools/gate/runtime/tccross.hip`, reader on another stream after an event, 4 KiB | 0 | 494 of 500 |
+| `tools/tc-staleness/probe_rocblas.py`, free-and-reallocate cases | 511 of 511 | stops at case 61 (sscal n=3) |
+| batched `torch.linalg.eigh` loops | 0 bad calls | 300 of 300 NaN |
+| `tools/gate/blas/smallgemm.cpp`, every rocBLAS solution, fp32 strided-batched 1..16 | 0 of 159,928 wrong | 151,573 wrong |
+
+The packet's speed cost was not measured on 10.2 separately; the 10.2 images'
+speeds against 6.4.4 are in the speed summary at the top.
+
 ### Device printf and assert() hang: no-return atomics on host memory
+
+**Stack: both. Fixed** (printf and assert); **Open** for user kernels (hardware).
 
 A HIP kernel that calls `printf`, or an `assert()` that fails (it prints its
 message the same way before trapping), never finishes on gfx803. Nothing is
@@ -735,19 +1261,26 @@ it never looks at the packet. Read from the process while it hangs, the
 hostcall buffer shows the packet on the ready stack with its ready bit set and
 the doorbell still at its initial value.
 
-[`ockl-gfx8-signal-returning-atomics-6.4.4.patch`](../patches/device-libs/ockl-gfx8-signal-returning-atomics-6.4.4.patch)
+[`ockl-gfx8-signal-returning-atomics-10.2.patch`](../patches/device-libs/ockl-gfx8-signal-returning-atomics-10.2.patch)
 makes ockl's signal updates keep the old value on ISA versions below 9, which
 selects the returning instruction. A Dockerfile stage builds `ockl.bc` from
 the device-libs source at the commit the image's compiler was built from and
-installs it in the final image. Built the same way without the patch, it
-reproduces AMD's shipped `ockl.bc` byte for byte. With the patched bitcode,
-printf from 1 and 64 lanes prints every line and returns `hipSuccess`, and a
-failed `assert()` prints `Device-side assertion ... failed` and ends the
-process. Code compiled with hipcc or clang in the final image links the new
-bitcode, and so do kernels compiled at run time through hiprtc and MIOpen:
-`libamd_comgr` embeds its own copy, and the image's `libamd_comgr` is built
-from a tree carrying the same patch (next section). Libraries built in the
-earlier stages keep the copy they were linked with.
+installs it in the final image. Code compiled with hipcc or clang in the final
+image links the new bitcode. Kernels compiled at run time through hipRTC and
+MIOpen link the copy that `libamd_comgr` embeds, so the image's comgr is
+rebuilt from a tree that carries the same patch; without that, a
+hipRTC-compiled kernel that prints still hangs. Libraries built in the earlier
+stages keep the copy they were linked with.
+
+*Evidence* (10.2, [a2.md](migration/results/a2.md),
+[a3.md](migration/results/a3.md)): `tools/gate/runtime/hostcall.hip`, printf
+from one lane and from 64 lanes, three launches each: every line printed and
+every `hipDeviceSynchronize` returned; its code object has the returning
+`flat_atomic_add_x2 ... glc` in every hostcall path, built against the stock
+ockl the no-return form. A hipRTC-compiled printf kernel through the rebuilt
+comgr has the returning form at all 4 sites and returns from 1 and 64 lanes
+(6 launches, 195 lines). On 6.4.4, a failed `assert()` printed
+`Device-side assertion ... failed` and ended the process.
 
 One problem remains: a user kernel that applies a no-return atomic to
 fine-grained host memory (including `atomicAdd()` on memory from a plain
@@ -761,6 +1294,21 @@ synchronize. Without the patched `ockl.bc` the program hangs; with it the line
 prints and the call returns.
 
 ### Non-inlined device functions read implicit kernel arguments from address 0
+
+**Stack: both. Fixed.** This and the three compiler bugs that follow were
+found on the 6.4.4 compiler (LLVM 19); the 10.2 compiler (LLVM 24,
+llvm-project therock-10.2 at bdc35841) still has all four, and the images
+carry them re-ported as `patches/llvm/0001-*` to `0004-*`. The reproducers in
+[`tools/gate/compiler/`](../tools/gate/compiler/) (`kernarg.hip`,
+`flatlds.hip`, `dynlds.hip`, `clamp.hip`) fail with the stock 10.2 compiler
+and pass with the patched one: stock `kernarg` faults at address 0, stock
+`flatlds` faults through the first bug and, built with only 0001, reads 64 of
+64 zeros once M0 is 0; stock `dynlds` through a function returns 5.96e-05
+instead of the stored value; stock `clamp` gets 28 of 64 saturating subtracts
+and 16 of 64 saturating adds wrong ([a3.md](migration/results/a3.md)).
+`patches/llvm/check-codegen-10.2.sh` compiles one probe per patch and stops
+the image build if any of them comes out with the stock code. The numbers
+below are from the 6.4.4 stack unless marked.
 
 Symptom: with AMD's compiler, a PyTorch binary elementwise op on an fp16 and an
 fp32 tensor (`torch.maximum`, `atan2`, `fmod`, `hypot`, `logaddexp`,
@@ -788,18 +1336,17 @@ object in the images finds this load in 155 functions of `libtorch_hip.so`
 paths only in llama.cpp, and nowhere in rocBLAS, rocSOLVER, rocSPARSE,
 MIOpen's cached kernels, MIGraphX, ONNX Runtime or the SGEMM shim.
 
-Fix (`patches/llvm/0001-*`): in a callee, take the implicit-argument pointer
-the kernel passes. The image builds `clang-19` and `libamd_comgr` (which
-embeds its own copy of the compiler for hipRTC and MIOpen's run-time
-kernels) from ROCm llvm-project `rocm-6.4.4` with the patch, builds PyTorch
-with that `clang-19`, and ships both. The callee then emits
+Fix ([`0001-amdgpu-callee-implicit-kernarg-10.2.patch`](../patches/llvm/0001-amdgpu-callee-implicit-kernarg-10.2.patch)):
+in a callee, take the implicit-argument pointer the kernel passes. The image
+builds the compiler and `libamd_comgr` (which embeds its own copy of the
+compiler for hipRTC and MIOpen's run-time kernels) with the patches, builds
+every gfx803 library and PyTorch with that compiler, and ships both. The callee then emits
 `s_load_dwordx2 s[0:1], s[8:9], 0xc8` where AMD's compiler loads from a null
 base. On the card: the 8 mixed-dtype ops above at 1000, 1052672 and 1048577
 elements are correct in 24 of 24 runs (24 faults before), a non-inlined
 stack-pointer cast passes, a failed `assert()` ends with
 `HSA_STATUS_ERROR_EXCEPTION`, and the SDXL UNet output is bit-identical at
-the same step time. The libraries built before PyTorch keep AMD's compiler;
-none of their code objects has the null-base load. A failed device-side
+the same step time. A failed device-side
 assert now reaches `s_trap`, which with compute-wave save and restore off
 resets the GPU (section 3).
 
@@ -809,7 +1356,8 @@ for direct LDS instructions. A kernel that reaches LDS only through a
 generic pointer, as a non-inlined function returning a pointer into a
 `__shared__` array makes it, runs with M0 unset: its stores are dropped and
 its loads return 0, with no error. With the first fix alone such a callee
-stops faulting and starts returning zeros. `patches/llvm/0002-*` selects
+stops faulting and starts returning zeros.
+[`0002-amdgpu-gfx8-flat-lds-m0-10.2.patch`](../patches/llvm/0002-amdgpu-gfx8-flat-lds-m0-10.2.patch) selects
 `s_mov_b32 m0, -1` for every generic access on gfx6-gfx8, as for direct LDS
 accesses, and records the M0 use on the instruction so that later passes
 keep the initialisation in front of it; the probe then reads back every
@@ -830,7 +1378,8 @@ address that is not a multiple of 4 uses the address rounded down. PyTorch's
 fp16, the dynamic buffer then starts at byte 2, and the kernel's 4-byte
 scratch stores there overwrite the mode with the low half of an index:
 `torch.mode` of `[1, 2, 2, 3, 3, 3, 0.5]` in fp16 returned 2.98e-07 (bit
-pattern 0x0005) instead of 3. `patches/llvm/0003-*` starts dynamic LDS at a
+pattern 0x0005) instead of 3.
+[`0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch`](../patches/llvm/0003-amdgpu-gfx8-dynamic-lds-align-10.2.patch) starts dynamic LDS at a
 multiple of 16 on targets without unaligned LDS access.
 
 Longer fp16 slices were wrong for a second compiler reason. Above 2,048
@@ -847,7 +1396,8 @@ result wraps: `__builtin_elementwise_sub_sat(5u, 1000u)` gives 4294966301.
 rocPRIM's merge path starts its search at `diag < input2_size ? 0 :
 diag - input2_size` with a compile-time half-tile size of 128 or more, so half
 the threads of every full tile merged from a wrapped index. gfx9 and later use
-the carry-less add and subtract and keep the clamp. `patches/llvm/0004-*`
+the carry-less add and subtract and keep the clamp.
+[`0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch`](../patches/llvm/0004-amdgpu-gfx8-carry-add-sub-clamp-10.2.patch)
 declines that fold when clamp is set; gfx900 and gfx1030 output is unchanged.
 Plain-number keys take the radix sort and were never affected.
 Reproduction: `tools/correctness-suite/pytorch/rocprim_merge_sort_repro.hip`.
@@ -859,205 +1409,299 @@ sorts segments of up to 4,096 entries with rocPRIM's stable warp sort, whose
 merge step subtracts from the literal 4,096 with saturation. Built with the
 shipped compiler it moved column indices between rows: `csrsort` returned
 nearly every row of 1 to 4,096 entries wrong, rows of a single entry
-included, and rows longer than that right. The rocSPARSE stage now builds
-with the patched `clang-19` and stops when that compiler still drops the
-clamp (`patches/rocsparse/check-clang.sh`). PyTorch's own sparse operations
+included, and rows longer than that right. The rocSPARSE stage builds with
+the patched compiler and stops when that compiler still drops the clamp
+(`patches/rocsparse/check-clang.sh`); on 10.2 `csrsort` is right at row
+lengths 1 to 65,536 ([a4.md](migration/results/a4.md)). PyTorch's own sparse operations
 (`coalesce`, conversion to CSR, CSR addition and products) do not reach this
 sort and were right either way. Check:
 `tools/correctness-suite/pytorch/rocsparse_csrsort_check.cpp`, 0 wrong rows on
 every line.
 
-The other libraries built ahead of time keep AMD's compiler. Compiled with
-both compilers, the gfx803 code of rocBLAS's own kernels, rocSOLVER, the GEMM
-shim, the kernels MIOpen had cached and Ollama's llama.cpp has no clamp site;
-rocSOLVER's kernels whose dynamic LDS moves from byte 8 to 16 make no LDS
-access wider than 8 bytes; the M0 set-up of the flat-LDS fix lands in kernels
-that set M0 to the same value before it and call no function that could
-change it; and llama.cpp reads implicit arguments from address 0 only on its
-device-abort path, where a failed assert then faults instead of trapping.
-MIGraphX's and ONNX Runtime's precompiled kernels are not checked.
+On the 6.4.4 stack only PyTorch, rocSPARSE and comgr were built with the
+patched compiler, and the other libraries were checked for exposure instead:
+compiled with both compilers, the gfx803 code of rocBLAS's own kernels,
+rocSOLVER, the GEMM shim, the kernels MIOpen had cached and llama.cpp had no
+clamp site, and llama.cpp read implicit arguments from address 0 only on its
+device-abort path. On the 10.2 stack every gfx803 library and llama.cpp are
+built with the patched compiler.
 
 To check: `torch.mode(torch.tensor([1., 2., 2., 3., 3., 3., 0.5],
 device="cuda").half())` returns 3.
 
-### rocSOLVER and rocSPARSE had no gfx803 code
+### A function that writes M0 returns without restoring it (gfx6-gfx8)
 
-ROCm's prebuilt `librocsolver` and `librocsparse` contain device code for gfx9
-and newer only. A kernel launch with no code object for the card is dropped
-without an error, and rocSOLVER does not check the launch status, so
-hipSOLVER returned success. The info and pivot arrays then kept whatever the
-allocator handed out (an `info` of 1094295552 is the bit pattern of 12.0f), and
-PyTorch's pivot unpacking indexed with the garbage until the GPU faulted.
-`torch.sparse.mm` returned a result with relative error 1.0.
+**Stack: 10.2. Fixed. Generic gfx6-gfx8.** On gfx6-gfx8 every LDS
+instruction is range-checked against M0 (see above), and the AMDGPU calling
+convention makes M0 preserved across calls on those targets, so the compiler
+sets `M0 = -1` once and lets it serve the LDS accesses on both sides of a
+call. Nothing implements the callee's half of that rule: a function that is
+not inlined and writes M0 (through `s_sendmsg`, a `movrel` index or its own
+LDS set-up) returns with its own value in M0, and the caller's later LDS
+loads return 0 and its stores are lost, with no fault. The stock 10.2 compiler
+and the 6.4.4 one emit the same code. No shipped kernel was found exposed.
+[`0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch`](../patches/llvm/0005-amdgpu-gfx8-m0-preserved-across-calls-10.2.patch)
+saves M0 in such a callee and restores it before it returns.
+`tools/gate/compiler/m0call.hip`: 64 of 64 lanes wrong with the stock 10.2
+compiler, 0 of 64 with the patch; with 0001-0004 alone the kernel and its
+callee are the stock code ([r1.md](migration/results/r1.md)). The patch
+changes the expected output of 33 lit tests for gfx6-gfx8, all of them M0
+saves and restores or register renumbering.
 
-Both libraries are now built from source for gfx803 against the image's
-rocBLAS in their own Dockerfile stages and replace the shipped files
-(`patches/rocsolver/`, `patches/rocsparse/`). `torch.sparse.mm` has a
-relative error of 1.4e-7 and the `torch.linalg` check above passes. Cholesky
-and `lstsq` need MAGMA, which this PyTorch is built without, and are not
-supported. Sparse `coalesce` is still wrong for widths over 160.
+### LLVM 24 builds slower code for gfx803
 
-## 5. PyTorch fixes and workarounds in the base image
+**Stack: 10.2. Faster.** Five changes to the code LLVM 24 generates made
+gfx803 kernels slower than the 6.4.4 compiler's, some by an order of
+magnitude, with correct results. None is a wrong-code bug; each was found by
+timing the same source built by both compilers and bisecting the compile.
 
-**int8 matmul.** `torch._int_mm` (int8 x int8 -> int32, used by anything that
-quantizes linear layers to int8, such as ComfyUI's int8 backends) failed on
-every call with `HIPBLAS_STATUS_INVALID_VALUE`: on ROCm, PyTorch sends it to
-hipBLASLt unconditionally, and hipBLASLt has no gfx803 kernels.
-`TORCH_BLAS_PREFER_HIPBLASLT=0` does not help, because this one path never
-checks it. [`patches/pytorch/`](../patches/pytorch/) routes
-it to rocBLAS whenever hipBLASLt is not the preferred backend, as PyTorch's
-floating-point GEMMs already do. The fix comes from Schaka's ROCm 10 line
-(Schaka/rocm-gfx803 commit 5061404), adapted to torch 2.8. Check: 18 of 18
-shapes and transpose layouts bit-exact against an int64 CPU product; 4 TOPS at
-2048^3.
+| Patch | What LLVM 24 does on gfx803 | Effect, before -> after |
+| --- | --- | --- |
+| [`0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch`](../patches/llvm/0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch) | Upstream 3df36a2b1872 (#134934) lets the SLP vectorizer group i8 values on every target with 16-bit instructions, gfx8 included. gfx8 scalarizes the vectors again through byte extracts; rocBLAS's int8 Tensile fallback kernel needs 196 VGPRs instead of 95 and runs at half occupancy. The patch keeps i8 vectorization to gfx9 and newer. | `torch._int_mm` 2048^3 kernel 8.58 -> 4.34 ms (6.4.4: 4.44); 4.27-4.30 ms per call in the images, 18 of 18 shapes exact |
+| [`0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch`](../patches/llvm/0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch) | Upstream cf60af88b4d3 (#177205) made the GCN scheduler's rematerialization stage judge regions only as a whole, so a region whose new schedule spills is kept. The patch is upstream's fix 5eaa4e7e0d68 (#233979), unchanged. All GPUs. | llama.cpp IQ4_XS prompt kernel (J=64) scratch 1,856 -> 0 bytes per lane; MUL_MAT IQ4_XS n=512 1,055 -> 28.4 ms (6.4.4: 22.8), n=8 12.3 -> 0.48 ms (0.87) |
+| [`0008-amdgpu-sched-revert-by-summed-excess-10.2.patch`](../patches/llvm/0008-amdgpu-sched-revert-by-summed-excess-10.2.patch) | When a region spills both before and after scheduling, the scheduler keeps the order with the lower peak, not the one with less spilling. llama.cpp's flash-attention tile kernels run with 128 VGPRs and their main loop needs 500-700 on gfx8, so both orders spill. Opt-in (`-mllvm -amdgpu-sched-spill-area-revert=1`), used only for llama.cpp's device code in `Dockerfile-Ollama`; default on, it made Tensile and rocSOLVER kernels worse. All GPUs. | `fattn_tile` head 256 loop 10,566 -> 8,241 instructions (6.4.4: 8,692), head 512 12,809 -> 9,192 (9,072); compile level only, card timings with and without equal within noise ([a8.md](migration/results/a8.md)) |
+| [`0009-amdgpu-gfx8-half-cast-cost-10.2.patch`](../patches/llvm/0009-amdgpu-gfx8-half-cast-cost-10.2.patch) | The cost model prices 16-bit truncations and bitcasts on gfx8 as free, so the SLP vectorizer forms horizontal reductions whose partial results stay live together. Targets without packed 16-bit instructions. | Q2_K prompt kernel scratch 3,160 -> 1,636 bytes per lane (6.4.4: 1,204); the kernel took 446 ms per call on 10.2 against 165 on 6.4.4 before the patch. bf16 AbsMax/AbsMin reductions go from 48 to 52 VGPRs (5 -> 4 waves), not timed |
+| [`0010-amdgpu-gfx8-mad24-shared-sdwa-extract-10.2.patch`](../patches/llvm/0010-amdgpu-gfx8-mad24-shared-sdwa-extract-10.2.patch) | Upstream 797fc5dde02d (#193033) stops forming `v_mad_i32_i24` when an operand is a byte or half-word extract, to fold the extract into an SDWA multiply instead. In llama.cpp's Q4_K kernel each extract feeds two to four multiplies, so the fold never happens and the inner loop spills. The patch forms mad24 again when the extract has more than one distinct user. | MUL_MAT q4_K 14336x4096 at 9 / 16 / 17 / 32 / 33 columns 9,595 / 9,618 / 20,309 / 20,321 / 29,945 -> 1,023 / 1,039 / 1,843 / 1,836 / 2,580 us (6.4.4: 1,070 / 1,088 / 2,016 / 2,039 / 2,963); chat prompts of 19-58 tokens had read 1.2-1.9x slower |
 
-**layer_norm.** PyTorch's HIP layer_norm was wrong on gfx803: called
-directly in fp32 (`torch.ops.aten.native_layer_norm`), forward and backward
-disagreed with a float64 CPU reference in 80 of 80 runs across SD 1.5's
-shapes, with forward errors up to 8.5 on unit-scale outputs, and every
-transformer block uses it. The cause is a warp-size mismatch. Device code
-takes its warp size from `C10_WARP_SIZE` in `c10/macros/Macros.h`, which is 64
-only for `__GFX9__` and 32 for every other AMD target, gfx803 included,
-although gfx803 runs 64-lane wavefronts. layer_norm's host code sized launches
-and shared memory with `at::cuda::warp_size()`, the hardware's 64: the
-vectorized forward kernel ran 64-wide rows of threads in which only lanes 0-31
-reached the cross-warp reduction, so the mean and variance left out half of
-each row, and the backward kernel allocated shared memory for 4 warps where
-its block reduction writes 8.
+Sources: the patch headers, [r1.md](migration/results/r1.md),
+[r3.md](migration/results/r3.md), [r4.md](migration/results/r4.md),
+[a8.md](migration/results/a8.md). llama.cpp's device code is also compiled
+with `-fno-slp-vectorize` (`HIP_DEVICE_FLAGS` in `Dockerfile-Ollama`): with
+SLP on, its head-256 decode attention kernel needs 245 VGPRs instead of 71 (3
+waves per SIMD -> 1) and the head-512 and 8-query-heads variants spill;
+without it the decode attention runs 3.0-3.9x faster at 8k-32k keys, and
+Gemma 4's generation after an 8k prompt rises from 25.5 to 27.05 tok/s
+([a8.md](migration/results/a8.md)). Still slower on 10.2 and not fixed:
+decode attention at short context, head 256 with 6 query heads per KV head
+and 1,024 keys, 59.8 against 48.6 us on 6.4.4 (+23%).
 
-[`gfx803-layer-norm-warp-size.patch`](../patches/pytorch/gfx803-layer-norm-warp-size.patch)
-makes layer_norm's launchers use the warp size the device code was compiled
-with (32 on a 64-lane GPU that is not gfx9). Every kernel in the file is
-correct with 32-wide blocks, because its shuffles stay within 32 lanes. After
-it, native layer_norm matches the CPU in 80 of 80 runs (forward error 2.5e-6,
-backward 2.7e-7), and so do all three gradients over odd sizes and both
-backward kernels. Defining `C10_WARP_SIZE` as 64 for gfx8 instead also fixes
-layer_norm, but it changes every kernel compiled against the macro and some
-depend on 32: group_norm's weight and bias gradients then come out about 100%
-wrong whenever the spatial size is 1 and there are more than 128 rows
-(`GammaBeta1dBackwardCUDAKernel2`, a fixed 32x16 block reduced with
-full-wavefront shuffles).
+### The stock math libraries carry no gfx803 code
 
-**top-k.** `torch.topk` hung the GPU on gfx803, and the driver then reset it
-(`SQ instruction intr detected ... trap true`, then `qcm fence wait loop
-timeout`, `Failed to evict process queues`, a BACO reset and `VRAM is lost`).
-Any sampler that filters tokens with top-k or top-p on the GPU hits it on its
-first token; Chatterbox TTS did. With `AMD_SERIALIZE_KERNEL=3` the HIP
-runtime names the kernel (`at::native::sbtopk::gatherTopK`) and reports
-`HSA_STATUS_ERROR_EXCEPTION` before the reset. gatherTopK finds each kept
-element's output slot with a binary prefix scan
-(`aten/src/ATen/cuda/ScanUtils.cuh`) that votes with a 64-bit ballot over the
-whole wavefront and has lane 0 store its count, but numbers warps by
-`C10_WARP_SIZE`. On gfx803 lanes 32-63 form a warp whose count nobody
-writes, thread 0 sums uninitialized shared memory into the offsets, and the
-kernel's `CUDA_KERNEL_ASSERT(writeIndex < outputSliceSize)` executes a trap.
-With compute-wave save and restore turned off, that trap also resets the
-card instead of only ending the process (see
-[the trap section](#a-device-side-trap-resets-the-gpu-when-compute-wave-save-and-restore-is-off)). The scan
-as written gets 100 of 100 random blocks wrong on the card, and 0 with the
-hardware's warp width
-([`tools/correctness-suite/pytorch/`](../tools/correctness-suite/pytorch/)
-holds this reproduction and the checks quoted below).
-[`gfx803-topk-scan-warp-size.patch`](../patches/pytorch/gfx803-topk-scan-warp-size.patch)
-numbers the scan's warps by the hardware wavefront on ROCm. After it, top-k
-matches the CPU in 798 of 798 cases (sizes up to 1M and 152k vocabularies,
-fp32, fp16 and int64, largest and smallest, sorted and unsorted, heavy ties),
-and Hugging Face's top-k, top-p and min-p filters keep the same tokens as on
-the CPU in 150 of 150 trials.
+**Stack: both. Fixed** (the images build rocBLAS, rocSOLVER and rocSPARSE for
+gfx803).
 
-**rocPRIM kernels that would not launch.** `nonzero`, boolean-mask indexing
-(`x[mask]`, `masked_select`), `unique`, `randperm`, the backward of
-`nn.Embedding`, `cumsum` on integers, `searchsorted` and sorts of more than
-4096 elements failed on gfx803 with `HIP error: invalid device function`,
-at any input size. rocPRIM is header-only, so each library built with it
-carries its own copy of every rocPRIM kernel it uses and exports the
-kernel's host-side handle. ROCm's rocSPARSE, which libtorch_hip links,
-exports 31 of the same handles as libtorch_hip. The dynamic linker binds both
-libraries to one address, each library registers that address with its own
-code object, and HIP keeps the first registration, rocSPARSE's. AMD's
-rocSPARSE has no gfx803 code object, so the launch finds no kernel. On GPUs
-rocSPARSE supports, its identical copy runs and nothing is visibly wrong.
-The same kernels work in a standalone gfx803 program, and rocPRIM kernels
-that rocSPARSE does not export work inside torch.
-[`gfx803-rocprim-private-namespace.patch`](../patches/pytorch/gfx803-rocprim-private-namespace.patch)
-compiles torch's HIP code with `-Drocprim=at_hip_rocprim`, the ROCm
-counterpart of the `CUB_WRAPPED_NAMESPACE` that PyTorch uses against the same
-clash with CUDA's CUB; libtorch_hip then exports no rocPRIM symbol and shares
-no kernel name with rocSPARSE. A check of these ops against the CPU went from
-67 to 118 of 118 cases (with the index_put fix below).
+*Symptom on 10.2* ([a4.md](migration/results/a4.md) section 1). ROCm 10
+keeps the device code of its math libraries in per-target kpack archives
+beside the libraries (`.kpack/{blas,solver,sparse}_lib_<arch>.kpack`), 25
+targets from gfx908 to gfx1250, none for gfx8:
 
-**index_put with accumulate.** `index_put_(..., accumulate=True)`, which
-`x[idx] += v`-style scatters and the backward of advanced indexing use,
-returned wrong sums whenever indices repeated: off by up to 4.9 with 1000
-indices into 1000 slots and by 175 with 3 million, against a CPU error below
-3e-4. It is layer_norm's mismatch again: the launcher in `Indexing.cu` sizes
-blocks and grids by `at::cuda::warp_size()` (64) while its kernels index in
-`C10_WARP_SIZE` (32) warps, so half of each block's sorted indices are never
-summed and lanes 32-63 repeat lanes 0-31.
-[`gfx803-index-put-warp-size.patch`](../patches/pytorch/gfx803-index-put-warp-size.patch)
-launches both index_put kernels (plain and quantized) with the compiled warp
-size, as the layer_norm patch does. After it the GPU matches the CPU; at 3
-million indices it is closer to a float64 reference than the CPU is (4e-5
-against 2.5e-4).
+| Call | Stock ROCm 10.2 on gfx803 |
+| --- | --- |
+| `rocblas_sgemm`, `rocblas_dgemm` | the process aborts inside rocBLAS ("Cannot read .../TensileLibrary.dat: Illegal seek for GPU arch : gfx803") |
+| `rocblas_sscal` | `rocblas_status_internal_error`, HIP error `hipErrorInvalidKernelFile` |
+| `rocsolver_sgetrf` | reports success (status 0), the matrix is left as it was, `hipGetLastError` returns 98 (invalid device function) |
+| `rocsparse_create_handle` | fails |
 
-**embedding backward.** The backward of `F.embedding` and `nn.Embedding` with
-at most 3072 indices (the path every text encoder and token-embedding LoRA
-takes) returned wrong weight gradients, off by 2.7 to 26 in fp32 against a
-float64 reference, and some shapes (31 indices, dim 64) read out of bounds and
-ended the process with a GPU memory access fault. The launcher runs
-`embedding_backward_feature_kernel` with 64-wide rows and sizes its shared
-memory for them, but the kernel lays its rows out `C10_WARP_SIZE` (32) apart,
-so each row overwrites half of the next and the last one overwrites the
-indices it reads its destination rows from. The kernel elects a leader among
-rows with a ballot whose lane bits stand for row numbers, so each row must be
-one hardware wavefront and the index_put-style fix (a 32-wide launch) would
-break it;
-[`gfx803-embedding-backward-row-width.patch`](../patches/pytorch/gfx803-embedding-backward-row-width.patch)
-lays the rows out by the launched width, `blockDim.x`, instead. After it the
-GPU matches the CPU (largest difference 5.1e-6, as on an NVIDIA T4).
+The `getrf` row is the dangerous one, and it is the same failure ROCm 6.4.4's
+prebuilt `librocsolver` and `librocsparse` had: a kernel launch with no code
+object for the card is dropped without an error, rocSOLVER does not check the
+launch status, and hipSOLVER returns success. On 6.4.4 the info and pivot
+arrays then kept whatever the allocator handed out (an `info` of 1094295552 is
+the bit pattern of 12.0f), PyTorch's pivot unpacking indexed with the garbage
+until the GPU faulted, and `torch.sparse.mm` returned a result with relative
+error 1.0.
 
-These are four instances of one pattern: code that checks for gfx9 when it
-means "64-lane GPU" leaves gfx6-8 with a 32-lane `C10_WARP_SIZE` on 64-lane
-hardware, and a kernel goes wrong wherever it meets a value sized for the
-hardware. Fourteen of the 21 files under `aten/` that use the macro also call
-`at::cuda::warp_size()`; the audit is target PT-2 in
-[`OPTIMIZATION_TARGETS.md`](OPTIMIZATION_TARGETS.md).
+*Fix.* Dockerfile stages build the three libraries for gfx803 with the
+patched compiler and replace the shipped files
+(`patches/rocblas/build-rocblas-10.2.sh`,
+`patches/rocsolver/build-rocsolver-10.2.sh`,
+`patches/rocsparse/build-rocsparse-10.2.sh`; rocBLAS with the Tensile patch of
+[section 1](#tensile-assembly-gemms-with-workgroupmapping--1-return-wrong-results)).
+The final stage checks that one regular file per library family exists and
+carries gfx803 code: rocBLAS 67, rocSOLVER 261 and rocSPARSE 342 gfx803 code
+objects, 126 Tensile files for gfx803. `torch.linalg` (LU, solve, inverse, QR,
+SVD, eigh; `tools/gate/blas/solver.py linalg`) is right in 224 of 224 cases,
+`torch.sparse.mm` has a relative error of 1.4e-7 (6.4.4), and `csrsort` is
+right at row lengths 1 to 65,536. Cholesky and `lstsq` need MAGMA, which this
+PyTorch is built without, and are not supported.
 
-torchvision is built with its GPU sources (`FORCE_CUDA=1`; its setup compiles them only when it
-can see a GPU, which it cannot during `docker build`). Without that, `roi_align`, `roi_pool`,
-`ps_roi_align`, `deform_conv2d` and `nms` have no GPU implementation and fail on GPU tensors.
-`tools/correctness-suite/pytorch/torchvision_ops_check.py` compares them with the CPU, forward and
-backward; `nms` and `batched_nms` also match from 1 to 20,000 boxes. torchaudio is still built
-without its GPU ops.
+### rocSOLVER's condition estimate is half the right value for n >= 33
 
-Four more kernel bugs, each reproduced on the card before the fix and clean after it:
+**Stack: 10.2. Fixed.** rocSOLVER sets its compile-time `WarpSize` to 64
+only under `__GFX9__`, so gfx803, which runs 64-lane waves, gets 32, while the
+same file's DPP wave reductions take their 64-lane sequence on gfx8 and leave
+the sum of all 64 lanes in every lane. The condition-number estimator
+(`lacn2_jump1`, `lacn2_jump5`, run by `rocsolver_<t>gecon`) stores one partial
+sum per `WarpSize` lanes, so lane 32 stores its wave's sum a second time: for
+n of 33 and more every wave is counted twice and rcond comes out exactly half,
+with no error (n = 33 float32: 4.381031e-05 against LAPACK's 8.762063e-05).
+`gecon` is the only routine that reaches that indexing; ROCm 6.4.4's rocSOLVER
+has no `gecon`, and hipSOLVER and PyTorch do not call it.
+[`rocsolver-gfx8-wavesize-10.2.patch`](../patches/rocsolver/rocsolver-gfx8-wavesize-10.2.patch)
+sets `WarpSize` 64 under `__GFX8__` as well. `tools/gate/blas/solver.py gecon`
+(n = 16 to 1000, float and double, against LAPACK on the same LU factors): 10
+of 14 wrong without, 14 of 14 within 1.2e-6 with; the 224 linalg cases are the
+same either way.
 
-- **Sparse `coalesce()`.** The kernel strides over features with the 32-lane `C10_WARP_SIZE` while it is launched with a
-  64-wide block, so features 160 and up of every 256-wide tile are never written. `gfx803-sparse-coalesce-block-width.patch`
-  strides by `blockDim.x`. `tools/correctness-suite/pytorch/sparse_coalesce_check.py`: 23 failing cases before, none after.
-- **Softmax and log_softmax backward.** The block reductions and the persistent softmax launch with the hardware warp width
-  but index their shared memory by 32, so some large dimensions read uninitialised shared memory
-  (`log_softmax` in fp16 at dimension 9672: backward error 0.11, row sums off by 0.12).
-  `gfx803-logical-warp-smem.patch` sizes those launches by the logical width. `softmax_smem_check.py`: 13 failing
-  cases before, none after. The speed of softmax before and after has not been measured.
-- **MIGraphX.** The DPP reduction for int32 emits `v_add_u32 ... row_shr`, which does not assemble for gfx8, so every
-  int32 `reduce_sum` fails to compile (`dpp-int32-sum-gfx8.patch`). Its GEMM asks rocBLAS for fp16 compute on gfx803,
-  so fp16 `dot` accumulates in fp16 and is off by 0.7% to 1% instead of 0.02%
-  (`rocblas-compute-fp32-gfx803.patch`). `migraphx_check.py` runs both through the gpu target.
-- **ONNX Runtime TopK.** With `sorted = 0` the kernel asks for shared memory that grows with K; above about 7,800 it
-  exceeds the 64 KiB of LDS and the ROCm provider raises `hipErrorInvalidValue`. `topk-safe-small-k-smem-bound.patch`
-  sends those requests to the radix kernel (`ort_topk_smem_bound_check.py`: 20 of 20 cases pass).
+## 5. PyTorch
 
-The workarounds below are loaded into every Python process through `sitecustomize` in the base
-image; the modules are in [`runtime/python/`](../runtime/python/).
-They are workarounds with their source fixes still to do.
+The base image builds PyTorch 2.15 from AMD's fork (ROCm/pytorch
+release/2.15, commit 59c089f) with torchvision and torchaudio, for gfx803
+only, with the patched compiler of section 4 (`patches/pytorch/build-pytorch-2.15.sh`).
+The checks quoted here are in [`tools/gate/pytorch/`](../tools/gate/pytorch/)
+and [`tools/correctness-suite/pytorch/`](../tools/correctness-suite/pytorch/);
+results in [a6.md](migration/results/a6.md).
 
-- **accelerate on a build without torch.distributed.** accelerate 1.15 imports
-  `torch.distributed.tensor` unconditionally, which crashes on this
-  single-GPU build; the image stubs the check (a model on such a build cannot
-  hold distributed tensors).
+### Kernels that assume 32-lane warps on 64-lane hardware
+
+**Stack: both. Fixed.** On 10.2 by one patch,
+[`gfx803-c10-warp-size-64-2.15.patch`](../patches/pytorch/gfx803-c10-warp-size-64-2.15.patch);
+on 6.4.4 by per-site patches ([section 11](#11-fixed-on-the-rocm-644-stack-only)).
+
+*Cause.* Device code takes its warp size from `C10_WARP_SIZE`
+(`torch/headeronly/macros/Macros.h` in 2.15, `c10/macros/Macros.h` in 2.8),
+which is 64 only under `__GFX9__` and 32 for every other AMD target, gfx803
+included, although gfx803 runs 64-lane wavefronts only. Host code sizes
+launches and shared memory with `at::cuda::warp_size()`, which reports the
+hardware's 64. Kernels whose launch is sized on the host and whose device
+code numbers warps, reduces per warp or sizes shared memory with
+`C10_WARP_SIZE` then disagree with themselves on gfx8, and ballots and
+`__popcll` counts span 64 lanes while the warp arithmetic assumes 32. The
+same pattern, code that checks for gfx9 when it means "64-lane GPU", recurs
+across libraries (rocSOLVER's `WarpSize` in section 4 is another instance).
+
+*Symptoms*, each reproduced on the card (6.4.4 figures from the 2.8 build;
+10.2 counts in the table below):
+
+- **layer_norm.** Called directly in fp32, forward and backward disagreed
+  with a float64 CPU reference in 80 of 80 runs across SD 1.5's shapes, with
+  forward errors up to 8.5 on unit-scale outputs. The vectorized forward
+  kernel ran 64-wide rows of threads in which only lanes 0-31 reached the
+  cross-warp reduction, so the mean and variance left out half of each row;
+  the backward kernel allocated shared memory for 4 warps where its block
+  reduction writes 8. Every transformer block uses it.
+- **top-k.** `torch.topk` hung the GPU and the driver reset it
+  (`SQ instruction intr detected ... trap true`, then `qcm fence wait loop
+  timeout`, `Failed to evict process queues`, a BACO reset and `VRAM is
+  lost`). Any sampler that filters tokens with top-k or top-p on the GPU hits
+  it on its first token. `gatherTopK` finds each kept element's output slot
+  with a binary prefix scan (`aten/src/ATen/cuda/ScanUtils.cuh`) that votes
+  with a 64-bit ballot and has lane 0 store its count, but numbers warps by
+  `C10_WARP_SIZE`: lanes 32-63 form a warp whose count nobody writes, thread
+  0 sums uninitialized shared memory into the offsets, and the kernel's
+  `CUDA_KERNEL_ASSERT(writeIndex < outputSliceSize)` traps. With compute-wave
+  save and restore off that trap also resets the card
+  ([section 3](#a-device-side-trap-resets-the-gpu-when-compute-wave-save-and-restore-is-off)).
+  The radix select behind `topk`, `kthvalue`, `median` and `mode` has the same
+  defect in `countRadixAggregateCounts`. The scan as written gets 100 of 100
+  random blocks wrong on the card, and 0 with the hardware's warp width
+  (`scan_repro`).
+- **index_put with accumulate.** `x[idx] += v`-style scatters and the
+  backward of advanced indexing returned wrong sums whenever indices
+  repeated: off by up to 4.9 with 1000 indices into 1000 slots and by 175 with
+  3 million. The launcher sizes blocks by the hardware width while its kernels
+  index in 32-lane warps, so half of each block's sorted indices are never
+  summed.
+- **embedding backward.** With at most 3072 indices (every text encoder and
+  token-embedding LoRA) the weight gradients were off by 2.7 to 26 in fp32,
+  and some shapes (31 indices, dim 64) read out of bounds and ended the
+  process with a GPU memory fault: rows are laid out 32 apart but written 64
+  wide.
+- **sparse `coalesce()`.** The kernel strides over features by 32 in a
+  64-wide block, so features 160 and up of every 256-wide tile are never
+  written; on 2.15 the bool kernel's launch bound (4 x 32 = 128) is also below
+  its 256-thread launch, so the launch fails.
+- **softmax and log_softmax backward, block reductions.** Shared memory sized
+  per 64-lane warp is indexed per 32-lane warp, so some large dimensions read
+  uninitialised shared memory (`log_softmax` in fp16 at dimension 9672:
+  backward error 0.11, row sums off by 0.12).
+
+*Fix on 10.2.* Device-side `C10_WARP_SIZE` and its bounds are 64 under
+`__GFX8__` as under `__GFX9__`; host code, CUDA builds and wave32 targets are
+unchanged. With 64, gfx8 compiles the same device code as GFX9, which runs
+64-lane wavefronts too. The kernels that need 32-lane groups on 64-lane
+hardware state that themselves in 2.15: group norm's 1D gamma/beta backward
+reduces its fixed 32x16 tile with `ReduceSum32` whatever `C10_WARP_SIZE` is.
+(On 2.8 that kernel reduced with full-wavefront shuffles, so defining the
+macro as 64 broke group_norm's weight and bias gradients for spatial size 1
+and more than 128 rows; that is why the 6.4.4 stack patched each site
+instead.)
+
+*Evidence* ([a6.md](migration/results/a6.md)), against the CPU, the image's
+`torch/lib` replaced by a build of the same tree without the patch and by
+one with it:
+
+| Check | without | with |
+| --- | --- | --- |
+| reductions (sum, max, argmax, var, logsumexp, norm) | 161 of 206 (sum of 64 fp32 values off by 6.3) | 206 of 206 |
+| layer norm, forward and gradients | 170 of 248 (forward off by up to 4.4) | 248 of 248 |
+| index_put with accumulate | 12 of 20 | 20 of 20 |
+| embedding backward | GPU memory fault | 42 of 42 |
+| sparse COO coalesce fp32/fp16/bool, widths 1-1024 | 23 of 45 wrong | 0 wrong |
+| softmax/log_softmax (shared-memory sizes) | 13 of 64 wrong (row sums off by up to 1.2) | 0 wrong |
+| `torch.topk`, 13 sizes to 1M | device assert in `sbtopk::gatherTopK` | 180 of 180 |
+| `topk_check.py` (798 + 150 cases, incl. Hugging Face top-k/top-p/min-p filters) | device assert | 798 of 798, 150 of 150 |
+| `torch.kthvalue`, 13 sizes | 0 of 108 | 108 of 108 |
+| median | 40 of 78 | 78 of 78 |
+| `torch_op_suite.py` | 110 of 118 | 118 of 118 |
+
+Group norm (88 cases, including the 1x1 shapes with more than 128 rows),
+batch norm in training mode (336), `torch.mode` (39) and the warp merge-sort
+paths are right either way. With the patch the image passes the OpInfo
+`test_compare_cpu` sweeps (fp32: 606 passed, 72 skipped, 22 expected
+failures; no operator that passed on ROCm 6.4.4 fails), `rocprim_ops_check.py`
+118 of 118, the SD 1.5 UNet check and the convolution checks.
+
+### int8 matmul fails on every call
+
+**Stack: both. Fixed.** `torch._int_mm` (int8 x int8 -> int32, used by
+anything that quantizes linear layers to int8, such as ComfyUI's int8
+backends) failed with `HIPBLAS_STATUS_INVALID_VALUE` from
+`hipblasLtMatmulAlgoGetHeuristic`: on ROCm, PyTorch sends it to hipBLASLt
+unconditionally, and hipBLASLt has no gfx803 kernels.
+`TORCH_BLAS_PREFER_HIPBLASLT=0` does not help, because this path never checks
+it. [`gfx803-int8-gemm-rocblas-2.15.patch`](../patches/pytorch/gfx803-int8-gemm-rocblas-2.15.patch)
+sends `int8_gemm` to `rocblas_gemm_ex` (i8 in, i32 out and compute) when the
+device is not in `getHipblasltSupportedArchs()`, the test `Blas.cpp` uses for
+`addmm`, so GPUs hipBLASLt serves keep it whatever backend a user selects. The
+2.8 version came from Schaka's ROCm 10 line (Schaka/rocm-gfx803 commit
+5061404). Check (`tools/gate/pytorch/int_mm.py`): 18 of 18 shapes and
+transpose layouts bit-exact against an int64 CPU product. Speed at 2048^3:
+4.30 ms per call on 10.2 with LLVM patch 0006 (section 4), 4.44 ms on 6.4.4.
+
+### Other build and runtime fixes
+
+- **rocPRIM symbol clash.** **Stack: 6.4.4.** On 6.4.4 the prebuilt
+  rocSPARSE exported 31 rocPRIM kernel handles that libtorch_hip also
+  exported, HIP kept rocSPARSE's registration, and rocSPARSE had no gfx803
+  code, so `nonzero`, boolean-mask indexing, `unique`, `randperm` and others
+  failed with `invalid device function`
+  ([section 11](#11-fixed-on-the-rocm-644-stack-only)). On 10.2 no library
+  exports rocPRIM kernel symbols (librocsparse 0; libtorch_hip only weak host
+  templates in the versioned `ROCPRIM_400800_NS`), and `rocprim_ops_check.py`
+  is 118 of 118 without that patch.
+- **torchvision GPU ops.** **Stack: both.** torchvision's setup compiles its
+  GPU sources only when it can see a GPU, which it cannot during `docker
+  build`; without them `roi_align`, `roi_pool`, `ps_roi_align`,
+  `deform_conv2d` and `nms` fail on GPU tensors. The image builds it with
+  `FORCE_CUDA=1`. `torchvision_ops_check.py` compares them with the CPU,
+  forward and backward; `nms` and `batched_nms` match from 1 to 20,000 boxes.
+  On 10.2 the torchaudio fork builds its GPU kernels too (`lfilter`, RNN-T,
+  forced alignment; `tools/gate/pytorch/audio_check.py`).
+- **Extensions built for the wrong GPU.** **Stack: 10.2.** PyTorch 2.15's
+  `torch.utils.cpp_extension` takes its targets from `PYTORCH_ROCM_ARCH` or
+  else from the cards the build can see (2.8 used the targets PyTorch was
+  built for). A `docker build` sees no card, so a HIP extension built there
+  (sam2's `_C.so` in the ComfyUI image) was compiled for hipcc's default
+  target, gfx906, without an error. The base image sets
+  `PYTORCH_ROCM_ARCH=gfx803` ([a7.md](migration/results/a7.md)).
+- **No torch.distributed.** **Stack: both. Worked around.** The build has no
+  distributed support. accelerate imports `torch.distributed.tensor`
+  unconditionally, and training scripts call `torch.distributed.is_initialized`,
+  `get_rank`, `get_world_size` and `destroy_process_group`, which such a
+  build lacks. Two modules in [`runtime/python/`](../runtime/python/),
+  loaded into every Python process through `sitecustomize` from
+  `/opt/gfx803/python`, stub them (a model on such a build cannot hold
+  distributed tensors). The source fix, building with distributed support,
+  is still to do.
 
 ## 6. ComfyUI node with gfx803 kernels for attention, GroupNorm and GEGLU
+
+**Stack: both.** The kernels and the measurements below are from the 6.4.4
+stack unless marked; the kernels fix the wave size at 64 in their own source,
+so PyTorch's warp-size change of section 5 does not touch them. On 10.2 an SD
+1.5 UNet step with the node takes 342.3-344.6 ms against 343.1 ms on 6.4.4
+([a7.md](migration/results/a7.md), [r1.md](migration/results/r1.md)).
 
 PyTorch has no fused attention on gfx803, so every SD 1.5 attention call
 stores its full score matrix (8 x 4096 x 4096 floats at the 64x64 level).
@@ -1107,13 +1751,19 @@ what a CPU fp32 computation of the same inputs gets (2e-4 to 4.5e-4); at
 realistic magnitudes every head size stays within 3e-6.
 `tools/correctness-suite/pytorch/attention_check.py` checks both.
 
-The node is not built into the images. `tools/ComfyUI-gfx803-attention/install.sh`
-compiles the three libraries (with the base image's `hipcc` when the host has
-none) and copies the node into `ComfyUI/custom_nodes/`.
+The ComfyUI image compiles the three libraries with the base image's
+`hipcc`, checks their entry points, and stages the node in
+`/opt/staging_nodes` with links to the libraries; the container copies it
+into `custom_nodes/` at start, so the node always loads the libraries of the
+image it runs in. A copy of the node whose libraries were built against
+ROCm 6.4.4 links `libamdhip64.so.6`, which the 10.2 image does not have; the
+node then prints "Native library not found or GPU not available." and
+ComfyUI runs without it, with no other error. Rebuild such a copy, or let the
+image's staged node replace it.
 
 ## 7. VRAM on an 8 GB card that also drives a display
 
-Uncapped, PyTorch keeps freed memory and grows until the card is full: an SD
+**Stack: both. Mitigated** (measured on 6.4.4). Uncapped, PyTorch keeps freed memory and grows until the card is full: an SD
 1.5 run that needs about 6.1 GB took 7.99 of 8 GB. The driver then moves
 buffers to system memory and back (steps slowed from 4.3 to 60 seconds), and
 the compositor fails to place its framebuffers ("Failed to pin framebuffer with
@@ -1125,6 +1775,25 @@ on a busy desktop, and 512 px SD 1.5 training does not fit beside a typical
 desktop at all, so training needs the display manager stopped.
 
 ## 8. fp16, and what it makes possible (SDXL LoRA training)
+
+**Stack: both.** The work below was done and measured on the 6.4.4 stack; the
+shim, the Winograd solver and the node carry it to 10.2 unchanged. 10.2
+results: the fp16 GEMM sweep, `conv_check16` and the OpInfo fp16 sweep match
+the 6.4.4 baseline (OpInfo fp16: 512 passed, 128 skipped, 54 failed, 9 errors
+of 703 on 10.2, against 501 / 130 / 54 / 8 and one crashed test of 694 on
+6.4.4; of the 27 operators that were wrong against the CPU on 6.4.4, 26 still
+fail the same way and one passes, and the new non-passing tests are a
+tolerance case and a CPU-only operator); SD 1.5 LoRA training warm 2.50-2.60 s/step against 2.60 on
+6.4.4, cold (MIOpen searching) 2.70-3.20 against 6.90; SDXL sampling at 2.86
+s/it against 2.83 ([a7.md](migration/results/a7.md), R5 row of
+[ROADMAP.md](migration/ROADMAP.md)). An SDXL image from the same seed is not
+bit-identical across the stacks, and 3 of 3 runs on 10.2 are bit-identical to
+each other. One fp16 SDXL UNet evaluation is as close to a float32 CPU
+reference on 10.2 as on 6.4.4 (relative L2 4.35e-4 against 4.49e-4 at the
+first sigma, 5.99e-4 against 6.10e-4 at sigma 0.5; 0.90-1.00x in each of the
+19 blocks), so the difference is two different fp16 roundings, not a new
+error ([a7.md](migration/results/a7.md) section 4,
+[`tools/sdxl-check/`](../tools/sdxl-check/)).
 
 **Correctness.** fp16 computes correctly on this stack: 63 operation cases
 (every GEMM layout, batched, SD1.5's convolutions forward and backward data,
@@ -1274,7 +1943,7 @@ that is fp8's rounding, identical on any GPU (the GPU matches a CPU run with
 the same fp8-rounded weights to 1e-3). A real 12-step `sdxl_train_network.py`
 run at 768 px in fp16 completed with loss 0.20 and a 7.9 GB card peak.
 
-**bf16.** gfx803 has no bf16 hardware, but PyTorch reports compute capability
+**bf16.** **Stack: both; measured on 6.4.4.** gfx803 has no bf16 hardware, but PyTorch reports compute capability
 8.0 and `torch.cuda.is_bf16_supported()` returns True, so ComfyUI, sd-scripts
 and other tools may choose bf16 on their own. On this stack that is safe:
 casts, elementwise math, reductions, softmax, matmuls (plain, batched,
@@ -1288,12 +1957,28 @@ and fp16 only. Prefer fp16 for half precision on this card.
 
 ## 9. llama.cpp and Ollama
 
-Ollama 0.35.1 builds llama.cpp b11232; its HIP backend compiles for gfx803
-with no source changes, and computes correctly (llama.cpp's own operation tests
-pass against its CPU backend). It was slow for gfx803-specific reasons
+**Stack: both.** The Ollama image of the 10.2 stack builds Ollama 0.40.21,
+which fetches llama.cpp b12973, with the base image's compiler and the patches
+in [`patches/ollama/`](../patches/ollama/) (`check-markers.sh` stops the build
+when a patch did not land). The 6.4.4 stack built Ollama 0.35.1 with llama.cpp
+b11232. On both, llama.cpp's HIP backend compiles for gfx803 with no source
+changes and computes correctly: `test-backend-ops` passes against the CPU
+backend (16,503 of 16,503 cases on b11232, 22,431 of 22,431 on b12973 with the
+patches, [b9.md](migration/results/b9.md)), and the KL divergence of model
+outputs against the CPU is at the same level on both stacks (Qwen3.5-9B-Heretic
+0.003818 against 0.003833, Qwen3.6 35B-A3B 0.005219,
+[m2.md](migration/results/m2.md)). It was slow for gfx803-specific reasons
 that share a theme: kernels tuned for GPUs with more instructions spill
-registers, or run out of instruction throughput, on gfx803. The first five
-bullets are the original findings (patches 100-105); the rest build on them.
+registers, or run out of instruction throughput, on gfx803.
+
+The bullets below were found and measured on b11232 (6.4.4 stack) and are
+carried to b12973 under the same patch numbers unless a bullet says otherwise;
+their headers give the b12973 measurements. The first five bullets are the
+original findings (patches 100-105); the rest build on them. What is new on
+b12973 and ROCm 10.2 follows in
+[its own subsection](#on-llamacpp-b12973-and-rocm-102), and the Gemma 4 KL
+divergence figures are explained in
+[the last subsection](#gemma-4-kl-divergence-two-token-streams).
 
 - **Prompt processing at 15 tok/s** (Qwen3 8B Q4_K_M). The quantized matrix
   multiply used the GCN tile table, sized for GPUs with `v_dot4`. gfx803 has
@@ -1370,7 +2055,9 @@ bullets are the original findings (patches 100-105); the rest build on them.
   scratch reserved in the compute buffer: 2.0-2.2 TFLOPS, a 512-token batch
   at 16k keys 1711 -> 132 ms per layer. Gemma 4 26B-A4B prompts: 220 -> 305
   tok/s at ~2,000 tokens, 74 -> 265 tok/s at 19,500. KL divergence against
-  the CPU unchanged (0.304 -> 0.300 over positions 1024-2048).
+  the CPU unchanged (0.304 -> 0.300 over positions 1024-2048 of plain prose,
+  a stream on which this model's figures run high; see the
+  [Gemma 4 subsection](#gemma-4-kl-divergence-two-token-streams)).
 - **Prompt attention wrote its output at a few GB/s.** Patch 130's kernel
   split a head's keys over blocks only where the GPU would otherwise idle,
   because the split's partial results cost far more than their size (a
@@ -1386,16 +2073,6 @@ bullets are the original findings (patches 100-105); the rest build on them.
   V: 2.47 ms unsplit, 3.96 ms split, same bits. At long contexts a block's
   compute outweighs its stores, so real prompts gain little (Qwen3.6's
   head-256 attention 10.03 -> 9.76 ms per call at 8k depth).
-- **A fully masked query row came out NaN when attention was split.** A
-  kernel that splits a head's keys over blocks leaves the final division to
-  `flash_attn_combine_results`, which divides the weighted partial results by
-  the weighted sums; for a row whose keys are all masked every sum is 0, and
-  the combine wrote 0/0 where the CPU backend writes 0. test-backend-ops
-  showed it on patch 130's kernel (head 128, 113 keys, 512 queries over two
-  sequences) inside the full suite only; with the split forced off the suite
-  passed. Only padding rows are fully masked in a model's prompt, and their
-  output is discarded. `138-fattn-combine-masked-row.patch` writes 0 for an
-  empty sum; the combine is generic code, so other GPUs reach the same NaN.
 - **Prompt batches that are not a multiple of 64 tokens missed the fast
   SGEMM tile.** The shim's 64x128 two-wavefront tile needs whole 128-column
   tiles, and the columns of a prompt matmul are the batch's tokens, so the
@@ -1437,8 +2114,8 @@ bullets are the original findings (patches 100-105); the rest build on them.
   loads better than wider K/V sharing does (48 us at 512 tokens, 887 us at
   32k). Gemma 4 26B-A4B generation: 18.5 -> 21.4 tok/s at ~2,000 tokens of
   context, 10.6 -> 20.0 at 19,500. KL divergence against the CPU with every
-  token through the kernel (-ub 1) 0.436 -> 0.416, inside the model's
-  CPU-vs-CPU spread of 0.36.
+  token through the kernel (-ub 1) 0.436 -> 0.416 on plain prose (see the
+  [Gemma 4 subsection](#gemma-4-kl-divergence-two-token-streams)).
 - **Generation below the memory bandwidth for K-quant models.** Generating a
   token reads every weight once, so it should run at the card's bandwidth, and
   for q8_0 and f16 weights it does (222-229 GB/s for a single-token matmul).
@@ -1514,7 +2191,9 @@ bullets are the original findings (patches 100-105); the rest build on them.
   scheduler copies that layer's experts there, and the GPU sat idle for the
   whole PCIe transfer: removing the copies (timing only) took Qwen3.6
   35B-A3B from 295 to 376 tok/s at 2048-token batches and from 167 to 388
-  at 512. `108-moe-expert-prefetch.patch` copies the next MoE layer's
+  at 512. Patch 108 (on b12973 part of
+  [`154-moe-expert-prefetch.patch`](../patches/ollama/llama-cpp-sched/154-moe-expert-prefetch.patch))
+  copies the next MoE layer's
   experts into a second device slot on a second stream while the current
   layer computes, for batches large enough that nearly every expert is
   used. On gfx803 that overlap needs `HSA_ENABLE_SDMA=1`: ROCm's runtime
@@ -1522,7 +2201,8 @@ bullets are the original findings (patches 100-105); the rest build on them.
   compute (a 512 MiB copy next to a GEMM loop: no overlap at all, against
   37 ms of 41 hidden with SDMA). Dockerfile-Ollama sets it, together with
   `ROC_CPU_WAIT_FOR_SIGNAL=1`, which keeps dependency waits out of the SDMA
-  queues (section 3). llama-bench
+  queues (section 3). On ROCm 10.2 the runtime has no SDMA engine for gfx8
+  without the images' ROCR patch (section 4). llama-bench
   pp2048 with all experts in RAM: 193 / 250 / 295 -> 243 / 321 / 367 tok/s at
   512 / 1024 / 2048-token batches. In Ollama with Chatterbox loaded beside
   it (3.2 GiB of the model on the card), prompts of 2k and 8k tokens went
@@ -1545,8 +2225,8 @@ bullets are the original findings (patches 100-105); the rest build on them.
   prose (same top token 35%) with the model memory-mapped, and 9.8 (9%)
   with it in pinned memory as Ollama loads it, against 0.41 with
   `GGML_SCHED_EXPERT_PREFETCH=0` and 0.43 for stock llama.cpp b12340 on the
-  same card. Two faults in the prefetch, both fixed by
-  `143-moe-prefetch-slot-inputs.patch`:
+  same card (all plain-prose figures). Two faults in the prefetch, both
+  fixed by patch 143, which `154-*` carries on b12973:
   1. The prefetch tests "is this input a host weight" by the tensor's
      buffer, once when it assigns the slots and again at compute time, when
      it skips the normal copy of the inputs it handles. A view gets its
@@ -1580,7 +2260,9 @@ bullets are the original findings (patches 100-105); the rest build on them.
   generation with experts in RAM, every layer hands its hidden state, router
   weights and expert ids to the CPU, and the scheduler copied each with a
   synchronous copy: about 25 us per 4 KB copy-and-wait on an RX 590, about
-  130 per token. `109-sched-batched-host-copies.patch` queues those copies
+  130 per token.
+  [`unapplied/109-sched-batched-host-copies.patch`](../patches/ollama/unapplied/109-sched-batched-host-copies.patch)
+  queues those copies
   and waits once per split: Qwen3.6 35B-A3B tg128 23.8 -> 24.4 tok/s, logits
   unchanged. It is not applied: with the scheduler patched in `libggml-base`
   and `HSA_ENABLE_SDMA=1`, generation with the experts in host memory ends in
@@ -1615,7 +2297,9 @@ bullets are the original findings (patches 100-105); the rest build on them.
   and Ollama's greedy output is identical. Unlike 109, it keeps the
   scheduler's synchronous copies and changes only what they wait for (an
   event instead of the whole stream); no SDMA fault occurred in any run.
-  `GGML_SCHED_EARLY_HOST_INPUTS=0` disables it.
+  On b12973 the graph half stays in 112 (`LLAMA_MOE_OVERLAP=0` leaves the
+  shared expert where the model builds it) and the scheduler half is
+  patch 151 (`GGML_SCHED_EARLY_HOST_INPUTS=0`, see below).
 - **Gemma 4's dense MLP waited for the CPU experts.** Gemma 4 runs a dense
   MLP beside the MoE in every layer, both fed from the attention output, but
   build_moe_ffn expands the router and the routed experts into the graph
@@ -1626,39 +2310,32 @@ bullets are the original findings (patches 100-105); the rest build on them.
   26B-A4B generation 20.6 -> 22.0 tok/s, the waits on the CPU 26.2 -> 21.9
   ms per token, the same greedy text and the same KL divergence against the CPU
   to every printed digit.
-- **Gemma 4's per-expert scales were uploaded on every layer.** Gemma 4
-  scales each expert's output by a per-expert factor
-  (`blk.N.ffn_down_exps.scale`, 128 floats), applied on the GPU right after
-  the CPU's experts. llama.cpp moves a layer's experts to system RAM with
-  the pattern `\.ffn_(up|down|gate_up|gate)_(ch|)exps`, and the loader
-  matches overrides with `std::regex_search`, so the scale went to RAM as
-  well. The GPU split after the CPU's experts then read a host weight, which
-  the scheduler copies blocking: a stream synchronization, the 512-byte
-  upload on another stream and its synchronization, about 66 us on each of
-  the ~24 layers whose experts sit in RAM at a 64k context. Patch 149 ends
-  the patterns with `(?!\.scale)`: the hand-off from the CPU's last expert
-  to the next GPU kernel 145 -> 79 us, Gemma 4 26B-A4B generation 22.0 ->
-  22.6 tok/s, the same greedy text and KL divergence against the CPU to
-  every printed digit (0.350355 at 2 x 2048, 0.457802 at 8 x 512 one-token
-  batches, on plain prose, where this model's figures run high; on chat
-  turns in its own template the GPU reads 0.012-0.014 against the CPU).
-  Qwen3.6 35B-A3B has no such tensors; its text is unchanged.
-- **A hot-expert list made Gemma 4 slower, because its hot path never ran.**
-  Patch 140 takes the hot path only for layers without expert biases or
-  scales: each side gets the selected ids rewritten (slot numbers on the
-  device, -1 for the other side's experts), and a scale looked up by those
-  ids would be the wrong one. Every Gemma 4 layer has a per-expert output
-  scale, so with a list the fit moved all 30 layers' experts to RAM and
-  filled the VRAM with copies nothing read: 21.3 tok/s against 22.6 without
-  a list. Patch 150 computes both sides without the scale and applies it
-  once, by the selected ids, after the two outputs are added (every row is
-  zero on one side). Gemma 4 26B-A4B at a 64k context, assistant chats:
-  22.2 -> 24.7 tok/s with 1.7 GB of hot experts beside KDE, 24.9 -> 29.5
-  with 3.0 GB on a desktop that holds 30 MiB; fiction 24.2 -> 31.3. KL
-  divergence against the CPU on chat-format text 0.0137 without a list,
-  0.0105 with one. The hot budget follows the VRAM free at load, and a few
-  MiB change the hot set and the greedy text; with `--moe-hot-mib` fixed,
-  two starts write the same text. Qwen3.6 35B-A3B's text is unchanged.
+- **A hot-expert list keeps calibrated experts on the card.** With most
+  experts in system RAM, llama.cpp's fit fills the VRAM left after the dense
+  weights with whole layers of experts, and those serve only the reads that
+  land in them: 8 of Qwen3.6 35B-A3B's 40 layers (3.6 GB) serve 20% of a
+  chat generation's expert reads, while the same memory spent on the most
+  often selected (layer, expert) pairs of all layers serves about half.
+  [`140-moe-hot-experts.patch`](../patches/ollama/llama-cpp-sched/140-moe-hot-experts.patch)
+  fills llama.cpp's MoE cache at load from a list calibrated on chat
+  transcripts ([`tools/moe_hot_calibrate.py`](../tools/moe_hot_calibrate.py))
+  and keeps it fixed (`LLAMA_ARG_MOE_CACHE_LIST`, `LLAMA_ARG_MOE_CACHE_CPU_SHARE=1`):
+  a one-token batch maps its selected ids through two fixed tables, the
+  device computes the cached experts and skips the others (id -1, patch
+  141), the CPU computes the rest, and nothing is read back or uploaded per
+  token. llama.cpp's own cache, which picks experts while it runs, uploads
+  100 to 270 GiB per benchmark run over PCIe 3.0 and runs level with the
+  fit's whole layers. Per-expert scales (Gemma 4's `ffn_down_exps.scale`)
+  are kept in scale banks beside the weights; on b11232 the hot path skipped
+  every layer with such scales, so a Gemma 4 list only cost VRAM until patch
+  150 (section 11). On b12734 (header): generation 20.66 -> 25.13 tok/s
+  (Gemma 4 26B-A4B, 4,116 MiB of listed experts) and 24.60 -> 27.08 (Qwen3.6
+  35B-A3B), prompt reading unchanged; KL divergence at one-token batches
+  against the CPU on the plain-text-marker stream below, Gemma 4 0.010896
+  against 0.011815 with the fit's whole layers, Qwen3.6 35B 0.005204
+  against 0.005053. A cached expert's input is quantized as q8_1 and a CPU
+  expert's as q8_K, so the two outputs differ slightly, as for experts in
+  resident layers.
 - **Every dispatch costs ~4.3 us on gfx803, and a MoE token issued ~1,425.**
   The command processor needs ~2.65 us per kernel launch, plus 1.65 us for
   the vector-L1 invalidate slot (section 4), however small the kernel; a
@@ -1667,7 +2344,8 @@ bullets are the original findings (patches 100-105); the rest build on them.
   of them: the DeltaNet output and alpha projections take their following
   ADD into the matrix-vector kernel through the reshape between them
   (`113-mmv-fuse-add-through-reshape.patch`), the DeltaNet recurrence reads
-  its 2 MiB state from the cache row instead of a copy (`114`), the one-token
+  its 2 MiB state from the cache row instead of a copy (`114`, upstream in
+  b12973 as 7b74cb92d), the one-token
   convolution step and its state update run as one kernel (`115`), and the
   end of each MoE layer (expert sum, shared-expert and residual adds, the
   next RMS norm and its q8_1 quantize) runs as one kernel (`116`). Each is
@@ -1677,7 +2355,10 @@ bullets are the original findings (patches 100-105); the rest build on them.
   tok/s; through Ollama 22.7 -> 24.2 tok/s with prompt speed unchanged.
   Arithmetic is unchanged: greedy output byte-identical on four models, and
   llama-perplexity at 1-token batches gives the same PPL in every digit with
-  KL divergence 0.
+  KL divergence 0. On b12973, 116's matcher does not fire on Qwen3.6 35B
+  (0 calls in a kernel trace): b12973 builds the shared expert between the
+  expert sum and the layer's tail, so the 35B runs patch 119's reduction
+  instead; re-matching it is open ([b9.md](migration/results/b9.md)).
 - **Decode kernels waited on latency, not bandwidth.** After those fusions a
   Qwen3.6 35B-A3B token runs ~730 kernels with ~10.2 ms of GPU time, and the
   small ones between the GPU splits and the CPU experts mostly wait. Every
@@ -1689,7 +2370,8 @@ bullets are the original findings (patches 100-105); the rest build on them.
   starts at the widest offset the rotated lane already holds the xor
   partner's value (top-k 14.9 -> 12.2 us a call). The one-token DeltaNet
   recurrence kept two loads of its 2 MiB state in flight per wave and then
-  waited out two reductions; with four columns per wave (`134`) a call takes
+  waited out two reductions; with four columns per wave (`134`, not applied
+  on b12973: `patches/ollama/unapplied/`) a call takes
   23.4 us instead of 34.6 (about 180 GB/s). The fp32 router's matrix-vector
   loop waited for each load before issuing the next; unrolled on gfx803
   (`135`) the router takes 17.6 us instead of 20.5. Together about 0.8 ms of
@@ -1731,7 +2413,8 @@ Upstream llama.cpp has no equivalent of the third fix; issue
 quantized-cache slowdown on RDNA4 and was closed as expected behavior.
 
 Three more bugs are not specific to gfx803 but matter most on a small card
-that also drives the display:
+that also drives the display (patches in `patches/ollama/ollama/` and
+`patches/ollama/llama-cpp-server/`):
 
 - **Ollama re-encodes a tool with no arguments** as `"properties": null`, which
   llama.cpp's server rejects with HTTP 400. Coding agents that declare such
@@ -1745,18 +2428,25 @@ that also drives the display:
   about 1.1 GB of VRAM for nothing. With Qwen3.5 9B on the RX 590, a 1080p
   image took the card to 8074 of 8192 MiB; the compositor could no longer pin
   its framebuffers and applications lost their GPU contexts.
-- **Ollama keeps stale free-memory figures on GPUs that start slowly.** Its
-  refresh before each load starts a small llama-server with a 3-second
-  deadline and keeps the old values on a miss. The ROCm library takes about
-  3 s to start on gfx803 and a refresh about 8 s, so Ollama kept counting the
-  memory of unloaded models and, for example, put a vision projector on the
-  CPU because it seemed not to fit on an empty card. The deadline is now twice
-  the first discovery's duration (3-30 s).
+- **Ollama 0.40.21's fit does not count a Gemma 4 assistant drafter.** The
+  fit sizes a draft model by creating a context for it alone; a Gemma 4
+  assistant (the MTP drafter of Gemma 4 26B-A4B) reads its target's KV cache
+  and cannot, so the fit plans as if no drafter were loaded and the drafter
+  goes on the GPU on top of the plan. On the RX 590 at 64k context the
+  drafter takes 425 MiB of weights and a 397-728 MiB compute buffer, and the
+  server aborts at every batch size (8,169 MiB in use at the first decode).
+  Ollama also skips its vision projector pad when `LLAMA_ARG_FIT_TARGET` is
+  set. [`draft-fit-pad.patch`](../patches/ollama/ollama/draft-fit-pad.patch)
+  adds the drafter's tensors plus 448 MiB plus 224 KiB per batch token, and
+  the projector pad, to the fit target in every case.
 
 ROCm's own free-memory figure also leaves out the display's framebuffers on
 this card, so llama.cpp's 1 GiB fitting margin is mostly taken by the desktop
 before a model loads. `start-ollama.sh` sets the margin from amdgpu's in-use
-VRAM counter plus 512 MiB of headroom.
+VRAM counter plus 768 MiB of headroom (`GFX803_OLLAMA_HEADROOM_MIB`). The fit
+does not count the HIP runtime's own memory and the kernels' scratch: at 512
+MiB of headroom the card reached 8,167-8,175 of 8,192 MiB during long prompts
+on b12734 (header of patch 140).
 
 Model choice matters as much as kernels on 8 GB. A hybrid model such as
 Qwen3.5 9B (one full-attention layer in four) runs a 64k context fully on the
@@ -1789,7 +2479,7 @@ What decided those numbers:
   pin the file's pages for the GPU; KFD registers user memory as writable, the
   read-only mapping refuses, the kernel logs `amdgpu: init_user_pages: Failed
   to get user pages: -1`, and the copy falls back to a staged path, one failed
-  pin per 1 MiB chunk. With patch 108's prefetch that is about 6000 failed pins
+  pin per 1 MiB chunk. With patch 108's prefetch (154 on b12973) that is about 6000 failed pins
   a second during a long prompt. Qwen3.6 35B-A3B on 13,227-token prompts:
   192 tok/s mapped, 229 tok/s with `use_mmap false`, generation 1.5-2% faster,
   the same output, no kernel messages. The cost is RAM that cannot be swapped
@@ -1802,7 +2492,7 @@ CPU expert phase is not compute-bound: its 609.5 MB of expert weights per token
 (Q4_K gate, up and down, Q6_K down in half the layers) are read in about 16.7 ms,
 36.5 GB/s, about 90% of the practical DDR4-2800 read rate. The rest of the token
 is GPU work and the roughly 80 GPU/CPU handoffs, the part the decode fusions
-(patches 113-116, 120-122) shorten. Against the CPU backend the model's logits
+(patches 113-116 and 122; 120 and 121 on b11232 only) shorten. Against the CPU backend the model's logits
 differ by a KL divergence of 0.014 (same top token 93.9%), in line with dense models
 that are known to be right on this stack (Qwen3 8B 0.010, Qwen3.5 9B 0.007).
 It is the first local model here that completes Qwen Code's tool-calling
@@ -1825,30 +2515,211 @@ dot instruction keep mmq.
 Each patch header in `patches/ollama/` has the full measurements and
 a reproduction.
 
+### On llama.cpp b12973 and ROCm 10.2
+
+**Stack: 10.2.** Moving to b12973 and the 10.2 base brought the bugs of
+section 4 to the surface (the missing SDMA engine, the paged-memory
+evictions, LLVM 24's Q4_K spills of 0010) and changed llama.cpp's own MoE
+code underneath the b11232 patches. Patch 138 (the masked-row division in
+`flash_attn_combine_results`), 114 and 149 are upstream in b12973; 142 is
+folded into 116, 108, 126 and 143 into 154; 109, 120, 121, 123, 124, 125 and
+134 are not applied (`patches/ollama/unapplied/`, with the reason in its
+README). The results files of each step are
+[b1.md](migration/results/b1.md) to [b9.md](migration/results/b9.md),
+[ov.md](migration/results/ov.md), [p2.md](migration/results/p2.md),
+[p3.md](migration/results/p3.md) and [m2.md](migration/results/m2.md).
+
+- **MoE generation: the CPU experts started only after the whole GPU
+  split.** **all GPUs.** With experts in system RAM a token alternates per
+  layer between a GPU split and a CPU split that reads two of the GPU
+  split's results, the expert input and the selected ids. llama.cpp copies a
+  next split's inputs to the host before the current split runs, but skips
+  those the current split itself writes; they were copied only after the
+  whole GPU split. Once patch 140's slot map lives on the device, the norm,
+  ids, cached experts and shared expert or dense MLP form one split, and the
+  card sat between its last kernel of a layer and the first that reads the
+  CPU's result for 406 us per layer on Gemma 4 26B-A4B (31 waits, 12.6 ms of
+  a ~40 ms token; 190 us on b11232). [`151-sched-early-host-inputs.patch`](../patches/ollama/llama-cpp-sched/151-sched-early-host-inputs.patch)
+  computes such a split as a head that ends after the last node the next
+  split reads and a tail, and issues the device-to-host copies between them.
+  On the 6.4.4 base: generation 24.9 -> 31.8 tok/s on Gemma 4 and 29.5 ->
+  36.6 on Qwen3.6 35B-A3B, 4.8-5.9 tok/s more after 2k and 8k prompts, prompt
+  reads unchanged, greedy texts identical, KL divergence on and off 0
+  ([b7.md](migration/results/b7.md)). `GGML_SCHED_EARLY_HOST_INPUTS=0` turns
+  it off.
+- **MoE prompts: every layer's experts crossed PCIe with the GPU idle.**
+  **all GPUs; needs SDMA on gfx803.** b12734 and b12973 copy a prompt
+  batch's experts in the copy callback, on the compute stream, after reading
+  the router's ids back: about 10 GiB per 1024-token batch of Gemma 4 and
+  13.4 GiB per 2048-token batch of Qwen3.6 35B, all exposed.
+  [`154-moe-expert-prefetch.patch`](../patches/ollama/llama-cpp-sched/154-moe-expert-prefetch.patch)
+  carries b11232's patches 108, 126 and 143 over: whole expert tensors of
+  batches that use almost every expert (tokens x experts per token >= 4 x
+  experts) go into device slots outside the graph allocator, copied by a
+  second backend instance on its own stream while the previous split
+  computes. Three slots by default (`GGML_SCHED_PREFETCH_SLOTS`): with
+  `ROC_CPU_WAIT_FOR_SIGNAL=1` HIP waits for events on the host, and with two
+  slots the device queue never holds more than one split. 2k / 8k prompt
+  reads, tok/s ([b8p.md](migration/results/b8p.md); 10.2 with the SDMA
+  and paged-memory patches: [hostmem.md](migration/results/hostmem.md), first
+  round):
+
+  | | prefetch off | 3 slots | 6.4.4 baseline (2k) |
+  | --- | --- | --- | --- |
+  | Gemma 4, 6.4.4 base | 378.5 / 362.3 | 454.6 / 427.1 | 450.6 |
+  | Gemma 4, 10.2 without the SDMA patch | 359.2 / 347.4 | 363.8 / 346.0 | |
+  | Gemma 4, 10.2 with it | 375.5 / 362.5 | 454.3 / 428.2 | |
+  | Qwen3.6 35B, 6.4.4 base | 475.0 / 462.6 | 585.5 / 571.8 | 596.9 |
+  | Qwen3.6 35B, 10.2 without the SDMA patch | 451.4 / 438.8 | 492.8 / 484.0 | |
+  | Qwen3.6 35B, 10.2 with it | 472.8 / 463.1 | 591.6 / 572.8 | |
+
+  The slots take VRAM from the MoE cache (Gemma 4's cache 3,373 -> 2,556 MiB
+  at 3 slots) and cost generation about 1-2%. KL divergence and texts are
+  identical with the prefetch on, off and at two slots.
+- **Chat-length MoE prompts copied the selected experts with nothing
+  computing.** **all GPUs.** Below 154's threshold (128 tokens of Qwen3.6
+  35B, 64 of Gemma 4) llama.cpp copies only the selected experts, on the
+  compute stream: in a 41-token Qwen3.6 35B prompt (816 ms) the uploads take
+  366 ms and all kernels 255 ms, none overlapping.
+  [`155-moe-filtered-expert-slots.patch`](../patches/ollama/llama-cpp-sched/155-moe-filtered-expert-slots.patch)
+  uploads them into 154's slots on the copy stream one expert tensor ahead of
+  the computation (the up experts cross PCIe while the gate MUL_MAT_ID runs),
+  uploads before the device-to-device copies from the MoE cache so the copy
+  engine changes once per tensor, and moves the whole-tensor threshold to 8 x
+  experts. Prompts of 36-263 tokens take 5-20% less time, long reads and
+  generation are unchanged, KL divergence and texts are bit-identical
+  ([ov.md](migration/results/ov.md)). `GGML_SCHED_FILTERED_SLOTS=0` turns it
+  off.
+- **The expert list served only one-token batches.** Patch 140's fixed
+  tables served one-token batches; every other batch of up to 32 tokens ran
+  all its experts on the CPU, although 2-3 GB of them sat in VRAM. A
+  drafter's verify pass with one draft token is a 2-token batch, so Gemma 4's
+  assistant drafter made generation slower at 76-93% acceptance (25.3 against
+  31.9 tok/s through Ollama).
+  [`159-moe-fixed-tables-small-batches.patch`](../patches/ollama/llama-cpp-sched/159-moe-fixed-tables-small-batches.patch)
+  serves 1 to 4 tokens through the tables (4 because the -1 skip of patch 141
+  exists in `mul_mat_vec_q` and `mul_mat_vec_q_moe`, which GCN uses up to 4
+  tokens): drafter on 20.86 -> 32.38 tok/s short, 19.03 -> 29.69 after 2k;
+  through Ollama 25.3 / 20.4 / 18.6 -> 32.49 / 29.93 / 24.82 (short / after
+  2k / after 8k). The drafter still loses after long prompts beside a
+  desktop, so `Modelfile`s ship it off ([m2.md](migration/results/m2.md)).
+- **MUL_MAT_ID read the weights at expert -1.** **all GPUs.** ggml
+  documents that an id of -1 skips the slot and zeroes the row, and the CPU
+  backend does that, but the HIP kernels take -1 as an index and read memory
+  before the expert tensor: patch 140's split sends the GPU -1 for every
+  expert it does not hold.
+  [`141-mmvq-skip-unselected-expert.patch`](../patches/ollama/llama-cpp/141-mmvq-skip-unselected-expert.patch)
+  writes zero rows for -1 in `mul_mat_vec_q` and `mul_mat_vec_q_moe` and
+  reads no weights. The skipped-id test set (MUL_MAT_ID with -1 ids, also
+  with per-expert scales): 1,248 of 1,248 on b12973; without the patch, NaN
+  rows and a GPU memory fault (read from TC) ([b3.md](migration/results/b3.md),
+  [b9.md](migration/results/b9.md)).
+- **A fully masked attention row came out NaN in the gfx803 kernels.**
+  b12973's own kernels divide through `fattn_normalize`, which writes 0 for
+  an empty row (the fix of b11232's patch 138, upstream). The gfx803
+  attention kernels of patches 102, 129-131, 136, 145 and 153 have their own
+  final division and carry the same guard. `test-backend-ops` with every
+  seventh query row fully masked (gfx803 cases included): 6,517 of 6,517
+  ([b5.md](migration/results/b5.md), [b9.md](migration/results/b9.md)).
+- **Multi-token decode without an int8 dot.** An MTP or drafter verify pass
+  of one draft token is a 2-token batch, and gfx803 builds every byte
+  product of a K-quant dot from `v_mul_i32_i24` and an add: from two columns
+  on the mat-vec is instruction-bound (MUL_MAT q4_K 4096 x 14336: 176 us for
+  one column, 248 for two, 429 for four), and a Qwen3.5 9B verify pass cost
+  1.50x a plain token, so MTP gained 2%. Three patches:
+  [`156-gcn4-mmvq-paired-dot.patch`](../patches/ollama/llama-cpp/156-gcn4-mmvq-paired-dot.patch)
+  packs two weights into 16-bit fields so one `v_mad_i32_i24` makes two byte
+  products (bit-identical; `GGML_CUDA_GCN4_MMVQ_PAIRS=0` turns it off);
+  [`157-gfx803-fattn-decode-two-tokens.patch`](../patches/ollama/llama-cpp/157-gfx803-fattn-decode-two-tokens.patch)
+  lets patch 102's decode attention read each K/V row once for both tokens
+  (`GGML_CUDA_GCN4_FA_DECODE_2TOK=0`);
+  [`158-mtp-draft-vocab-prefix.patch`](../patches/ollama/llama-cpp-sched/158-mtp-draft-vocab-prefix.patch)
+  has the MTP draft head read only the first 98,304 rows of the output
+  matrix (a draft only proposes, and 99.5-99.9% of chat and prose tokens
+  have smaller ids; `LLAMA_MTP_DRAFT_VOCAB=0`). Qwen3.5 9B with MTP 34.1 ->
+  45.9 tok/s, plain decoding 33.3 -> 34.7, Qwen4 MTP 24.5 -> 26.0, Gemma 4
+  with its drafter 26.3 -> 27.5 ([p3.md](migration/results/p3.md)).
+- **Qwen4-35B-A3B generation.** Qwen4 needs b12969 or newer (it is why the
+  stack moved to b12973). A kernel trace of its one-token decodes on the RX
+  590 put 7.4 ms of a 52.5 ms token in 161 BF16 hyper-connection mat-vecs
+  per token at about 90 GB/s, 16.3 ms in the card waiting for the CPU
+  experts while the shared expert waited behind them, and 11.7 ms in launch
+  gaps between ~2,050 small dispatches.
+  [`160-gcn4-bf16-mmvf.patch`](../patches/ollama/llama-cpp/160-gcn4-bf16-mmvf.patch)
+  gives gfx803 a BF16 mat-vec that sizes a row's lanes by its length
+  (`GGML_CUDA_GCN4_BF16_MMVF=0`);
+  [`161-moe-shared-expert-host-overlap.patch`](../patches/ollama/llama-cpp-sched/161-moe-shared-expert-host-overlap.patch)
+  runs the shared expert while the CPU computes the routed experts, also in
+  layers without a cache lookup (all GPUs; `LLAMA_MOE_OVERLAP=0`);
+  [`162-gcn4-qwen4-hc-fusion.patch`](../patches/ollama/llama-cpp/162-gcn4-qwen4-hc-fusion.patch)
+  runs each hyper-connection mix and combine as three kernels instead of
+  eight, same bits (`GGML_CUDA_GCN4_HC_FUSION=0`). Together: 20.56 -> 24.38
+  tok/s under `-fit` (+18.6%), 22.09 -> 27.10 at `start-qwen4.sh`'s
+  settings ([p2.md](migration/results/p2.md)). On the b12973 image Qwen4
+  through HIP beats the Vulkan backend of the same llama.cpp in the same
+  session: generation 20.6 against 20.2 tok/s, with MTP 24.5 against 23.4,
+  a 2.6k prompt 280 against 171 tok/s, KL divergence against the CPU 0.0125
+  against 0.0132 ([b9.md](migration/results/b9.md)).
+- **Patch 100's table on LLVM 24.** With the Q4_K spills fixed in the
+  compiler (0010, section 4), the gfx803 MMQ tile table of patch 100 drops
+  the Q5_K and Q6_K tiles wider than 32 columns again: on the 10.2 base the
+  narrow table takes 0.59-0.99x the time at 48-127 columns and is equal
+  elsewhere, KL divergence unchanged ([p100.md](migration/results/p100.md)).
+
+### Gemma 4 KL divergence: two token streams
+
+**Stack: both. Checked: no backend defect.**
+
+The KL divergence of Gemma 4 26B-A4B's next-token distributions against the
+CPU backend reads about 0.011 in some places of this repository and
+0.030-0.035 in others. Both are right; they measure different token streams,
+and only figures from the same stream compare.
+
+- **Turn markers as plain text.** The reference texts are chat transcripts
+  in Gemma 4's template. The b11232 `llama-perplexity` used on the 6.4.4
+  stack tokenized the turn markers as text: `<|turn>user` became six
+  ordinary tokens (2, 236820, 236909, 887, 236813, 2364). On that stream
+  (CPU perplexity 1.6432) the 6.4.4 stack read 0.012253 at the default
+  batch, 0.013736 with one token per batch and 0.010364 with its hot-expert
+  list; b12734 read 0.011192 at the default batch and 0.011815 with one
+  token per batch, and the expert-list figures above (0.010896 with the
+  list) are on this stream too.
+- **Turn markers as control tokens.** The newer `llama-perplexity` parses
+  them as the model's control tokens (2, 105, 2364), as the model sees them
+  in real use. On that stream both stacks read 0.030-0.035 (6.4.4: 0.035;
+  b12734: 0.034021 at the default batch, 0.030069 with one token per batch;
+  b12973: 0.029214 with one token per batch), with single tokens at 15-25
+  nats; CPU perplexity 2.1593, the card's 2.2461.
+
+The control-token figure is higher because the model is ill-conditioned at
+its turn markers, not because the GPU is wrong. On that stream the 119
+positions within three tokens of a marker average 0.794 and carry 47% of the
+total, while the other 6,019 positions average 0.0178. The CPU backend
+disagrees with itself as much: the CPU at one token per batch against the CPU
+at its default batch reads 0.0373, with a single token at 14.07. Followed
+layer by layer, the GPU's error against a float64 computation is about half
+the CPU's at layer 0, and the MoE of layer 14 amplifies whatever input
+difference it gets about tenfold at those positions
+([b1.md](migration/results/b1.md), [b2.md](migration/results/b2.md),
+[BASELINE.md](migration/BASELINE.md)). Plain prose (no chat template) gives
+figures higher again, 0.30-0.46 against the CPU; those are
+quoted above only to compare a patch with its own absence on the same text.
+
+To check a change on Gemma 4, compare it against the figure of the same
+stream at the same batch size: the plain-text-marker stream with the old
+reference, or the control-token stream with the new one.
+
 ## 10. Open questions
 
-- Why the binary Winograd kernels fail on gfx803 (they are disabled, not
-  fixed). Candidates: their persistent launch, or wrong cache/release fields in
-  their converted code-object metadata on gfx8.
-- Why the patched HSA runtime's va-reuse-defer change page-faults on gfx803
-  (GEGLU op test, wide GEMMs then a transposed copy, llama-server mid-prompt).
-  The images do not build it. The reproducers are
-  `gfx803_unet_check.py --only GEGLU` and the wide-GEMM-then-transposed-copy
-  sequence described in section 4, run against a `libhsa-runtime64` built
-  from ROCR-Runtime `rocm-6.4.4` with `patches/rocr/va-reuse-defer.sh` (commit
-  `0e67b7d`), with the desktop stopped (a fault storm can freeze it).
-- Whether PyTorch's group_norm computes wrong weight and bias gradients on
-  gfx9 for a spatial size of 1 and more than 128 rows:
-  `GammaBeta1dBackwardCUDAKernel2` reduces a 32-wide tile with shuffles over
-  `C10_WARP_SIZE` lanes, which upstream sets to 64 there (section 5). That
-  would be an upstream bug; not tested, as there is no gfx9 card here.
-- Why llama.cpp's SDWA dot product (patch 104) is slower than the compiler's
+Each item names the stack it was seen on.
+
+- **both.** Why llama.cpp's SDWA dot product (patch 104) is slower than the compiler's
   code in the prompt kernels, for table-lookup operands and for 2-token decode.
-- Whether the decode kernels (mmvq) beat the prompt kernels (mmq) for 9-16
+- **both.** Whether the decode kernels (mmvq) beat the prompt kernels (mmq) for 9-16
   tokens on gfx803; llama.cpp switches at 8.
-- fp16 LoRA training in ComfyUI (only short runs so far).
-- An intermittent GPU memory fault in SD 1.5 LoRA training on AMD's stock HSA
-  runtime. Two of sixteen runs of 120-300 steps (same image and data) died, at
+- **both.** fp16 LoRA training in ComfyUI (only short runs so far).
+- **6.4.4.** An intermittent GPU memory fault in SD 1.5 LoRA training on AMD's
+  stock HSA runtime. Two of sixteen runs of 120-300 steps (same image and data) died, at
   steps 32 and 74, with `Memory access fault ... Page not present` and amdgpu
   `VM fault ... read from 'TC'` lines, without a GPU reset; the loss was healthy up
   to that point and nothing was NaN. To reproduce, run 300-step
@@ -1871,7 +2742,7 @@ a reproduction.
   first fault two of the addresses were exactly 8 GiB minus one page apart.
   That points at a kernel that builds a pointer from a wrongly read or stale
   upper half, or at a mapping that is briefly absent, and not at a plain
-  out-of-bounds index. The kernel is not identified. Sections 2 and 4 describe
+  out-of-bounds index. The kernel is not identified. Sections 4 and 11 describe
   the known sources of faults of this kind on this card; the stale vector L1 of
   section 4 would produce a stale upper half. With that fix, 25 300-step runs
   in the setup the faults occurred in completed without a fault (six
@@ -1885,24 +2756,306 @@ a reproduction.
   completed without a fault. Those runs do not execute PyTorch's attention
   kernels, so they show that the default setup has not reproduced the fault,
   not that the fix cured it.
-- Why images are slow to read: a 1080p image (about 2000 tokens) takes 56 s
-  with Qwen3.5 9B, against about 15 s for 2000 text tokens.
+- **both.** Why images are slow to read: a 1080p image (about 2000 tokens) takes 56 s
+  with Qwen3.5 9B, against about 15 s for 2000 text tokens (measured on
+  b11232).
+- **10.2.** The queue evictions left after the paged-memory patch (section 4):
+  a few requests in a hundred still lose about a second when host compaction
+  moves pages of the model's pinned host buffer. The 6.4.4 stack stalls the
+  same way. Whether turning off proactive compaction
+  (`vm.compaction_proactiveness=0`) removes them is not measured.
+- **10.2.** Why the shim's fp32 GEMM at m=64, n=1280, k=23040 was bimodally
+  slow under LLVM 24 before the interior-tile change (section 1).
+- **10.2.** Whether LLVM patch 0009 costs speed in PyTorch's bf16 AbsMax and
+  AbsMin reductions: they grow from 48 to 52 VGPRs, which crosses gfx8's
+  occupancy step from 5 to 4 waves per SIMD (static count,
+  [r3.md](migration/results/r3.md)); not timed on the card.
+- **10.2.** 21 of the 74 Tensile solutions with WorkGroupMapping above 1 (13
+  fp32, all 8 fp64) have empty size tables, so rocBLAS never selects them and
+  the WGM fix of section 1 is not exercised on them.
+- **10.2.** Gemma 4's assistant drafter beside a desktop: it wins short
+  answers but halves the expert list cache the fit leaves, and after long
+  prompts it loses (64k context: -7.6% after 2k, -4.7% after 8k), so the
+  Modelfiles ship it off ([m2.md](migration/results/m2.md)). Headless it wins
+  at every length (64k +7.8% short).
+- **10.2.** Patch 116's fusion does not match the b12973 graph of Qwen3.6
+  35B-A3B (section 9), and the short-context decode attention at head size 256
+  is 23% slower under LLVM 24 (section 4).
+
+## 11. Fixed on the ROCm 6.4.4 stack only
+
+**Stack: 6.4.4.** The fixes below live on the
+[`rocm-6.4.4` branch](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4).
+The code each one fixed is gone on 10.2, no longer reaches gfx803 there, or
+is not part of the 10.2 images, so it has no counterpart in this tree. They
+stay here because the 6.4.4 images still carry them, and because the same
+bug can come back where the old code is used again.
+
+### MIOpen's binary Winograd kernels: memory corruption and GPU hangs
+
+**Symptoms.** Two, from one cause:
+
+- *Corruption.* Some cached SD 1.5 latents were garbage (standard deviation
+  from 80 up to 6.6 million, against a healthy 4.5), and training on them gave
+  a loss of 0.6-1.2. Encoding the same images again corrupted a different
+  subset; on the CPU, none.
+- *Hangs.* Under sustained training load the GPU stalled: 100% busy while power
+  fell from about 170 W to 95 W, one dispatch in flight that never completed,
+  then a driver timeout and reset that often failed to recover the display.
+  The host crashes of [section 3](#3-host-crashes-gpu-resets-and-host-caveats)
+  are most likely the same failure.
+
+**Cause.** MIOpen 3.4's two binary Winograd solvers, `ConvBinWinogradRxS` and
+`ConvBinWinograd3x3U`, are its first choice for nearly every fp32 3x3
+convolution on gfx803. Both run hand-written GCN assembly with a persistent
+launch (one 512-thread workgroup per CU, all 64 KiB of LDS each, raised wave
+priority).
+
+- Every decoded hang ([`tools/gpu-hang-capture/`](../tools/gpu-hang-capture/))
+  had `ConvBinWinogradRxS` as the stuck dispatch, with identical code bytes
+  across captures, while the shader clock jumped to its top state and power
+  fell: the waves were waiting, not executing.
+- In the corruption, memory last written by the Winograd kernel *reverts to
+  that kernel's data* after later kernels overwrite it. In the VAE encoder, when
+  PyTorch's caching allocator reused the encoder output's block for the log-
+  variance, every wrong element equaled the old encoder value at the same
+  address (333 of 333, 335 of 335, 328 of 328 in three runs); keeping the
+  encoder output alive made everything correct. The errors come in runs of 4
+  floats, one 16-byte store.
+- `MIOPEN_DEBUG_CONV_WINOGRAD=0` removes both: 0 of 10 corrupt encodes, and a
+  45-minute full-load stress run that had crashed 5 times out of 5 ran clean.
+  Disabling only `ConvBinWinogradRxS` is not enough (7 of 10 still corrupt),
+  because MIOpen falls back to `ConvBinWinograd3x3U` from the same family.
+
+What it is not: not a copy race (still wrong after a full synchronize, and wrong
+when read by a GPU kernel), not the shim, not the patched runtime, not kernel
+ordering (same with `AMD_SERIALIZE_KERNEL=3`). Bounding the kernel's output
+buffer descriptor to the real size, and marking its stores `glc`, changed
+nothing; every MIOpen gfx8 assembly kernel uses the same descriptor format, so
+the persistent launch is what sets these two apart. The kernel-level root cause
+is unknown (candidates: the persistent launch, or wrong cache or release fields
+in their converted code-object metadata on gfx8).
+
+**Fix.** [`winograd-bin-gfx803-disable.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/miopen/winograd-bin-gfx803-disable.patch)
+makes both solvers not applicable on gfx803, so MIOpen uses its GEMM solvers
+(which run on the shim), and the HIP Winograd F(2x3) solver of
+[section 2](#2-miopen) takes the 3x3 convolutions back. MIOpen 3.6.2 on 10.2
+offers the binary solvers to gfx9 and newer only.
+[`winograd-fused-conv-miscompute.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/miopen/winograd-fused-conv-miscompute.patch)
+narrows `ConvBinWinogradRxSFused`, the fused variant behind the
+convolution-activation fusion, to true 3x3 filters: it was selected for a 1x1
+pointwise convolution of an audio encoder and returned output with a cosine
+similarity of 0.79-0.86 to the CPU's. That solver is gone in MIOpen 3.6.2.
+
+**Check.** Encode a few images with the SD 1.5 VAE on GPU and CPU and compare
+`latent_dist.std`, not only the mean: the corruption showed only in the std.
+
+### PyTorch 2.8: one patch per kernel that assumed 32-lane warps
+
+The 10.2 stack fixes the whole class with one patch (section 5); PyTorch 2.8
+on the 6.4.4 stack had one patch per kernel, each reproduced on the card
+before the fix and clean after it. A global `C10_WARP_SIZE` of 64 was not an
+option on 2.8: group_norm's weight and bias gradients then came out about 100%
+wrong for a spatial size of 1 and more than 128 rows
+(`GammaBeta1dBackwardCUDAKernel2` reduced a fixed 32x16 block with
+full-wavefront shuffles; 2.15 reduces it with `ReduceSum32`).
+
+- [`gfx803-layer-norm-warp-size.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-layer-norm-warp-size.patch):
+  the vectorized forward kernel ran 64-wide rows of threads in which only lanes
+  0-31 reached the cross-warp reduction, so the mean and variance left out half
+  of each row; the backward kernel allocated shared memory for 4 warps where
+  its block reduction writes 8. After it, layer_norm matches the CPU in 80 of
+  80 runs (forward error 2.5e-6, backward 2.7e-7).
+- [`gfx803-topk-scan-warp-size.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-topk-scan-warp-size.patch):
+  `torch.topk` hung and reset the GPU. gatherTopK's binary prefix scan votes
+  with a 64-bit ballot but numbers warps by `C10_WARP_SIZE`, so lanes 32-63
+  formed a warp whose count nobody wrote, and the kernel's
+  `CUDA_KERNEL_ASSERT(writeIndex < outputSliceSize)` trapped (a reset with
+  compute-wave save and restore off, see
+  [the trap section](#a-device-side-trap-resets-the-gpu-when-compute-wave-save-and-restore-is-off)).
+  After it, 798 of 798 cases match the CPU, and Hugging Face's top-k, top-p
+  and min-p filters keep the same tokens in 150 of 150 trials.
+- [`gfx803-index-put-warp-size.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-index-put-warp-size.patch):
+  `index_put_(..., accumulate=True)` lost half of each block's sorted
+  indices: off by up to 4.9 with 1000 indices into 1000 slots and by 175 with
+  3 million, against a CPU error below 3e-4.
+- [`gfx803-embedding-backward-row-width.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-embedding-backward-row-width.patch):
+  the backward of `F.embedding` with at most 3072 indices returned weight
+  gradients off by 2.7 to 26 in fp32, and some shapes ended the process with
+  a GPU memory access fault: rows laid out 32 apart in a launch 64 wide.
+- [`gfx803-sparse-coalesce-block-width.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-sparse-coalesce-block-width.patch):
+  sparse `coalesce()` never wrote features 160 and up of every 256-wide tile
+  (23 failing cases before, none after).
+- [`gfx803-logical-warp-smem.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-logical-warp-smem.patch):
+  softmax and log_softmax backward read uninitialised shared memory at some
+  large dimensions (`log_softmax` fp16 at 9672: backward error 0.11; 13
+  failing cases before, none after).
+- [`gfx803-rocprim-private-namespace.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/pytorch/gfx803-rocprim-private-namespace.patch):
+  `nonzero`, boolean-mask indexing, `unique`, `randperm`, integer
+  `cumsum`, `searchsorted` and long sorts failed with `invalid device
+  function`. ROCm 6.4.4's rocSPARSE, which has no gfx803 code, exported 31
+  rocPRIM kernel handles that libtorch_hip exports too; HIP kept rocSPARSE's
+  registration, so the launch found no kernel. The patch compiles torch's HIP
+  code with `-Drocprim=at_hip_rocprim`; a check of these ops went from 67 to
+  118 of 118. On 10.2 no library exports rocPRIM kernel symbols.
+
+### The small-GEMM dispatch patch
+
+[`small-gemm-assembly-miscompute.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/rocblas/small-gemm-assembly-miscompute.patch)
+makes Tensile prefer a HIP source kernel for strided-batched fp32 GEMMs whose
+every dimension is small (the assembly kernels were right from about 48x48x48
+up). It was written while gfx803's
+assembly kernels returned wrong results at those sizes, before the cause was
+known: the stale vector L1 of section 4, which the runtime's cache invalidate
+fixes. It took ONNX Runtime's test failures from 96 to 12, and stays on 6.4.4
+because the source kernels are faster there at those sizes. On 10.2 every
+solution is right at those sizes without it (section 1). Investigation:
+[`docs/history/KERNEL_BUGS-6.4.4.md`](history/KERNEL_BUGS-6.4.4.md).
+
+### The WorkGroupMapping rewrite
+
+[`wgm-miscompute.sh`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/rocblas/wgm-miscompute.sh) rewrites every
+WorkGroupMapping above 1 in rocBLAS's gfx803 logic files to 1 before Tensile
+builds them. It avoids the register clash of section 1 instead of fixing it,
+and costs speed in the source-kernel solutions that the same edit reaches; the
+10.2 stack fixes the kernel writer instead
+([`tensile-gfx803-wgm-vgpr-clobber-10.2.patch`](../patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch)).
+
+### MIGraphX and ONNX Runtime
+
+The 10.2 images build neither. The 6.4.4 images carry:
+
+- [`dpp-int32-sum-gfx8.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/migraphx/dpp-int32-sum-gfx8.patch):
+  MIGraphX's DPP reduction for int32 emitted `v_add_u32 ... row_shr`, which
+  does not assemble for gfx8, so every int32 `reduce_sum` failed to compile.
+- [`rocblas-compute-fp32-gfx803.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/migraphx/rocblas-compute-fp32-gfx803.patch):
+  MIGraphX asked rocBLAS for fp16 compute on gfx803, so fp16 `dot`
+  accumulated in fp16 and was off by 0.7% to 1% instead of 0.02%.
+- [`parse-resize-fixes.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/migraphx/parse-resize-fixes.patch):
+  two Resize parser fixes from upstream `develop` that the release branch
+  lacked (`keep_aspect_ratio_policy="stretch"` was rejected whenever the
+  attribute was present).
+- [`topk-safe-small-k-smem-bound.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/onnxruntime/topk-safe-small-k-smem-bound.patch):
+  ONNX Runtime's TopK with `sorted = 0` asked for shared memory that grows
+  with K and failed with `hipErrorInvalidValue` above K of about 7,800; the
+  patch sends those requests to the radix kernel (20 of 20 cases pass).
+- [`topk-radix-tiebreak-nondeterministic.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/onnxruntime/topk-radix-tiebreak-nondeterministic.patch):
+  the small-K TopK picked a different winner among exactly tied candidates
+  from run to run on identical input; the patch replaces that dispatch with a
+  self-contained kernel.
+- [`mha-basic-mode-no-viable-op.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/onnxruntime/mha-basic-mode-no-viable-op.patch):
+  MultiHeadAttention's generic pipeline, the only one without Composable
+  Kernel, refused to run whenever the query length was above 1; the patch
+  transposes Q, K and V into the layout its GEMMs need.
+
+MIGraphX's and ONNX Runtime's precompiled kernels were never checked for the
+gfx8 code generation bugs of section 4.
+
+### The va-reuse-defer runtime change (not built)
+
+Schaka's gfx803 tree patches the HSA runtime with a "va-reuse-defer" change to
+how freed GPU virtual addresses are reused
+([`patches/rocr/va-reuse-defer.sh`](https://github.com/spy1134/rocm-gfx803/blob/0e67b7d/patches/rocr/va-reuse-defer.sh)
+at commit `0e67b7d`), written for MIOpen's reduction kernels reading stale
+data when a freed address was reused at once. Neither stack builds it. The
+bug it was written for is the stale vector L1 of section 4, which the CLR
+patch fixes. And it page-faults on this card ("Page not present", writes from
+the texture cache) where the stock runtime passes: a GEGLU op test
+(`gfx803_unet_check.py --only GEGLU`), wide GEMMs followed by a
+4.9M-element transposed copy, and llama-server mid-prompt (a 17k-token request
+on Qwen3.5 9B: ten `VM fault ... write from 'TC*'` lines, then an interrupt
+ring overflow); a storm of such faults in several processes froze the desktop
+until a reboot. The GEGLU test still faults with the CLR fix in place, so the
+faults are the patch's own; why it faults on gfx803 is not known.
+
+### llama.cpp b11232 patches with no b12973 counterpart
+
+- **Gemma 4's per-expert scales went to system RAM**
+  ([`149-moe-expert-scales-in-vram.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/ollama/llama-cpp-sched/149-moe-expert-scales-in-vram.patch)).
+  llama.cpp's pattern for experts in RAM, matched with `std::regex_search`,
+  also caught `blk.N.ffn_down_exps.scale`, so each of the ~24 layers with
+  experts in RAM made a blocking 512-byte upload (about 66 us); the patch ends
+  the patterns with `(?!\.scale)`: Gemma 4 26B-A4B generation 22.0 -> 22.6
+  tok/s, same greedy text. b12973 places the scales with their weights.
+- **A hot-expert list made Gemma 4 slower**
+  ([`150-moe-hot-expert-scales.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/ollama/llama-cpp-sched/150-moe-hot-expert-scales.patch)).
+  Patch 140 on b11232 took the hot path only for layers without expert
+  scales, and every Gemma 4 layer has one, so a list moved all 30 layers'
+  experts to RAM and filled the VRAM with copies nothing read (21.3 tok/s
+  against 22.6 without a list). The patch applies the scale once, by the
+  selected ids, after the GPU and CPU outputs are added: at a 64k context,
+  22.2 -> 24.7 tok/s with 1.7 GB of hot experts beside KDE, 24.9 -> 29.5
+  with 3.0 GB. On b12973 patch 140 keeps scale banks beside the weights
+  instead (section 9).
+- **Ollama kept stale free-memory figures on GPUs that start slowly**
+  ([`gpu-refresh-timeout.patch`](https://github.com/spy1134/rocm-gfx803/blob/rocm-6.4.4/patches/ollama/ollama/gpu-refresh-timeout.patch)).
+  Ollama 0.35.1 refreshed free memory before each load with a 3-second
+  deadline and kept the old values on a miss; on gfx803 a refresh took about
+  8 s, so it counted the memory of unloaded models. The patch set the deadline
+  to twice the first discovery's duration (3-30 s). Its problem does not occur
+  on Ollama 0.40.19 and later ([b2.md](migration/results/b2.md)).
+- **Batched host copies**
+  ([`unapplied/109-sched-batched-host-copies.patch`](../patches/ollama/unapplied/109-sched-batched-host-copies.patch)):
+  section 9; measured on b11232 and kept in this tree, not applied on b12973
+  (the README of that directory gives the reason).
+
+### Other 6.4.4 versions
+
+The 6.4.4 stack's own builds of fixes that 10.2 carries as `-10.2` files
+(the four LLVM patches, the CLR cache invalidate, the ockl atomics, MIOpen's
+BatchNorm, reduction and grouped-convolution patches, the HIP Winograd solver,
+the int8 GEMM routing) are on the branch under the same directories.
 
 ## Tools
 
-- [`tools/gpu-hang-capture/`](../tools/gpu-hang-capture/): a 2-second GPU
-  monitor, a watcher that captures a stuck compute queue's registers and
-  in-flight dispatch packets within seconds (before the driver's reset erases
-  them), and a decoder that names the stuck kernel. This is how the Winograd
-  kernels were identified. Never read `/sys/kernel/debug/kfd/mqds` while queues
-  are active: on this kernel it oopses and turns a GPU hang into a host lockup.
-- [`tools/ComfyUI-gfx803-attention/`](../tools/ComfyUI-gfx803-attention/): the
-  optional ComfyUI node with gfx803 attention, GroupNorm and GEGLU kernels
-  (section 6); its kernel sources are in `tools/`.
-- [`tools/tc-staleness/`](../tools/tc-staleness/): probes for the stale vector L1
-  of section 4; `probe_rocblas.py` is the one that fails without the fix.
+[`tools/README.md`](../tools/README.md) lists every tool with where it runs.
+The ones this document cites:
+
+- [`tools/gate/`](../tools/gate/): the checks each step of the move to ROCm
+  10.2 had to pass, by layer: `bringup/` (rocminfo, HIP and HSA vector adds,
+  queue sizes, image calls), `runtime/` (cache maintenance across dispatches,
+  device printf, queue eviction, copies under churn, pageable memory),
+  `compiler/` (one card reproducer per patch in `patches/llvm`), `blas/`
+  (rocBLAS, the shim and rocSOLVER without PyTorch, the WorkGroupMapping
+  sweep, the small-GEMM sweep), `miopen/` (fusion, BatchNorm, convolutions,
+  which comgr MIOpen loads) and `pytorch/` (warp-size kernels,
+  `torch._int_mm`, the compiler reproducers, torchaudio). Each has a README.
+- [`tools/llm-bench/`](../tools/llm-bench/): LLM speed and greedy text
+  through Ollama or llama-server (`llmbench.py`: a fixed greedy prompt set,
+  2k and 8k prompts), per-position KL divergence between two
+  `llama-perplexity` base files with the worst positions in context
+  (`kldpos.py`, used for the Gemma 4 turn-marker analysis), and a comparison
+  of two runs' greedy texts (`textcmp.py`).
+- [`tools/sdxl-check/`](../tools/sdxl-check/): a fixed SDXL run against a
+  baseline (`sdxl.py`, `sdxl_compare.py`), and one UNet evaluation compared
+  block by block against a float32 CPU reference (`unet_eval.py`,
+  `unet_compare.py`).
+- [`tools/copy-overlap/bwprobe.hip`](../tools/copy-overlap/bwprobe.hip):
+  host-to-device bandwidth and copy/compute overlap on two streams, the
+  measurement behind the SDMA findings of section 4.
+- [`tools/tc-staleness/`](../tools/tc-staleness/): probes for the stale vector
+  L1 of section 4; `probe_rocblas.py` is the one that fails without the fix.
 - [`tools/correctness-suite/`](../tools/correctness-suite/): the operation
   checks, including the BatchNorm and activation backward sweeps and
   `pytorch/linalg_check.py`.
 - [`training/gfx803_unet_check.py`](../training/gfx803_unet_check.py):
   the op-by-op and whole-UNet check against a float64 CPU reference.
+- [`tools/unet_breakdown.py`](../tools/unet_breakdown.py): an SD 1.5 UNet step
+  broken down by operation type.
+- [`tools/moe_hot_calibrate.py`](../tools/moe_hot_calibrate.py): chooses an
+  Ollama MoE model's expert list (patch 140) from chat transcripts.
+- [`runtime/check-image.sh`](../runtime/check-image.sh): the image's own
+  end-state check, without a GPU: one torch, gfx803-only code objects, each
+  rebuilt library found once, patch markers, the compiler still generating the
+  patched gfx8 code.
+- [`tools/gpu-hang-capture/`](../tools/gpu-hang-capture/): a 2-second GPU
+  monitor, a watcher that captures a stuck compute queue's registers and
+  in-flight dispatch packets within seconds (before the driver's reset erases
+  them), and a decoder that names the stuck kernel. This is how the binary
+  Winograd kernels of section 11 were identified. Never read
+  `/sys/kernel/debug/kfd/mqds` while queues are active: on this kernel it
+  oopses and turns a GPU hang into a host lockup.
+- [`tools/ComfyUI-gfx803-attention/`](../tools/ComfyUI-gfx803-attention/): the
+  ComfyUI node with gfx803 attention, GroupNorm and GEGLU kernels
+  (section 6); its kernel sources are in `tools/`.
+
