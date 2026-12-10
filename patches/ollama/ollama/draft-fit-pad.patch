@@ -2,8 +2,6 @@ Ollama v0.40.21 (commit e0e73013): count a Gemma 4 assistant draft model and a
 GPU vision projector in llama.cpp's fit target, also when the user sets the
 target, so the server does not run the card out of memory.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
-
 WHY
 ---
 llama.cpp's fit chooses how many layers and experts go on the GPU so that
@@ -41,6 +39,18 @@ projector pad and the draft pad are now added to the fit target from Ollama's
 own launch settings, from the inherited LLAMA_ARG_FIT_TARGET, or to 0 when
 neither is set. Unit tests included; the api, discover and llm package tests
 pass.
+
+VERIFIED ON REAL HARDWARE
+-------------------------
+RX 590, image rocm-gfx803-ollama c1323a06852e, Gemma 4 26B A4B heretic-ara
+Q4_K_M with the Q8_0 assistant, request option draft_num_predict 1, q8_0 KV
+cache, expert list cache, fit target 768 MiB; short answers, then a 2k and an
+8k prompt. Peak VRAM headless 7,445 MiB (64k context, batch 1024) and 7,150
+MiB (32k, batch 512); with 950 MiB held by another process 7,446 and 7,147
+MiB of 8,192, no allocation failure. With the 950 MiB held, the runs
+without the draft model leave 589 (64k) and 728 MiB (32k) free at peak, the
+runs with it 746 and 1,045 MiB: the pad reserves 160-320 MiB more than the
+draft model uses.
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
 index d4a6dd610..970fdd0bd 100644
