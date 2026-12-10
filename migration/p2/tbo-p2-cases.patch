@@ -1,0 +1,96 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5444,6 +5444,62 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     }
+ };
+ 
++// qwen4exp's hyper-connection mix and combine as the model builds them (llama_model_qwen4exp::graph::build_hc_mix
++// and build_hc_combine with fused hc_pre/hc_post): BF16 down/inject and up matrices, the 1/hc scale before the
++// lo/inject split, silu, the gated stream mean, then 2*sigmoid(inject) into hc_post
++struct test_qwen4_hc_mix : public test_case {
++    const int64_t n_embd;
++    const int64_t n_lo;
++    const int64_t n_tokens;
++
++    test_qwen4_hc_mix(int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1)
++        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DSV4_HC_POST";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t n_hc = 4;
++
++        ggml_tensor * res_hc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
++        ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
++        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_hc*n_embd, n_lo + n_hc);
++        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_lo, n_hc*n_embd);
++
++        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res_hc, 1e-6f), w_norm);
++        xn = ggml_reshape_2d(ctx, xn, n_hc*n_embd, n_tokens);
++
++        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/(float) n_hc);
++        ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
++        ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, n_hc, n_tokens, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
++        ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
++
++        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn, n_embd, n_hc, n_tokens), ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens),
++                1.0f/(float) n_hc);
++
++        ggml_tensor * block_out = ggml_add(ctx, mixed, blk);
++        ggml_tensor * post_w    = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        ggml_tensor * out = ggml_dsv4_hc_post(ctx, block_out, res_hc, post_w, nullptr);
++
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_dsv4_hc_chain : public test_case {
+     const ggml_type wtype;
+     const int64_t   n_embd;
+@@ -12498,6 +12554,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
+         }
+     }
++    for (int64_t n_tokens : {1, 2, 3}) {
++        test_cases.emplace_back(new test_qwen4_hc_mix(2048, 256, n_tokens)); // Qwen4-35B-A3B decode and MTP verify
++        test_cases.emplace_back(new test_qwen4_hc_mix(64, 256, n_tokens));
++    }
++    test_cases.emplace_back(new test_qwen4_hc_mix(2048, 260, 1));
+ 
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+         // blocks with extra cells and scores (k-pool)
+@@ -14220,6 +14281,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // BF16 mat-vec shapes of Qwen4's hyper-connections and the K ranges of the gfx803 BF16 mat-vec kernel
++    for (int n : {1, 2}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  260, n, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   77, n,   72, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  129, n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   33, n, 4104, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   64, n,  250, {1, 1}, {1, 1}));
++    }
++
+     // BF16 matrices of few rows and a long K at small batch sizes (MMVF instead of MMF)
+     for (int n : {2, 3, 4, 5, 8}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  320, n, 10240, {1, 1}, {1, 1}));
