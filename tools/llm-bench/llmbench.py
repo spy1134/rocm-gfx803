@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """llmbench.py ollama|server MODEL LABEL OUTDIR [NPRED]: greedy text of a fixed prompt set and prompt/generation speed.
-(migration/b1/llmbench.py; SHORT=1 skips the 2k and 8k prompts.)
+(SHORT=1 skips the 2k and 8k prompts.)
 
 ollama: MODEL is an Ollama tag, requests go to /api/chat on 127.0.0.1:11434 with thinking off.
 server: MODEL is ignored, requests go to llama-server's /v1/chat/completions on 127.0.0.1:8091 (SERVER_URL overrides)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sdxl_compare.py NEW_OUT BASE_OUT: the latents and images of a fixed SDXL run (migration/phase0/sdxl.py) against
+"""sdxl_compare.py NEW_OUT BASE_OUT: the latents and images of a fixed SDXL run (sdxl.py) against
 the baseline's.
 
 NEW_OUT and BASE_OUT are ComfyUI output folders holding sdxl_runN_*.png and latents/sdxl_runN_*.latent. Prints, per

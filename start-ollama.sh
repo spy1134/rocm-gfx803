@@ -33,9 +33,11 @@
 # With a list of its most-used experts in $OLLAMA_DATA/moe-hot/ (named after
 # the model's blob, sha256-<digest>.hot; made by tools/moe_hot_calibrate.py),
 # the VRAM left after the rest of the model holds those experts instead of
-# whole layers of them, and the CPU computes the others: on the ROCm 6.4.4
-# stack Qwen3.6 35B-A3B generated 39 instead of 34 tok/s. A model without a
-# list loads as before.
+# whole layers of them, and the CPU computes the others: measured with the list
+# cache alone, Gemma 4 26B-A4B generated 25.1 instead of 20.7 tok/s and
+# Qwen3.6 35B-A3B 27.1 instead of 24.6 (docs/migration/results/b3.md; the
+# later scheduler patches raise both further). A model without a list loads
+# as before.
 #
 # The 8-bit KV cache halves the context's VRAM, which on an 8 GB card decides
 # whether a model's context fits beside it at all: Qwen3 8B at 16k needs 2.3 GB

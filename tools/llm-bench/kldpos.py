@@ -5,10 +5,11 @@ kldpos.py BASE.bin OTHER.bin [GGUF] [--top N] [--dump FILE.npz]
 
 Both files must hold the same token stream (llama-perplexity --kl-divergence-base output). For every scored
 position the script computes KL(base || other), the NLL of the next token under each, and the top token of each;
-it prints the N largest positions with their context (detokenized when a GGUF is given) and the distribution of
+it prints the N largest positions with their context (detokenized when a GGUF is given; that needs the gguf
+package, or llama.cpp's gguf-py directory in GGUF_PY) and the distribution of
 the KLD values by the kind of token at and before the position.
 """
-import sys, struct, argparse
+import os, sys, struct, argparse
 import numpy as np
 
 ap = argparse.ArgumentParser()
@@ -64,7 +65,9 @@ if a.dump:
 piece = lambda t: str(t)
 ctrl = set()
 if a.gguf:
-    sys.path.insert(0, "$REPO/workspace/scratch/rocm10/b2/src/gguf-py")
+    # gguf-py from llama.cpp's tree (GGUF_PY) or the gguf package from PyPI.
+    if os.environ.get("GGUF_PY"):
+        sys.path.insert(0, os.environ["GGUF_PY"])
     from gguf import GGUFReader
     rd = GGUFReader(a.gguf)
     fl = rd.fields["tokenizer.ggml.tokens"]

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""sdxl.py PREFIX RUNS: queue one fixed SDXL txt2img workflow RUNS times on a ComfyUI at 127.0.0.1:8189.
+"""sdxl.py PREFIX RUNS: queue one fixed SDXL txt2img workflow RUNS times on a ComfyUI at 127.0.0.1:8189
+(COMFYUI_URL overrides).
 
 Pony Diffusion V6 XL (an SDXL checkpoint), 1024 x 1024, 20 euler steps, normal schedule, CFG 7, seed 42, batch 1,
 decoded with the fp16-fix SDXL VAE (the image runs ComfyUI with --fp16-vae, where the original SDXL VAE overflows).
@@ -9,14 +10,16 @@ later build is held to. ComfyUI returns a cached result for a repeated identical
 between runs its cache is dropped (POST /free with free_memory, which also unloads the models) and the next run
 loads and samples from scratch; a run that ends within 20 s is reported as cached.
 """
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
+
+URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8189")
 
 prefix, runs = sys.argv[1], int(sys.argv[2])
 CKPT = "Pony/ponyDiffusionV6XL_v6StartWithThisOne.safetensors"
 
 
 def post(p, d=None):
-    r = urllib.request.Request("http://127.0.0.1:8189" + p, json.dumps(d).encode() if d else None,
+    r = urllib.request.Request(URL + p, json.dumps(d).encode() if d else None,
                                {"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(r))
 
@@ -41,7 +44,7 @@ for i in range(runs):
     tag = f"run{i}"
     t = time.time(); pid = post("/prompt", {"prompt": wf(tag)})["prompt_id"]
     while True:
-        h = json.load(urllib.request.urlopen(f"http://127.0.0.1:8189/history/{pid}"))
+        h = json.load(urllib.request.urlopen(f"{URL}/history/{pid}"))
         if pid in h:
             break
         time.sleep(0.5)
@@ -52,6 +55,6 @@ for i in range(runs):
     if time.time() - t < 20:
         print(f"{prefix} {tag}: CACHED (not executed)"); sys.exit(1)
     if i + 1 < runs:
-        urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8189/free",
+        urllib.request.urlopen(urllib.request.Request(URL + "/free",
             json.dumps({"unload_models": True, "free_memory": True}).encode(), {"Content-Type": "application/json"})).read()
         time.sleep(15)  # the worker applies the flags when its idle wait ends, at most 10 s after the last prompt

@@ -2,15 +2,15 @@
 """unet_eval.py ref|card OUT [--node DIR]: one SDXL UNet evaluation per noise level on fixed inputs, with the output of
 every UNet block saved, so that two builds can be held against a float32 reference on the CPU.
 
-Run in a ComfyUI image with the checkpoint of the A7 SDXL gate (Pony Diffusion V6 XL) under /opt/ComfyUI/models and an
+Run in a ComfyUI image with the checkpoint of the SDXL check in sdxl.py (Pony Diffusion V6 XL) under /opt/ComfyUI/models and an
 IO folder at /io.
 
   ref   float32 on the CPU. Draws the inputs first, once, and saves them to /io/inputs.pt: the conditioning of the
-        gate's positive prompt (CLIP on the CPU, float32; 1024 x 1024 size conditioning), and Gaussian noise from a
+        positive prompt of sdxl.py (CLIP on the CPU, float32; 1024 x 1024 size conditioning), and Gaussian noise from a
         CPU generator with a fixed seed. Two points of the schedule: sigma_max, where the sampler starts (pure noise),
         and sigma 0.5 on the baseline's final latent (/io/base.latent) plus noise, near the end of sampling.
         A later ref run reuses inputs.pt.
-  card  the model as ComfyUI loads it for the gate (float16 weights, ComfyUI's apply_model casting), on the GPU,
+  card  the model as ComfyUI loads it for sdxl.py (float16 weights, ComfyUI's apply_model casting), on the GPU,
         on the inputs from /io/inputs.pt. --node DIR loads the ComfyUI-gfx803-attention node from DIR first, as
         ComfyUI imports a custom node; without it the attention is ComfyUI's split attention
         (--use-split-cross-attention, the image's setting) and group norm is PyTorch's.
