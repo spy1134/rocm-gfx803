@@ -1,12 +1,26 @@
 # Optimization targets for gfx803
 
-Performance work on this repository's ROCm 6.4.4 stack: Stable Diffusion 1.5 and SDXL in
-ComfyUI, SD 1.5 LoRA training with sd-scripts, llama.cpp through Ollama (dense
-and MoE models) and the decode-shaped GEMMs of Chatterbox's TTS, on Polaris
-(gfx803). This file says where the time goes today, which targets are worth
+Performance work on this repository's ROCm 10.2 stack (PyTorch 2.15, llama.cpp
+b12973 through Ollama 0.40.21): Stable Diffusion 1.5 and SDXL in ComfyUI, SD
+1.5 LoRA training with sd-scripts, and llama.cpp with dense and MoE models, on
+Polaris (gfx803). This file says where the time goes, which targets are worth
 taking on next and in what order, what each is expected to gain and why, how
 to measure and verify the work, and what has already been done or ruled out.
 All measurements are from one RX 590.
+
+Most of the work below was done on the earlier ROCm 6.4.4 stack (llama.cpp
+b11232, PyTorch 2.8), which lives on the
+[`rocm-6.4.4`](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4) branch.
+The move to 10.2 re-measured the workloads against a frozen 6.4.4 baseline
+([`migration/BASELINE.md`](migration/BASELINE.md)). The gaps that cost the
+measured workloads speed are closed ("Gaps of the move to ROCm 10.2,
+closed"); kernel-level regressions of the 10.2 compiler that no workload
+figure shows yet are open targets LLVM-1 to LLVM-5. A section measured only on
+6.4.4 says so at its top, and the status table gives each target's 10.2
+figure or "not re-measured on 10.2". Patch numbers are those of the llama.cpp
+patch set in [`patches/ollama/`](../patches/ollama/); where a 6.4.4 patch was
+folded into another, dropped because upstream llama.cpp now does its job, or
+left unported, the section names what replaced it.
 
 Correctness comes first here. A faster kernel counts only once its results are
 bit-identical to the kernel it replaces, or match a CPU float64 reference, and
@@ -29,7 +43,7 @@ fixes are documented in [`FINDINGS.md`](FINDINGS.md).
 | L2 | 2 MiB | |
 | VRAM | 8 GB, shared with the desktop if the card drives it | Desktop framebuffers are invisible to ROCm's free-memory figure. |
 | Host link | PCIe 3.0 x16, ~13 GB/s | Bounds anything that streams weights from system RAM (MoE experts, offloaded layers). |
-| Kernel dispatch | back-to-back empty kernels take 4.3 us each, 2.65 us without the vector-L1 invalidate the rebuilt HIP runtime issues before every dispatch (FINDINGS section 4); the same in replayed HIP graphs | Workloads of many small kernels pay per launch: an MoE token issues ~1,450 dispatches, an fp16 SD 1.5 step ~1,430. Fusing kernels saves dispatches as well as bytes (RT-1). |
+| Kernel dispatch | back-to-back empty kernels take 4.3 us each, 2.65 us without the vector-L1 invalidate the rebuilt HIP runtime issues before every dispatch (FINDINGS section 4); the same in replayed HIP graphs (measured on 6.4.4; on 10.2 the gaps between Qwen4's kernels average ~3.7 us) | Workloads of many small kernels pay per launch: an MoE token on llama.cpp b12973 issues ~1,000-1,100 dispatches (Gemma 4, Qwen3.6 35B-A3B) and ~2,070 (Qwen4-35B-A3B), an fp16 SD 1.5 step ~1,430. Fusing kernels saves dispatches as well as bytes (RT-1). |
 
 The rest of the family (RX 470/480/570/580: 32-36 CUs at lower clocks, same
 256-bit bus) has the same balance, so the conclusions here should carry over,
@@ -47,13 +61,21 @@ dimension is a multiple of 8 KiB still run on older kernels.
 
 ## Where the time goes
 
+The SD and training breakdowns below were measured on the 6.4.4 stack. On
+10.2 the totals they break down are level with it (SD 1.5 step 342.3 against
+343.1 ms, LoRA training 2.50-2.60 s per step against 2.60), so the shares
+still describe the work, but no per-module or per-kernel breakdown has been
+taken on 10.2. The llama.cpp figures start with the shipped 10.2 image.
+
 ### SD 1.5 inference
 
 One denoising step, fp16 UNet (ComfyUI's default on this card), 512 px,
 classifier-free guidance (batch 2), with the gfx803 node and a MIOpen
-find-db made by the current build: 342 ms (392 without the node). Time per
-module class (`tools/unet_breakdown.py`: CUDA events around every UNet
-module's forward, each module's time exclusive of its children):
+find-db made by the current build: 342 ms (392 without the node; 10.2:
+342.3 ms with the node, `tools/unet_breakdown.py`). Time per
+module class, measured on 6.4.4 (`tools/unet_breakdown.py`: CUDA events
+around every UNet module's forward, each module's time exclusive of its
+children):
 
 | What | Time | How it runs | Efficiency |
 | --- | --- | --- | --- |
@@ -103,7 +125,13 @@ op(B) = not transposed.
 ### SDXL inference
 
 An SDXL checkpoint, 1024 px, CFG batch 2, fp16 UNet, the gfx803 node: one UNet
-step 2.67 s. By kernel, before the two-wavefront TN tile (BLAS-7; step
+step 2.67 s on 6.4.4. The gate's SDXL run (Pony Diffusion V6 XL, 20 euler
+steps, `--lowvram --use-split-cross-attention --fp16-vae`, `tools/sdxl-check/`)
+samples in 56 s at 2.8 s per step on 6.4.4 and in 57 s at 2.86-2.94 s per
+step on 10.2, the latter timed while builds loaded the host (peak VRAM 7,325
+against 7,185 MiB); its latent is bit-identical from run to run on 10.2 and
+sits 0.97-0.98x as far from a float32 CPU UNet as 6.4.4's. By kernel, on
+6.4.4 and before the two-wavefront TN tile (BLAS-7; step
 2.98 s then): the shim's GEMMs 2.23 s (75%), fused attention 0.50 s (17%),
 elementwise and norms 0.18 s, Winograd transforms 0.04 s; the fused
 attention is now 0.42 s (SD-9). At sustained clocks the large linears run
@@ -129,7 +157,9 @@ up to 1.5 s per call on the large decoder shapes. The decode is SD-12.
 A run with `gfx803-train`'s defaults (fp16 mixed precision, 512 px buckets,
 gradient checkpointing, batch 1, gradient accumulation 4) takes about 2.5 s
 per step at steady state, 1.7 s without gradient checkpointing; in fp32,
-2.9 and 2.1 s (TRAIN-1). Attention runs on the fused forward and backward
+2.9 and 2.1 s (TRAIN-1). On 10.2 the gate's 20-step run (`tools/train_ab.sh`,
+steps 10-20, MIOpen database from a first run) reads 2.50-2.60 s per step
+against 2.60 on 6.4.4; without fp32 and no-checkpointing runs on 10.2. Attention runs on the fused forward and backward
 kernels (SD-8). No breakdown of the step by phase is recorded (TRAIN-3). Over
 a full-length run fp16 and fp32 give the same loss and images (TRAIN-2).
 GEMM FLOPs by layout for one UNet forward and backward with frozen weights,
@@ -142,9 +172,41 @@ do not depend on the precision):
 | TN | 24% (forward linears, attention) |
 | NT | 26% (backward of convolutions, linears and attention) |
 
+### LLMs on the shipped image
+
+`rocm-gfx803-ollama:latest` (llama.cpp b12973 with patches 090-162, Ollama
+0.40.21, on the 10.2 base), through Ollama with the shipped Modelfiles and
+`start-ollama.sh` (q8_0 KV cache, hot-expert lists through llama.cpp's MoE
+cache, three prefetch slots), Qwen4 through `start-qwen4.sh` on llama-server;
+headless, two rounds, measured 2026-12-09. The prompt set is
+`tools/llm-bench/` (six short greedy prompts, then a ~2k and a ~8k prompt);
+tok/s, "gen after 2k" is generation after the 2k prompt.
+
+| Model and configuration | Short set gen | 2k read | Gen after 2k | 8k read | Gen after 8k | Peak VRAM MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k context | 32.53 | 460.9 | 35.72 | 412.5 | 34.88 | 7,607 |
+| same, with Google's MTP drafter (shipped off) | 35.06 | 460.2 | 35.72 | 413.2 | 35.77 | 7,445 |
+| Gemma 4, 32k context | 33.55 | 417.0 | 36.75 | 380.0 | 35.69 | |
+| Gemma 4, 32k, drafter (shipped off) | 37.14 | 417.9 | 39.20 | 380.2 | 37.98 | |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 35.44 | 604.1 | 38.24 | 575.1 | 37.93 | 7,596 |
+| Qwen3.5-9B-Heretic-Q4_K_M (dense, all on the card) | 32.72 | 271.9 | 32.31 | 263.4 | 31.89 | 6,260 |
+| same, MTP head with one drafted token (shipped off) | 43.34 | 252.8 | 39.16 | 246.0 | 45.66 | 7,148 |
+| Qwen4-35B-A3B-Uncensored-Q4_K_M, MTP off | 27.09 | 400.6 | 29.03 | 402.8 | 27.03 | 7,543 |
+| same, MTP head with one drafted token (shipped on) | 31.54 | 364.1 | 32.20 | 365.3 | 30.13 | 7,909 |
+
+The 6.4.4 baseline on the same prompts (Gemma 4 and the 35B through Ollama
+0.35.1, the 9B through llama-server; [`BASELINE.md`](migration/BASELINE.md)):
+Gemma 4 31.32 / 450.6 / 398.5-414.0, Qwen3.6 35B 36.19 / 596.9 / 568.3, Qwen3.5
+9B 31.41 / 263.7 / 254.7 (short set / 2k read / 8k read). With 950 MiB of VRAM
+held for a desktop every model still fits: generation 0-7% lower, reads
+unchanged ([`m2.md`](migration/results/m2.md)). KL divergence against the CPU
+backend: 9B 0.003818, Qwen3.6 35B 0.005219, Qwen4 0.0143 (in its shipped
+configuration), Gemma 4 0.029 on the chat-token stream (LLM-14 explains which
+Gemma figures compare).
+
 ### llama.cpp decode (token generation)
 
-Qwen3 8B Q4_K_M with a 5.2k-token context generates 27.81 +- 0.09 tok/s, 35.96 ms
+Measured on the 6.4.4 stack (llama.cpp b11232). Qwen3 8B Q4_K_M with a 5.2k-token context generates 27.81 +- 0.09 tok/s, 35.96 ms
 per token (31.16 +- 0.09 tok/s, 32.09 ms at zero context depth), measured
 before the stale-L1 fix (2.3-2.7% of a 7B model's decode) and patch 111
 (+1-2%). The K-quant decode kernels read the 4.87 GB of weights at ~198 GB/s
@@ -157,9 +219,10 @@ idle between kernels. MoE generation with experts in system RAM: LLM-8.
 
 ### llama.cpp prompt processing (prefill)
 
-Batches of 128 tokens or more run as fp32 GEMMs on the shim (LLM-4); smaller
-ones, and MoE expert matmuls, run through mmq, which emulates int8 dot
-products at about 2.4 effective TOPS. Qwen3 8B reads a 5.2k-token prompt in
+Batches of 128 tokens or more run as fp32 GEMMs on the shim (LLM-4); a MoE
+prompt's expert matmuls run as one grouped fp32 GEMM per call (patches 118 and
+148, LLM-6); smaller batches run through mmq, which emulates int8 dot products
+at about 2.4 effective TOPS. Measured on the 6.4.4 stack: Qwen3 8B reads a 5.2k-token prompt in
 Ollama at ~215 tok/s and Qwen2.5-Coder 7B at ~136. A 12,288-token prompt, the
 size of a large coding context request, takes 71 s (173 tok/s; unmodified
 llama.cpp took 18 minutes, at 11.4 tok/s). MoE prompts: LLM-6; images:
@@ -167,52 +230,525 @@ LLM-10.
 
 ## Status
 
-Open targets in recommended order, then the done ones.
+Open targets in recommended order, then the gaps the move to 10.2 opened and
+closed, then the done ones. "On 10.2" is the target's figure on the 10.2
+stack where one exists; the sections give the 6.4.4 figures and the
+configurations.
 
-| Target | Area | Expected gain | Status |
+| Target | Area | On 10.2 | Status |
 | --- | --- | --- | --- |
-| LLM-6 | MoE prompts: expert copies, MUL_MAT_ID, dense parts | copies overlap compute since patch 108 (pp2048 295 -> 367 tok/s, against 376 with no copies at all); DeltaNet recurrence (patch 117: pp2048 361 -> 455 tok/s); expert matmuls, 62% of GPU time after 117, as a grouped fp32 GEMM (patch 118: pp2048 450 -> 547, pp512 234 -> 275); expert reduction (patch 119: +2.6%); a third prefetch slot (patch 126: pp2048 565 -> 599, pp512 282 -> 331). The copies run at the link limit (13.3 GB/s, 18.2 GiB per 2048-token batch) and with three slots they are hidden: skipping them altogether (timing-only build) gives 630 against 593 tok/s, so a prompt batch is bound by GPU compute, three quarters of it the dense fp32 GEMMs (gfx803 SGEMM) and the expert GEMMs. The fp32 two-wavefront tile (BLAS-7) and padded output rows for 8192-row matmuls (patch 127) take the dense GEMMs from about 4.0 to 4.6-5.3 TFLOPS: pp2048 about 599 -> 615; through Ollama (2,800-token prompt, a 2048- and a 752-token batch) 516 -> 519. 4096-token batches add 4% on 4096- and 8192-token prompts with three slots (8% with two), too little for an Ollama batch-size patch and a compute buffer about 1 GiB larger ; a 13,513-token prompt at 2048-token batches (29.0 s): expert GEMMs 32% of GPU time, dense GEMMs 33% at 4.37 TFLOPS on average, head-256 attention 17% (patch 131) | Open: dense GEMM efficiency (BLAS-7's main tile); the expert GEMM is bound by its staging (options below) |
-| RT-1 | Cost of the vector-L1 invalidate before every dispatch | 1.65 us per dispatch: ~2.4 ms of an MoE token (~6%), 2.3-2.7% of dense decode, ~2.4 ms of an SD 1.5 step. The cost is the extra ring slot, not the cache work: an empty-kernel dispatch costs 4.27-4.30 us with the shipped packet, with only the L1 bit, with poll interval 1, and with the L1 action moved onto the slot's RELEASE_MEM (no ACQUIRE_MEM), against 2.65 us without the slot. The CS_PARTIAL_FLUSH at the head of the slot (FINDINGS section 4) adds a wait for the kernel ahead to drain: generation 1.6% slower on Qwen3 8B, 3.3% on Qwen3.6 35B-A3B with hot experts | Measured, kept: no cheaper packet, and the two ways to drop it (bit 27 in every buffer descriptor, an invalidate at every kernel entry) were measured and rejected; only fewer dispatches help |
-| LLM-5 | Dense decode above the bandwidth bound | per 36 ms token: K-quant kernels ~2.9 ms, flash-attention decode ~2.6 ms at 5k depth, F16 `attn_v` ~1 ms, launches ~1 ms by fusion; the same kernels make up MoE generation's GPU part | Open, measured before the stale-L1 fix and patch 111 |
-| LLM-8 | MoE generation with experts in system RAM | Qwen3.6 35B-A3B, 39 ms per token before patches 113-116 (25.6 tok/s, llama-bench with a cold page cache): CPU experts ~16.7 ms, GPU kernels ~12 ms, ~1,425 dispatches at ~4.3 us each (~6 ms), hand-offs ~3 ms; 113-116 remove up to 300 dispatches per token (25.60 -> 27.51 tok/s), 120-125 another 320 (+0.9%, +2.0%, +0.7%); CPU experts run at ~91% of practical DDR4 bandwidth (36.5 GB/s): strict thread pinning lost 21%, the AVX2 repacked layout gained nothing; 6-8 expert layers resident in VRAM give +9% (llama.cpp's fit does this by itself when the VRAM is free) | Open: RMS norm + multi-section rope fusion (did not fire) |
-| SD-10 | fp16 GroupNorm/SiLU and GEGLU in the node | the node's kernels take fp32 only, so ComfyUI's fp16 default runs neither; a few ms of a 342 ms step | Open, unmeasured |
-| SD-11 | ComfyUI time outside the UNet | 1.5 s of an 8.45 s warm SD 1.5 image with the service's `--lowvram`: CPU text encoder 0.33 s, VAE decode 0.93 s, model moves | Measured: `--highvram` 7.77 s, `--gpu-only` 7.63 s, per step unchanged; a flag choice (SDXL does not fit resident) |
-| SD-12 | SDXL VAE decode at 1024 px | 1024 px decode 14.3 s in fp32 (regular decode runs out of memory, then tiles), 27.4 s at bf16 | Done: the comfyui image runs `--fp16-vae`; SDXL checkpoints that carry the fp16-fix VAE decode in 3.4 s untiled; the original SDXL VAE needs the fix VAE loaded instead |
-| SD-2 | Winograd F(4x4, 3x3) in the gfx803 HIP solver | estimate ~25 ms (7%) of an fp16 SD 1.5 step, more at SDXL; precision and small latents unknown | Open, estimate |
-| TRAIN-3 | Where a training step goes | ~2.65 s per optimizer step (4 images, fp16, checkpointing); fp16 NT GEMMs still run on the older tiles | Measured: forward 0.79 s, backward with recompute 1.7 s, AdamW 5 ms, host 33 ms per step; GEMM layout split next |
-| BLAS-7 | Shim GEMM efficiency at SD 1.5 / SDXL shapes | fp16 dispatch fixes, fp16 widening, a one-wavefront tile for batched NN and a two-wavefront TN tile took the SD 1.5 step 415 -> 355 ms, SDXL 3.34 -> 2.84 s; the two-wavefront tile also takes fp32 TN (8-23% faster at llama.cpp's prompt shapes and SD's fp32 linears); its 64x64 form for TN calls with few tiles and a padded copy of operands whose rows camp on one DRAM channel took the SDXL step 2.77 -> 2.67 s, bit-identical; left: a faster main tile | Open, measured |
-| SD-9 | SDXL attention | P now moves between lanes inside the multiply-adds (DPP): SDXL step attention 0.50 -> 0.42 s (step 2.84 -> 2.75 s), SD 1.5 91 -> 79 ms (step 355 -> 342 ms); self-attention at ~4 TFLOPS against ~5.4 for its instruction mix | Open, measured |
-| LLM-10 | Image prompts | a 1080p image (2061 tokens) took 50.4 s against 8.8 s for 2028 text tokens (Qwen3.5 9B), 38.7 s of it the vision encoder's attention at 0.21 TFLOPS; patch 128 (narrower, non-spilling one-head-per-K/V tiles): 18.7 s; patch 129 (gfx803 attention kernel for head sizes 40-80, 3.5 TFLOPS): 14.2 s; Qwen3.6 35B-A3B through Ollama 51.7 -> 14.0 -> 9.6 s. patch 132 (the encoder's fp16 projections in fp32 compute, on the shim, which also removes their fp16-accumulation error of about 1% RMS): 13.6 s (13.4 s through Ollama). What is left (9B, rocprof): the image tokens' own prefill (~6.6 s, the same rate as text), the encoder's attention (~2.4 s) | Open: the rest is text-rate prefill (LLM-6) and the encoder's attention |
-| SD-7 | Fused Winograd F(2x2, 3x3) | fp16 SD at most ~9 ms per step (2%); fp32 and training unmeasured | Open, low |
-| SD-1 | Winograd weight gradients | full fine-tuning and LoCon only | Open |
-| LLM-11 | Prompt attention at head sizes 96-256 | head size 128 on a gfx803 kernel (patch 130, Q in registers, 3.4-3.8 TFLOPS against 0.9-2.5): a 13,316-token prompt, Qwen2.5-Coder 7B 97.4 -> 65.8 s (attention 42.6 -> 10.7 s), Qwen3 8B 78.3 -> 74.6 s (21.1 -> 17.1 s). Head size 256, the full-attention layers of Qwen3.5/3.6 and Qwen3-Coder-Next (patch 131, Q split over 16 lanes, 16-key tiles): 1.5-2.1 -> 3.0-3.5 TFLOPS, 6-15x where the GQA ratio is 1 or odd; a 13,513-token prompt, Qwen3.5 9B 65.7 -> 62.5 s (attention 6.16 -> 3.57 s), Qwen3.6 35B-A3B through Ollama 29.8 -> 27.0 s | Open: splitting for the last wave, cheap since patch 136 |
-| PT-3 | Triton for gfx803: `torch.compile`, then vLLM | a capability rather than a speedup: `torch.compile` (inductor), Triton-based libraries (Unsloth, Liger, SageAttention, FlashAttention's AMD Triton backend) and vLLM need Triton, which the images do not build. Schaka/rocm-gfx803's ROCm 10 line has four hardware-verified Triton patches for a newer Triton; PyTorch 2.8 needs Triton 3.4, so three have to be ported and one is probably unneeded there. A plain Triton GEMM reached 0.59 TFLOPS there (the shim: 4-5), so tuning is most of the work | Open, not started |
-| LLM-3 | mmvq vs mmq for 9-16 tokens | speculative/parallel decoding | Open |
-| LLM-1b | SDWA dot product losses (2-token decode) | 1-11% on 2-token decode | Open, minor |
-| LLM-13 | MoE generation: llama.cpp's own expert cache with a CPU share (b12191+) instead of the hot list | upstream's cache + CPU share gains 11-19% on stock llama.cpp, the hot list 27% on this stack | Measured, not adopted: the hot list stays |
-| LLM-14 | Gemma 4 26B-A4B: attention at head size 512 | its five full-attention layers ran on the spilling tile kernel for prompts and generation; patch 144 (102's decode kernel at 2 heads per block) and 145 (prompt attention as two SGEMMs and a softmax): generation 18.5 -> 21.4 tok/s at ~2k tokens of context, 10.6 -> 20.0 at 19.5k; prompts 220 -> 305 and 74 -> 265 tok/s. Patch 146 (the dense MLP overlaps the CPU experts): generation +7% | Generation (48 ms token at 64k, profiled): CPU experts 20 ms, kernels 17, dispatch gaps 6, hand-offs 3.4; patch 149 (expert scales in VRAM): hand-offs 1.9, generation +2.8%; patch 150 (hot experts for layers with expert scales): +11-18% on chats, +26-29% on fiction. Prompts: patch 148 (Q5_0/Q8_0 down experts on 118's grouped GEMM) +20-28%, then `num_batch 1024` +11% (generation -3%); left: the expert copies, head-512 attention at long context |
-| LLM-15 | Qwen3.8 27B (dense) on an 8 GB card | about 8 GB of the 15.4 GiB Q4_K_M stays in system RAM and is read once per token: generation 2.87 tok/s, bound by the CPU's RAM reads; MTP with one drafted token 3.29 tok/s (+15%); prompt ~60 tok/s, bound by the fp32 SGEMM; GPU vs CPU KL divergence 0.0017 | Measured; MTP n=1 is the best setting, no code change |
-| LLM-12 | MoE generation: the hottest experts in VRAM instead of whole layers | Qwen3.6 35B-A3B through llama-server's fit, chat prompts: 31.5 -> 39.2 tok/s (async hand-off copies 139: 33.2; HIP graphs off: 33.8; hot experts 140/141); the hot set serves 50% of a chat's expert selections against 20% for whole layers | Done: the per-layer CPU hand-off and the CPU's remaining experts are what is left |
-| TRAIN-1 | fp16 LoRA training against fp32 | 2.87 -> 2.47 s/step, 5.8 -> 3.6 GB; without checkpointing 2.07 -> 1.73 s/step, 7.1 -> 4.9 GB | Done (fp16 is `gfx803-train`'s default) |
-| TRAIN-2 | fp16 LoRA training over a full-length run | checks `gfx803-train`'s default: same loss and images as fp32 over 1200 steps | Done |
-| SD-8 | Fused attention backward for training | SD1.5 LoRA 512 px, fp32: 3.37 -> 2.87 s/step and 7.6 -> 5.6 GB; 2.03 s/step without gradient checkpointing | Done |
-| SD-6 | Multi-wave fused attention | SD 1.5 fp16 step attention 129 -> 91 ms (step 395 -> 360 ms); SDXL self-attention 2.9x | Done |
-| PT-2 | PyTorch kernels that mix the host's 64-lane warp size with the device's 32 | correctness: wrong results or a GPU reset | Done: four kernels fixed, the audit's other suspects match the CPU, and PyTorch's OpInfo comparison with the CPU passes for every op that runs |
-| LLM-9 | Decode converts a shared input to q8_1 once (patch 111) | generation +1-2% (Qwen3 8B 30.1 -> 30.3-30.8 tok/s) | Done |
-| LLM-4 | llama.cpp prompts through dequantize + fp32 SGEMM (patch 106) | Qwen3 8B prompt 149 -> 215 tok/s in Ollama | Done |
-| LLM-7 | DeltaNet conv-input concat (patch 107) | Qwen3.6 35B-A3B pp2048 244 -> 270 tok/s | Done |
-| BLAS-4 | Shim: fp16 operands on the fast tiles, all layouts | fp16 SD 1.5 step 602 -> 483 ms; 31 GEMM cases median 1.5x | Done |
-| BLAS-6 | Shim: GEMMs with 1-8 columns (decode-shaped), fp16 and fp32 | Chatterbox TTS token model 88 -> 25.7 ms per token | Done |
-| BLAS-5 | Shim: TN, NT and TT layouts | SD step 557 -> 526 ms, training 3.63 -> 3.37 s/step | Done |
-| BLAS-1, BLAS-2 | Shim: pipelined 64x64 and 32x32 tiles | large NN GEMMs 2.8-3.3 -> 3.9-4.8 TFLOPS | Done |
-| SD-3, SD-4, SD-5 | ComfyUI node: fused attention, GroupNorm, GEGLU | SD step 644 -> 526 ms | Done, optional install |
-| PT-1 | PyTorch layer_norm without the group_norm route | correctness (and ~1%) | Done |
-| LLM-1 | llama.cpp SDWA dot product in decode kernels (patch 104) | Q4_K_M generation +6-7% | Done |
-| LLM-2 | llama.cpp q5_K decode (patch 105) | q5_K decode ~4% | Done |
+| LLM-16 | Qwen4-35B-A3B on HIP | shipped configuration: 27.09 tok/s generation (31.54 with its MTP head), 2k read 400.6 tok/s; stock mainline HIP read at 32.8 and generated 18.31, the Vulkan build 171.7 and 20.35 | Open: CPU expert wait and gaps between kernels (~16 and ~7.5 ms of a 49 ms token, profiled before patches 160-162) |
+| LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s | Open: the DeltaNet replay graph, two-column 122, the MoE tail at two tokens |
+| LLM-18 | Patch 116 on llama.cpp b12973 | ported, never fires: ~120 dispatches per Qwen3.6 35B token (+1.5% on b12734) | Open |
+| LLM-19 | Gemma 4's dispatch count | ~1,012 dispatches per token over 30 layers (~34 per layer) against ~1,096 over Qwen3.6 35B's 40 (~27) | Open: a Gemma form of 116's tail match |
+| LLM-20 | Gemma 4's MTP drafter beside a desktop | headless +7.8% short / +2.6% after 8k (64k); with 950 MiB held -7.6% after 2k | Shipped off; open: the draft pad reserves 157-317 MiB too much |
+| LLM-21 | Qwen3.5 9B's MTP head through Ollama | +32% short, +21-43% after long prompts, prompt reads -7% | Measured; shipped off |
+| LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement | Open: card experts plus CPU misses for small batches (est. -25-30% at 16-48 tokens) |
+| LLM-23 | Residual queue evictions | 9 of 132 benchmark requests with >= 0.5 s on 10.2; 6.4.4 stalls too | Open in ROCR/KFD; host sysctls mitigate (not shipped) |
+| LLVM-1 | Decode attention, head 256, short context | 23% slower than 6.4.4 at 6 query heads per K/V head and 1k keys; 15-22% faster at 8k-32k | Open |
+| LLVM-2 | Attention tile kernels, head 256/512, under LLVM 24 | doubled scratch under the stock 10.2 compiler; the shipped llama.cpp build compiles with LLVM 0008's rule, which brings the code back to 6.4.4's | Fixed at compile level; the tile kernels' fallback shapes not timed alone |
+| LLVM-3 | Q2_K matrix kernel and the SLP vectorizer | 446 ms per call against 165 on 6.4.4 with the stock compiler; the shipped build compiles llama.cpp without SLP | Fixed at compile level; not timed on the card |
+| LLVM-4 | bf16 AbsMax/AbsMin reductions under LLVM 0009 | 48 -> 52 VGPRs, 5 -> 4 waves per SIMD | Not timed |
+| LLVM-5 | Smaller compiler leftovers | mmid_f32_gemm +5% instructions, Q8_0 J96-128 +13%, Q6_K mmvq at 3-6 columns one wave less, patch 100's Q2_K/Q4_K caps | Not timed |
+| RT-2 | Base image leftovers | two OpenMP runtimes per torch process, rocFFT compiles its kernels at first use, the shim timed on few shapes, the shim's 64x128 tile at k >= 12288 | Open |
+| LLM-6 | MoE prompts | Gemma 4 2k / 8k reads 460.9 / 412.5 tok/s, Qwen3.6 35B 604.1 / 575.1 (6.4.4: 450.6 / 398.5-414.0 and 596.9 / 568.3) | At parity; left: patch 154 uploads 57% more bytes than llama.cpp's filtered copy |
+| RT-1 | Cost of the vector-L1 invalidate before every dispatch | not re-measured on 10.2 (the CLR patch carries the invalidate) | Kept |
+| LLM-5 | Dense decode above the bandwidth bound | not re-measured on 10.2 (Qwen3.5 9B, all on the card: 32.72 tok/s, no breakdown) | Open, 6.4.4 figures |
+| LLM-8 | MoE generation with experts in system RAM | Qwen3.6 35B 35.44 tok/s short set through Ollama, 38.24 after 2k (6.4.4: 36.19, 37.97); no breakdown on 10.2 | Open, 6.4.4 breakdown |
+| SD-10 | fp16 GroupNorm/SiLU and GEGLU in the node | not re-measured on 10.2 | Open, unmeasured |
+| SD-11 | ComfyUI time outside the UNet | not re-measured on 10.2 | Measured on 6.4.4; a flag choice |
+| SD-12 | SDXL VAE decode at 1024 px | not re-measured on 10.2; the image keeps `--fp16-vae` | Done |
+| SD-2 | Winograd F(4x4, 3x3) | not re-measured on 10.2 | Open, estimate |
+| TRAIN-3 | Where a training step goes | step 2.50-2.60 s (6.4.4: 2.60); no breakdown on 10.2 | Measured on 6.4.4 |
+| BLAS-7 | Shim GEMM efficiency at SD shapes | largest `blas4.py` shape fp32 4.02 / fp16 5.04 TFLOPS (6.4.4: 4.08 / 4.88) | Open |
+| SD-9 | SDXL attention | SD 1.5 step 342.3 ms; attention alone not re-measured | Open |
+| LLM-10 | Image prompts | not re-measured on 10.2 (patches 128, 129, 132 ported) | Open |
+| SD-7 | Fused Winograd F(2x2, 3x3) | not re-measured on 10.2 | Open, low |
+| SD-1 | Winograd weight gradients | not re-measured on 10.2 | Open |
+| LLM-11 | Prompt attention at head sizes 96-256 | not re-measured on 10.2 (130, 131, 136 ported; 131 not compared with b12973's GCN sparse-gather kernel) | Open |
+| PT-3 | Triton for gfx803 | PyTorch 2.15; the images build no Triton | Open, not started |
+| LLM-3 | mmvq against mmq for 9-16 tokens | 9-33 columns of q4_K back at 6.4.4's speed (LLVM 0010); the mmvq/mmq choice not measured | Open |
+| LLM-1b | SDWA losses at 2 tokens | q4_K/q5_K/q6_K at 2 columns now on patch 156's paired dot; q2_K and q8_0 not re-measured | Folded into LLM-17 |
+| LLM-14 | Gemma 4 26B-A4B | 64k: 32.53 tok/s short set, 2k / 8k reads 460.9 / 412.5 (6.4.4: 31.32, 450.6, 398.5-414.0) | Open: LLM-19, LLM-20 |
+| LLM-13 | llama.cpp's expert cache | adopted as the carrier of the hot list: the image fills the cache from the calibrated list | Done on 10.2 |
+| LLM-12 | Hottest experts in VRAM | patch 140 re-ported onto llama.cpp's cache; figures in LLM-14 and LLM-8 rows | Done |
+| LLM-15 | Qwen3.8 27B | not re-measured: the model file is no longer kept; Qwen3.5 9B is the dense model the gates measure | Closed |
+| MV-1 | MoE generation after the move (151) | Gemma 4 24.5 -> 31.7, Qwen3.6 35B 29.7 -> 35.5 tok/s | Closed |
+| MV-2 | MoE prompt reads after the move (154, 155) | Gemma 4 2k 378.5 -> 454.6, 35B 475.0 -> 585.5 tok/s; chat-length prompts 5-20% faster | Closed |
+| MV-3 | Host copies as blit kernels (ROCR SDMA patch) | H2D 10.45 -> 12.30 GiB/s, copy hidden behind a kernel 37% -> 100% | Closed |
+| MV-4 | Prompt stalls from queue evictions (paged host memory patch) | requests with >= 0.5 s of eviction 18 -> 6 of 132, in prompt reads 8 -> 0 | Closed; the rest is LLM-23 |
+| MV-5 | q4_K at 9-33 columns (LLVM 0010) | 9.6 -> 1.0 ms at 16 columns; 19-58 token prompts 1.22-1.86x faster | Closed |
+| MV-6 | IQ4_XS matrix kernel spills (LLVM 0007) | 1,055 -> 28.4 ms per 512-token call | Closed |
+| MV-7 | Decode attention under the SLP vectorizer (llama.cpp's HIP flags) | 3.0-3.9x faster at 8k-32k keys | Closed; the short-context case is LLVM-1 |
+| MV-8 | `torch._int_mm` (LLVM 0006) | 8.58 -> 4.27 ms at 2048^3 (6.4.4: 4.44) | Closed |
+| MV-9 | Shim fp32 kernel at small m, large k (interior loads) | m=64 k=23040 15.3-15.8 -> 2.15-2.17 ms | Closed |
+| TRAIN-1 | fp16 LoRA training against fp32 | fp16 2.50-2.60 s per step; fp32 not re-measured on 10.2 | Done |
+| TRAIN-2 | fp16 LoRA training over a full-length run | not re-measured on 10.2 | Done |
+| SD-8 | Fused attention backward for training | in the 10.2 training run (2.50-2.60 s per step) | Done |
+| SD-6 | Multi-wave fused attention | SD 1.5 step 342.3 ms with the node | Done |
+| PT-2 | PyTorch kernels that mix the 64-lane hardware with 32-lane warp code | PyTorch 2.15 compiles gfx8 with a 64-lane `C10_WARP_SIZE`; OpInfo fp32 606 ok / 72 skipped / 22 expected failures, 0 errors | Done |
+| PT-1 | PyTorch layer_norm | covered on 10.2 by the 64-lane warp size: 248 of 248 layer norm checks | Done |
+| LLM-9 | One q8_1 conversion per shared input (patch 111) | re-ported; not re-measured alone | Done |
+| LLM-4 | Prompts through dequantize + fp32 SGEMM (patch 106) | re-ported; Qwen3.5 9B 2k read 271.9 tok/s (6.4.4: 263.7) | Done |
+| LLM-7 | DeltaNet conv-input concat (patch 107) | carried; not re-measured alone | Done |
+| BLAS-4 | Shim: fp16 operands on the fast tiles | `blas4.py` fp16 5.04 TFLOPS on the largest shape | Done |
+| BLAS-6 | Shim: GEMMs with 1-8 columns | kernel unchanged in the shim; its workload (Chatterbox) is not part of the 10.2 images | Done, not re-measured |
+| BLAS-5 | Shim: TN, NT and TT layouts | not re-measured on 10.2 | Done |
+| BLAS-1, BLAS-2 | Shim: pipelined 64x64 and 32x32 tiles | `blas4.py` fp32 4.02 TFLOPS on the largest shape | Done |
+| SD-3, SD-4, SD-5 | ComfyUI node: fused attention, GroupNorm, GEGLU | SD 1.5 step 342.3 ms with the node (392.2 without it on 6.4.4) | Done, optional install |
+| LLM-1 | SDWA dot product in the decode kernels (patch 104) | carried; not re-measured alone | Done |
+| LLM-2 | q5_K decode (patch 105) | carried; not re-measured alone | Done |
+
+## Gaps of the move to ROCm 10.2, closed
+
+The move was measured against the 6.4.4 baseline at each step
+([`migration/ROADMAP.md`](migration/ROADMAP.md), parity table). Each gap below
+was traced to its cause and fixed there; the shipped image's figures are in
+"LLMs on the shipped image" above.
+
+**MV-1: MoE generation, llama.cpp patch 151.** With llama.cpp b12734 and the
+first port of the patch set, Gemma 4 generated 24.5 and Qwen3.6 35B 29.7 tok/s
+against the baseline's 31.3 and 36.2. Moving patch 140's fixed slot map onto
+the device had removed the split boundary at the cache lookup, so the device
+split that runs the cached experts and the dense MLP or shared expert also
+writes the CPU split's inputs (the expert input norm and the selected ids),
+and the scheduler copies a next split's host inputs early only when the
+current split does not write them. The copies, and with them the CPU experts,
+started after the whole device split: the wait between a layer's last device
+kernel and the first kernel that reads the CPU experts averaged 406 us (31 per
+Gemma token) against 190 us on 6.4.4. Patch 151
+(`llama-cpp-sched/151-sched-early-host-inputs.patch`) computes such a split as
+a head and a tail and issues the copies between them. On the 6.4.4 base:
+Gemma 4 24.9 -> 31.8, Qwen3.6 35B 29.5 -> 36.6 tok/s; on the 10.2 base, 151
+with the other changes of the same step 32.55 and 36.79 against 24.79 and
+29.71. Bit-identical; off switch
+`GGML_SCHED_EARLY_HOST_INPUTS=0` ([`b7.md`](migration/results/b7.md)).
+
+**MV-2: MoE prompt reads, patches 154 and 155.** llama.cpp b12734 copies a
+layer's host experts on the compute stream after a device synchronization,
+so the ~10-13 GiB per 2048-token batch were all exposed; the 6.4.4 stack hid
+them with three prefetch slots. Patch 154 (`154-moe-expert-prefetch.patch`,
+the 6.4.4 patches 108, 126 and 143 in one) carries the prefetch:
+`GGML_SCHED_PREFETCH_SLOTS`, 3 by default. On the 6.4.4 base, 2k / 8k reads
+at 3 slots against off: Gemma 4 454.6 / 427.1 against 378.5 / 362.3, Qwen3.6
+35B 585.5 / 571.8 against 475.0 / 462.6; generation 1-2% lower, because the
+slots take VRAM from the MoE cache (Gemma 3,373 -> 2,556 MiB, 35B 4,721 ->
+4,091 MiB) ([`b8p.md`](migration/results/b8p.md)). Below 4 x n_expert
+selections per batch, 154 does not prefetch, and the router-filtered copy runs
+on the compute stream; patch 155 (`155-moe-filtered-expert-slots.patch`)
+uploads the selected experts into 154's slots on the copy stream, overlapped
+with the previous MUL_MAT_ID, whole tensors above 8 x n_expert selections.
+Prompt time, Qwen3.6 35B, 36 / 88 / 163 / 263 tokens: 746 -> 668, 1,105 ->
+962, 1,438 -> 1,169, 1,532 -> 1,343 ms; Gemma 4 88 tokens 1,118 -> 898 ms.
+Bit-identical, no added peak VRAM, off switch `GGML_SCHED_FILTERED_SLOTS=0`
+([`ov.md`](migration/results/ov.md)).
+
+**MV-3: host copies as blit kernels, ROCR SDMA patch.** On the stock 10.2
+runtime the prefetch gained nothing (Gemma 4 2k read 364 with 3 slots, 359
+without). ROCR 10.2's `GpuAgent::CreateBlitSdma` handles ISA majors 9-12 only,
+so every gfx8 host copy ran as a blit kernel on the compute units and a copy
+on a second stream did not overlap a kernel on the first; 10.2's SDMA blit
+also assumes 64-bit ring pointers and doorbells the GFX7/8 engine does not
+have. `patches/rocr/rocr-gfx8-sdma-blit-10.2.patch` restores an SDMA blit for
+majors 7 and 8. Pinned-buffer probe (`tools/copy-overlap/bwprobe.hip`): H2D
+10.45 -> 12.30 GiB/s, D2H 7.47 -> 13.34, a copy hidden behind a 400 ms
+kernel 37% -> 100%; Gemma 4 2k read at 3 slots 363.8 -> 460.7 tok/s (6.4.4:
+451.6-457.6); a traced Gemma 2k request 5.53 -> 4.38 s wall (6.4.4: 4.42)
+([`sdma.md`](migration/results/sdma.md)). Short prompts follow: with
+`HSA_ENABLE_SDMA=0` both stacks lose 10-17% at 36-58 tokens, and with the
+patch 10.2 reads them at 6.4.4's speed (-6% to +2%).
+
+**MV-4: prompt stalls from queue evictions, paged host memory patch.** With
+the copy engine back, 18 of 132 benchmark requests took 0.9-3.7 s longer than
+their twins, each with ~1 s of KFD queue eviction and thousands of pages moved
+by compaction in the same window. 10.2's libhsakmt maps pinned host memory
+`MAP_ANONYMOUS | MAP_SHARED`, which is shmem: with the host's default
+`shmem_enabled=never` the 18.9 GB expert buffer is 4.6 million 4 KiB pages
+that compaction may move, and every move evicts the process's queues through
+the userptr MMU notifier. `patches/rocr/rocr-paged-host-mem-private-10.2.patch`
+maps it private when shmem gets no huge pages, as 6.4.4 did (env
+`HSA_PAGED_MEM_SHARED=1` restores sharing for a workload that forks): requests
+with >= 0.5 s of eviction 18 -> 6 of 132, in prompt reads 8 -> 0, eviction
+time inside requests 30.2 -> 7.5 s; Gemma 4 2k reads 449-459 tok/s per
+request against 317-460 ([`hostmem.md`](migration/results/hostmem.md)). The
+rest is LLM-23.
+
+**MV-5: q4_K at 9-33 columns, LLVM patch 0010.** Batches of 9-127 tokens run
+the Q4_K matrix kernel at tile width 16 (patch 100's gfx803 table). LLVM 24's
+instruction selection stopped forming `v_mad_i32_i24` for byte products whose
+extracts have more than one user on SDWA targets (upstream 797fc5dde02d), so
+the kernel spilled in its hot loop. MUL_MAT q4_K 14336x4096 at 9 / 16 / 17 /
+32 / 33 columns: 6.4.4 1,070 / 1,088 / 2,016 / 2,039 / 2,963 us, stock 10.2
+9,595 / 9,618 / 20,309 / 20,321 / 29,945, with
+`patches/llvm/0010-amdgpu-gfx8-mad24-shared-sdwa-extract-10.2.patch` 1,023 /
+1,039 / 1,843 / 1,836 / 2,580; 19-58 token chat prompts read 1.22-1.86x
+faster ([`r4.md`](migration/results/r4.md)).
+
+**MV-6: IQ4_XS matrix kernel spills, LLVM patch 0007.** LLVM 24's
+rematerialization stage never reverted a region whose new schedule spills
+(upstream 5eaa4e7e0d68 fixes it; `0007-amdgpu-sched-remat-revert-spilling-region-10.2.patch`
+is the backport): MUL_MAT IQ4_XS at 512 columns 1,055 -> 28.4 ms per call
+(6.4.4: 22.8), scratch 1,856 -> 0 bytes per lane.
+
+**MV-7: decode attention under the SLP vectorizer.** With SLP the gfx803
+decode attention kernels (patches 102 and 144) went from 71 to 245 VGPRs at
+head 256 and spilled at head 512. llama.cpp's HIP flags in the image add
+`-Xarch_device -fno-slp-vectorize` and LLVM 0008's opt-in rule
+(`-mllvm -amdgpu-sched-spill-area-revert=1`): the q8_0 decode kernels run
+3.0-3.9x faster than with the default flags at 8k-32k keys and 15-22% faster
+than on 6.4.4 (one case +5%); Gemma 4 generation after an 8k prompt +5.9%
+([`a8.md`](migration/results/a8.md)). The short-context case is LLVM-1.
+
+**MV-8: `torch._int_mm`, LLVM patch 0006.** Upstream 3df36a2b1872 let the SLP
+vectorizer build 8-lane i8 vectors on gfx8, which doubled the VGPRs of int8
+kernels; `0006-amdgpu-gfx8-no-i8-slp-vf-10.2.patch` keeps the 4-lane limit
+below gfx9. `torch._int_mm` at 2048^3: 8.58 -> 4.27-4.34 ms (6.4.4: 4.44),
+18 of 18 results exact.
+
+**MV-9: the shim's fp32 kernel at small m and large k.** Built with LLVM 24,
+`gfx803_sgemm_p2_fast_kernel` at m=64, n=1280 took 15.3-15.8 ms at k=23040
+(1.62 ms at k=11520). Its interior tiles now load A and B unguarded, back to
+back: 2.15-2.17 ms at k=23040, bit-identical
+([`r1.md`](migration/results/r1.md)); 1.04 ms at k=11520, and fp32 forward
+convolutions over the `conv_check16` shapes 31.7 -> 28.7 ms (6.4.4: 28.4;
+raw log not published).
 
 ## Open targets
 
+The targets measured on 10.2 come first (LLM-16 to LLM-23, the compiler
+leftovers LLVM-1 to LLVM-5, RT-2); the older targets follow, each with what
+the move changed.
+
+### LLM-16: Qwen4-35B-A3B on HIP
+
+**Why.** Qwen4-35B-A3B (256 experts, sparse attention with an indexer, head
+size 256, BF16 hyper-connection mat-vecs around every block, and a 20B-entry
+n-gram embedding table kept on disk) needs llama.cpp b12969 or newer. The file
+measured is Qwen4-35B-A3B-Uncensored-Q4_K_M (OpenUncensored, 14.9 GiB of Q4_K
+weights), run through `start-qwen4.sh` (llama-server, 32k context, q8_0 KV
+cache, `-b`/`-ub` 2048, the MoE list cache with CPU misses, its MTP head with
+one drafted token).
+
+**Measured.** Generation / prompt read, tok/s, headless:
+
+| Build | Generation | Prompt | KLD vs CPU |
+| --- | --- | --- | --- |
+| stock llama.cpp b12997, HIP (`-fitt 1536`, f16 cache, no MTP) | 18.31 | 32.8 (2.6k tokens) | 0.013217 |
+| stock llama.cpp b12997, Vulkan | 20.35 | 171.7 | 0.013153 |
+| this patch set on b12973, `-fit`, f16 cache, no MTP | 20.62 | 280.1 (2,595 tokens) | 0.012547 |
+| shipped image, `start-qwen4.sh`, MTP off | 27.09 | 400.6 (2k) | |
+| shipped image, `start-qwen4.sh`, MTP on | 31.54 | 364.1 (2k) | 0.014305 ± 0.001437 |
+
+Stock HIP reads slowly because b12997 picks the Q4_K tile width 64 on gfx803,
+which spills (patch 100 keeps 16), and because it lacks the MoE prompt patches
+(106, 118, 148): the Q4_K matrix kernels took 47.1 of 52.7 s of GPU time on a
+1,024-token prompt (raw log not published); the file's 14.9 GiB of Q4_K make
+that path most of its time.
+Settings measured on the patch set at `-fit` (raw log not published): `-ub`
+1024 / 2048 read a 2,976-token prompt at 366.5 / 392.4 tok/s against 280.6
+(+31% / +40%); a q8_0 cache generates 19.60 tok/s at 8.0k tokens of context
+against 16.41 with f16 (+19%; at 29.8k, where the sparse path takes over,
+17.99 against 18.20), KLD 0.012499 against 0.012547; a hot list of 2,900 /
+3,600 MiB +7% / +9.5%; `-t 6` no gain; `--no-host` reads at 119 tok/s and
+changes the text. The shipped settings take the first three. Patches 160
+(BF16 mat-vec for the hyper-connection shapes), 161 (the shared expert runs
+while the CPU computes the routed experts) and 162 (hyper-connection fusion)
+took generation from 22.09 to 27.10 tok/s at the shipped settings (+22.7%;
+after an 8k prompt 20.07 -> 24.37), the hyper-connection mat-vecs from 7.38 to
+3.93 ms per token and the dispatches from 2,047 to 1,675
+([`p2.md`](migration/results/p2.md)).
+
+**Where a token goes** (rocprof of the patch set before 160-162, 20.4 tok/s,
+~49 ms per token; raw log not published): GPU kernels 24.7 ms (BF16
+hyper-connection mat-vecs 7.4, dense mat-vecs 6.1, small ops 2.6, sparse
+attention 2.0, output head 1.85, experts on the card 0.74), waiting for the
+CPU experts ~16.2 ms, gaps between kernels ~7.5 ms (~3.7 us per dispatch).
+HIP graphs gave nothing. Below 8.2k keys the model attends densely and the
+tile kernel ran its head-256 attention at ~16 GB/s with an f16 cache (1,036 us
+per layer at 8k); the q8_0 cache moves it to patch 102's decode kernel.
+
+**Left.**
+- The CPU experts' wait: 161 overlaps the shared expert in the shipped
+  configuration; patch 112's overlap is not wired for Qwen4.
+- Dispatches: ~1,675 per token. 22 of the 80 hyper-connection fusions per
+  token decline because the graph allocator places the stream mean over the
+  up mat-vec's input (~22 dispatches).
+- Smaller: the n-gram table's im2col (~2%), rocBLAS's BF16 small GEMMs
+  (~1.3%), the radix top-k at depth (~0.6 ms).
+- MTP costs 9% of the prompt read (400.6 -> 364.1); it stays on for the
+  generation gain.
+- Correctness question: patch 159 moves the shipped configuration's KLD
+  (0.013506 -> 0.014305, inside one standard error) in a one-token run, where
+  its tables for 2-4 token batches should not apply. Which lookup sees more
+  than one row per decoded token is not traced
+  ([`m2.md`](migration/results/m2.md)).
+
+**Verify.** test-backend-ops for the Qwen4 ops (`LIGHTNING_INDEXER`,
+`MUL_MAT` BF16, `MUL_MAT_ID`), KLD against the CPU at `-ub 1` and the default
+batch, greedy text against the previous image.
+
+### LLM-17: decode batches of 2-4 tokens without an integer dot
+
+**Why.** A speculative-decoding verify pass reads the weights once for two
+tokens, so it should cost about one token where decode is bound by memory. On
+gfx803 the quantized mat-vec has no integer dot product and turns ALU-bound
+from two columns. Before patches 156-158, on the image with patches up to 155
+(llama-server, headless; raw log not published):
+
+| Model | Plain tok/s | MTP, one drafted token | Gain | Verify pass / plain token |
+| --- | --- | --- | --- | --- |
+| Qwen3.5 9B | 33.33 | 34.04 | +2.1% | 1.50x |
+| Qwen4-35B-A3B | 20.29 | 24.56 | +21% | 1.36x |
+| Gemma 4 with Google's drafter, no list | 22.84 | 26.26 | +15% | 1.41x |
+
+MUL_MAT 4096x14336 time at 2 / 3 / 4 / 8 columns as a multiple of one column:
+q4_K 1.42 / 1.96 / 2.45 / 4.60, q6_K 1.23 / 1.67 / 2.15 / 3.92, q8_0 1.06 /
+1.15 / 1.29 / 2.08, f16 1.43 / 1.96 / 2.49 / 5.24. The q4_K hot loop grows from
+249 to 383 and 665 instructions at 1, 2 and 4 columns. In the 9B's verify
+pass the mat-vecs take 1.44x (10.8 ms more, 71% of the extra time), other ops
+2.05 ms more, and gaps 2.4 ms more (1,036 kernels against 615).
+
+**Done.** Patch 156 pairs the dot products of two columns in the q4_K, q5_K
+and q6_K mat-vecs (q4_K at two columns 248 -> 166 us, bit-identical; off
+switch `GGML_CUDA_GCN4_MMVQ_PAIRS=0`); 157 serves two-token batches in patch
+102's q8_0 decode attention (off switch `GGML_CUDA_GCN4_FA_DECODE_2TOK=0`),
+which a two-token head-512 batch otherwise sent through 145's GEMM path (8k
+keys 219 -> 3,845 us); 158 computes the MTP draft head over the first 98,304
+vocabulary rows (off switch `LLAMA_MTP_DRAFT_VOCAB=0`). Qwen3.5 9B with MTP
+34.1 -> 45.9 tok/s (plain 33.3 -> 34.7), Qwen4 with MTP 24.5 -> 26.0 (f16
+cache, where 157 does not run), Gemma 4 with its drafter 26.3 -> 27.5 (llama-server)
+([`p3.md`](migration/results/p3.md)). Patch 159 serves 2-4 token batches from
+patch 140's fixed list tables, which a Gemma verify pass otherwise ran with
+every routed expert on the CPU.
+
+**Left** ([`p3.md`](migration/results/p3.md)):
+- The two-token replay graph of the DeltaNet models adds ~420 kernels per
+  verify pass (~1 ms of kernels and ~2.4 ms of gaps on the 9B); it is
+  upstream graph code.
+- Patch 122's shared-input group runs at one column only: ~130 mat-vec
+  dispatches per 9B verify (~1.5%).
+- The MoE tail fusions (116) at two tokens.
+- q2_K and q8_0 at two columns, where patch 104's SDWA form lost 1-11%
+  (LLM-1b).
+
+### LLM-18: patch 116 on llama.cpp b12973
+
+Patch 116 (the MoE tail: weighted reduction, add, norm and q8_1 in one
+kernel) is ported but fires 0 times in a Qwen3.6 35B trace. In b12973's graph
+the shared expert (its MUL_MAT, the gate MUL_MAT, SIGMOID, MUL) sits between
+the weighted reduction and the add of its output, where the match expects
+ADD, ADD, RMS_NORM, MUL right after the reduction. The match has to skip
+nodes that neither read nor write the tail's tensors, or the list-cache
+configuration, where llama.cpp reorders the shared expert, has to be checked
+separately. Cost: ~120 dispatches per 35B token, +1.5% when 116 alone was
+measured on b12734 ([`b9.md`](migration/results/b9.md)). Patch 142, which
+fused the hot-expert add into the same tail on 6.4.4, lives inside 116.
+
+### LLM-19: Gemma 4's dispatch count
+
+Gemma 4 26B-A4B issues ~1,012 dispatches per token on b12973 (~34 per layer
+over 30 layers; 1,051 on 6.4.4, 1,308 on b12734 before b12973's scale
+epilogue replaced patch 152's merge), Qwen3.6 35B ~1,096 over 40 layers (~27).
+116's tail match does not fit Gemma's post-norm and its add with the dense
+MLP ([`b7.md`](migration/results/b7.md)). At the ~4 us a dispatch costs here,
+a Gemma form of the tail match that saves 3-5 dispatches per layer is worth
+0.4-0.6 ms of a ~30 ms token (estimate).
+
+### LLM-20: Gemma 4's MTP drafter beside a desktop
+
+Google's drafter (`gemma-4-26B-A4B-it-assistant`, one drafted token) needs
+patches 157 and 159 to pay: through Ollama with the 64k list, before them
+25.27 / 20.43 / 18.64 tok/s (short / after 2k / after 8k) against 31.91 /
+34.77 / 33.82 without the drafter, with them 34.65 / 35.22 / 35.53 (raw log
+not published). On the shipped image ([`m2.md`](migration/results/m2.md)):
+
+| Tag | Headless: short / after 2k / after 8k | 950 MiB held for a desktop |
+| --- | --- | --- |
+| 64k | +7.8% / 0% / +2.6% | +6.1% / -7.6% / -4.7% |
+| 32k | +10.7% / +6.7% / +6.4% | +7.7% / -2.3% / +1.1% |
+
+Acceptance is the same either way (60-95% per request). What changes is the
+expert list cache the fit leaves: at 64k 3,236 MiB headless without the
+drafter, 2,138 with it, 2,282 with a desktop, 1,187 with both. The drafter
+ships off (`draft_num_predict 0` in both Gemma Modelfiles), since the 64k tag
+serves long prompts. The fit pad for the drafter
+(`patches/ollama/ollama/draft-fit-pad.patch`) leaves 157-317 MiB more free at
+peak than the run without it (746 against 589, 1,045 against 728 MiB):
+trimming it to the measured need returns that much to the list cache, not the
+~800 MiB the drafter occupies. Re-measure with a desktop after the trim.
+
+### LLM-21: Qwen3.5 9B's MTP head through Ollama
+
+The 9B's file carries an MTP head. On the shipped image through Ollama,
+headless: short set 32.72 -> 43.34 tok/s (+32%), after a 2k prompt 32.31 ->
+39.16 (+21%), after 8k 31.89 -> 45.66 (+43%), prompt reads 271.9 -> 252.8 and
+263.4 -> 246.0 (-7%), peak VRAM 6,260 -> 7,148 MiB. Before patches 156-158 the
+same head gained 2% ([`BASELINE.md`](migration/BASELINE.md): 31.89 against
+31.41 on 6.4.4). The 9B Modelfile ships `draft_num_predict 0`; turning it on
+trades 7% of every prompt read for a third more generation, a choice per use
+rather than a kernel target. Its Modelfile comment ("gains only 2-3%") dates
+from before 156-158.
+
+### LLM-22: chat-length prompts on MoE models
+
+**Why.** A chat turn with a cached prefix reads 30-300 new tokens. At those
+sizes a MoE prompt is bound by copying the selected experts to the card: a
+41-token Qwen3.6 35B prompt takes ~816 ms, of which 366 ms are expert uploads
+over PCIe, 255 ms kernels and 32 ms device-to-device copies from the MoE
+cache's banks ([`ov.md`](migration/results/ov.md), rocprofv3 of the image
+before patch 155, scaled to the unprofiled time). Patch 155 took 5-20% off
+these prompts (MV-2).
+
+**Offload threshold.** llama.cpp sends a batch's host-resident expert
+matmuls to the card from 32 tokens up. A sweep of 8-512 token prompts with
+offload on and off (headless; raw log not published) puts the break-even for
+Gemma 4 at ~44 tokens with a cold cache and 20-28 tokens after a cached 2k
+prefix, and for Qwen3.6 35B at 50-60 cold and 100-120 cached. The default 32
+stays: a threshold of 64 would cost Gemma 4 20-25% at 48-64 tokens, while 32
+costs the 35B 5-7% cold and 15% cached at 48 tokens, about 0.05-0.15 s on a
+36-100 token turn. A per-model threshold of 96 for the 35B would save ~0.1 s
+per turn: low priority.
+
+**Options.**
+- Card experts plus CPU misses for 2-100 token batches: the experts cached on
+  the card run there, the rest on the CPU, with no expert copies over PCIe
+  (estimate -25-30% at 16-48 tokens). Blockers: the cache's slot and CPU maps
+  are built for one-token batches only (159 extends the fixed tables to 4);
+  MUL_MAT_ID with -1 ids at 5 or more tokens reaches MMQ, whose ids helper
+  leaves rows unwritten; the CPU half would be offloaded from 32 tokens unless
+  pinned. Not bit-identical to the current path.
+- With `ROC_CPU_WAIT_FOR_SIGNAL=1` the HIP runtime waits on the host before
+  each SDMA copy, also after a previous copy on the same engine, which the
+  engine orders by itself; skipping that wait would let a layer's copies queue
+  ahead (needs its own check against the SDMA timeout that made the setting
+  necessary).
+- Patch 154 uploads 57% more bytes per prompt than b12734's own filtered copy
+  (Gemma 4 2k: 20.86 against 13.29 GiB) for the long reads (LLM-6).
+
+### LLM-23: residual queue evictions
+
+**Why.** After MV-4, 6 of 132 benchmark requests still carried 1.0-1.2 s of
+KFD queue eviction ([`hostmem.md`](migration/results/hostmem.md)); on the
+shipped base 9 of 132, 3 of them in prompt reads (Gemma 4 2k twice, 8k once),
+the rest in generation. Each comes with a burst of host compaction
+(60,000-540,000 pages moved within 3 s). The pinned expert buffer is 98% huge
+pages; the remainder that fell back to 4 KiB pages, and the small pinned
+buffers, can still move, and any move evicts every queue of the process
+through the userptr MMU notifier.
+
+**Measured** (Gemma 4 through llama-server, headless; raw log not published):
+the 6.4.4 stack stalls the same way (3 stalls of ~1.1 s in 26 minutes on a
+host that had been up for days, the 10.2 base 3 in 24 minutes), so this is
+not a gap of the move. A fresh boot shows no stall and no compaction at all.
+With memory fragmented on purpose (a process that frees every other 4 KiB
+page and churns them), 0 stalls without and 2 with
+`GPU_PINNED_MIN_XFER_SIZE=1`, which is no fix. Faulting the buffer in and
+collapsing it with `MADV_COLLAPSE` before registration did not get more huge
+pages: the host could not supply them. Generation and reads are unchanged
+when no stall hits (Gemma 4 31.5 tok/s short set, 461 / 432 tok/s 2k / 8k).
+
+**Options.**
+- Host settings (not shipped; root): `vm.compaction_proactiveness=0` stops
+  the proactive compaction that moves the pages; mlocked buffers with
+  `vm.compact_unevictable_allowed=0` keep compaction off them altogether.
+  Whether either removes the stalls is not yet measured.
+- At the source: a pinned host buffer that compaction cannot move without
+  evicting the queues (ROCR or KFD), or a kernel that does not evict queues on
+  a userptr page migration.
+
+### LLVM-1: decode attention at head 256 and short context
+
+Built for 10.2 with the shipped flags, patch 102's q8_0 decode attention is
+23% slower than on 6.4.4 at head 256 with 6 query heads per K/V head and
+1,024 keys (59.8 against 48.6 us) and 5% slower at 8 per K/V head and 8,192
+keys; in the other cases at 8k-32k keys it is 11-22% faster
+([`a8.md`](migration/results/a8.md) sections 4 and 7). 6 query heads per K/V
+head is the shape of Qwen3.8 27B, no longer measured here; Qwen3.6 35B uses 8
+at head 256, Gemma 4 2 at head 256 (sliding layers) and 8 at head 512. Not traced; compare the two compilers' code for
+`<256, 6>` first.
+
+### LLVM-2: attention tile kernels at head 256 and 512 under LLVM 24
+
+llama.cpp's `flash_attn_tile` at head sizes 256 and 512 took 1.9x as long per
+call with the stock 10.2 compiler as with 6.4.4's (rocprofv3, a Qwen3.8 27B
+prompt): 6.4.4's HIP headers split the attention loop body into small
+scheduling regions with their shuffle mask checks, 10.2 folds those away, and
+the GCN scheduler keeps a schedule with a lower peak but far more registers
+above the register file over the region, so the allocator spills more. LLVM
+patch 0008 adds an opt-in rule that compares the summed excess when both
+orders spill; it is off by default because it picks the worse order in other
+libraries (Tensile, rocSOLVER), and llama.cpp's HIP build in the image turns
+it on. Instructions per kernel, 6.4.4 / 10.2 default / 10.2 with the rule:
+`<256,256,16,2>` 9,454 / 10,495 / 8,289, `<512,512,1,2>` 10,391 / 12,671 /
+9,108, the latter's scratch instructions 2,410 / 3,979 / 1,630
+([`a8.md`](migration/results/a8.md) section 3). On the card the rule made no
+measurable difference (one of 44 attention cases moved by more than 4%), and
+the prompt-size attention cases at head 256 and 512 run 1-5% faster than on
+6.4.4 with or without it; the models' prompt attention at these head sizes
+runs on patches 131 and 145. Left: time the tile kernels alone at the shapes
+where the gfx803 kernels decline (patch 153's bounds) and with f16 caches.
+
+### LLVM-3: Q2_K matrix kernel and the SLP vectorizer
+
+llama.cpp's Q2_K matrix kernel at a 512-token prompt (m=4096, k=14336) takes
+446 ms per call built with the stock 10.2 compiler against 165 ms with
+6.4.4's: one horizontal reduction that SLP builds keeps the partial results
+of four k-steps live together (scratch 860 -> 3,104 bytes per lane). LLVM
+patch 0009 prices 16-bit truncations and bitcasts as gfx8 runs them (scratch
+3,160 -> 1,636, 6.4.4: 1,204); the image's llama.cpp build goes further and
+compiles without SLP (860). Both figures are compile-level; Q2_K has not been
+timed on the card with either.
+
+### LLVM-4: bf16 AbsMax/AbsMin reductions under LLVM 0009
+
+PyTorch's `reduce_kernel<128,4>` for bf16 abs-max and abs-min (4 kernels)
+grows from 48 to 52 VGPRs under 0009, which crosses gfx8's occupancy step
+from 5 to 4 waves per SIMD; Half products (48 -> 50) and the AMP
+`non_finite_check_and_unscale` (24 -> 28, 10 -> 9 waves) step down too
+([`r3.md`](migration/results/r3.md)). These reductions are memory-bound, so
+the loss should be small; not timed. Time them if bf16 reductions start to
+matter (bf16 training).
+
+### LLVM-5: smaller compiler leftovers
+
+Static comparisons of llama.cpp's 7,343 kernels between the 6.4.4 and 10.2
+compilers with the shipped flags ([`a8.md`](migration/results/a8.md) section
+3), none timed alone:
+- `mmid_f32_gemm` (patches 118 and 148, MoE prompt experts): +5%
+  instructions, no spills.
+- mmq Q8_0 at tile widths 96-128: spills gone, +13% instructions.
+- mmvq Q6_K at 3-6 columns: one wave per SIMD less (batched decode).
+- Patch 100's tile table: the Q5_K and Q6_K widths were re-measured under
+  LLVM 24 and narrowed (Q5_K 31-41% faster at 64 columns, Q6_K 1-19% at
+  48-127; [`p100.md`](migration/results/p100.md)); the Q2_K and Q4_K caps and
+  the types left at the GCN table were not.
+- The gfx803 prompt attention kernels at head 128 (+2%) and 256 (+1.5%).
+
+### RT-2: base image leftovers
+
+- Every torch process loads two OpenMP runtimes (Ubuntu's `libomp.so.5` for
+  torch, ROCm's `libomp.so` for hipBLASLt's host library). No check showed an
+  effect; whether one can go is open.
+- rocFFT 10.2 ships no gfx803 kernels and compiles them at first use; persist
+  its kernel cache in a volume or build rocFFT for gfx803.
+- The SGEMM shim was timed on five GEMM shapes under the 10.2 compiler; the
+  shapes the workloads issue (the shim's call log) have not all been re-timed.
+- Patch 137 pads prompt GEMMs to whole tiles; at 4096 x 14336 with 752
+  columns the matmul is 22% slower with it (23.6 -> 29.0 ms), because the
+  shim's 64x128 tile loses 25-30% at k >= 12288 with 4096 output rows
+  ([`b4.md`](migration/results/b4.md)). A k-dependent rule in the shim's tile
+  choice (`gfx803_w2_pick_bn` in `patches/sgemm-shim-batched/gfx803_sgemm.h`)
+  is the fix.
+
 ### LLM-6: MoE prompt processing
+
+**On 10.2.** Through Ollama on the shipped image, Gemma 4 reads 2k / 8k
+prompts at 460.9 / 412.5 tok/s and Qwen3.6 35B at 604.1 / 575.1 (6.4.4:
+450.6 / 398.5-414.0 and 596.9 / 568.3). The prefetch of patches 108, 126 and
+143 is patch 154 there, and patch 155 covers the short prompts (MV-2). The
+rest of this section was measured on the 6.4.4 stack. Left: 154 uploads 57%
+more bytes than llama.cpp's own router-filtered copy (Gemma 4 2k: 20.86
+against 13.29 GiB), and the dense and expert GEMM rates below.
 
 **Why.** The MoE models used most here (Qwen3.6 35B-A3B: 256 experts, top 8,
 18.7 GiB of expert weights; Qwen3-Coder-Next: 512 experts, top 10, 43.6 GiB)
@@ -224,7 +760,8 @@ the 128 where fp32 cuBLAS beats mmq.
 
 **Where the time goes.** A batch copies every layer's experts (about 20 GB)
 over PCIe, once per batch, so a larger batch amortizes the copy; with
-2048-token batches patches 108 and 126 hide it, so what is left is compute.
+2048-token batches the prefetch slots (patch 154; 108 and 126 on 6.4.4) hide
+it, so what is left is compute.
 rocprof of a 13,513-token prompt of Qwen3.6 35B-A3B (experts in system RAM,
 2048-token batches, llama-server, patches up to 132; 29.0 s, 26.2 s of GPU
 kernel time):
@@ -268,11 +805,12 @@ the expert GEMM (118).
   0.0107), because the activations are not quantized to 8 bits. Patch 119
   makes the expert reduction load all eight rows first (4.04 -> 1.17 ms per
   call, +2.6%, bit-identical). The per-layer expert copies over PCIe that
-  this exposed are hidden by patches 108 and 126 (three prefetch slots).
-- Done: patch 108 copies the next MoE layer's experts into a second device
-  slot on a second stream while the current layer computes, with
-  `HSA_ENABLE_SDMA=1` so the copy runs on the DMA engine (FINDINGS section
-  9). pp2048 at 512 / 1024 / 2048-token batches: 193 / 250 / 295 -> 243 /
+  this exposed are hidden by three prefetch slots (patch 154).
+- Done: the prefetch (patch 108 on 6.4.4, part of 154 on 10.2) copies the
+  next MoE layer's experts into a second device slot on a second stream while
+  the current layer computes, with `HSA_ENABLE_SDMA=1` so the copy runs on
+  the DMA engine (FINDINGS section 9; on 10.2 that engine needs the ROCR
+  SDMA patch, MV-3). pp2048 at 512 / 1024 / 2048-token batches: 193 / 250 / 295 -> 243 /
   321 / 367 tok/s, against a 376 tok/s bound with no copies at all. At
   512-token batches the copy is still longer than the compute it hides
   behind (12 GB/s over PCIe).
@@ -312,20 +850,23 @@ the expert GEMM (118).
   `current_link_speed` / `pp_dpm_pcie` under load before comparing prompt
   numbers; switching transparent huge pages off for the process changed
   nothing.
-- Done for the Qwen3.6 35B text entries: `num_batch` 2048 with patch 108
+- Done for the Qwen3.6 35B text entries: `num_batch` 2048 with the prefetch
   (2k-token prompt 142 -> 198 tok/s, about 2% slower generation). A
   13,511-token prompt takes 27.0 s with the 256k entry and 78.7 s with the
   library's `qwen3.6:35b` tag, which keeps Ollama's 512-token batches and so
   copies every layer's experts four times as often. The vision
   entry stays at 1024 (short image prompts gained nothing; generation 13.4 ->
-  12.2). Qwen3-Coder-Next is unmeasured: it pins 51.5 GiB of RAM and does not
-  fit beside Chatterbox, Open WebUI and a desktop on 64 GB.
+  12.2). Qwen3-Coder-Next is unmeasured: it pins 51.5 GiB of the host's
+  64 GB of RAM, too much beside a desktop and the other services.
 
 **Verify.** test-backend-ops `MUL_MAT_ID` (the dev tree adds perf cases at
 these models' expert shapes); llama-perplexity KL divergence against the CPU
 backend; Ollama greedy output on qwen3.6:35b.
 
 ### RT-1: the cost of the vector-L1 invalidate
+
+Measured on the 6.4.4 stack. The 10.2 HIP runtime carries the same
+invalidate (`patches/clr/`); its cost there has not been re-measured.
 
 **Why.** The rebuilt `libamdhip64` publishes a PM4 `ACQUIRE_MEM` packet in an
 AQL ring slot of its own before every kernel dispatch, which fixes the stale
@@ -379,6 +920,11 @@ MIOpen reduce shapes, the small sgemm loops, `SOLVE_TRI`) with the change,
 and the empty-kernel timing.
 
 ### LLM-5: dense decode above the bandwidth bound
+
+Measured on the 6.4.4 stack (llama.cpp b11232); Qwen3 8B is not part of the
+10.2 measurements. The dense model measured on 10.2, Qwen3.5 9B (all on the
+card), generates 32.72 tok/s through Ollama on the shipped image against
+31.41 on 6.4.4; no breakdown of its token exists.
 
 **Why.** Qwen3 8B Q4_K_M (4.86 GiB of weights besides the embedding table)
 generates 27.81 +- 0.09 tok/s at a 5120-token context depth (35.96 ms per
@@ -444,6 +990,16 @@ token runs the same kernels, LLM-8).
   saves ~1 ms.
 
 ### LLM-8: MoE generation with experts in system RAM
+
+**On 10.2.** Qwen3.6 35B-A3B through Ollama on the shipped image (32k
+context, hot list through llama.cpp's MoE cache): 35.44 tok/s short set,
+38.24 after a 2k prompt (6.4.4: 36.19, 37.97). The breakdowns below were
+measured on the 6.4.4 stack. Of the patches they credit, 111-113, 115, 119,
+122, 133 and 135 are ported to b12973; 114 was dropped because b12973 reads
+recurrent states in place itself; 116 is ported but does not match b12973's
+graph (LLM-18); 120, 121, 123-125 and 134 were written for b11232 and are kept
+unported in `patches/ollama/unapplied/`, each needing a port and a new
+measurement.
 
 **Where the time goes.** Qwen3.6 35B-A3B Q4_K_M, all experts in host memory
 (`-ncmoe 99 -lm none`), llama-bench tg64: 25.58 +- 0.95 tok/s, 39.1 ms per token.
@@ -581,6 +1137,8 @@ shapes, and a ComfyUI image against the previous build.
 
 ### SD-11: ComfyUI time outside the UNet
 
+Measured on the 6.4.4 stack.
+
 **Why.** A warm 20-step SD 1.5 image at 512 px took 8.5 s with the node, of
 which the 20 UNet steps were 6.8 s. The rest was the text encoder, the VAE
 decode, the model moves of `--lowvram` (the comfyui image's default) and
@@ -609,6 +1167,8 @@ flags remain the user's choice per model. These decode times are fp32; with
 the image's `--fp16-vae` (SD-12) the SD 1.5 decode takes 0.38 s.
 
 ### SD-12: SDXL VAE decode
+
+Measured on the 6.4.4 stack; the 10.2 comfyui image keeps `--fp16-vae`.
 
 **Why.** Decoding a 1024 px SDXL latent took 12.2 s at fp32 and 24.6 s at
 bf16 when tiled, against ~55 s for the 20 UNet steps. With `--bf16-vae` the
@@ -668,12 +1228,15 @@ all with fp16 storage of the transformed tiles.
 
 MIOpen's own F(4x4) solvers (`ConvMPBidirectWinograd<4, 3>`) run gfx9
 assembly transforms, so the route is extending this repo's
-`ConvHipWinogradF2x3` (`winograd-f2x3-hip-gfx803.patch`) to 6x6 tiles. Before
+`ConvHipWinogradF2x3` (`winograd-f2x3-hip-gfx803-10.2.patch`) to 6x6 tiles. Before
 touching MIOpen: time the shim's GEMMs at F(4x4)'s shapes, time the three
 transforms in a standalone kernel, and measure the error against CPU float64
 on every SD 1.5 conv shape at fp16 and fp32. Independent of SD-7.
 
 ### TRAIN-3: where a training step goes
+
+Measured on the 6.4.4 stack. On 10.2 the step reads 2.50-2.60 s
+(`tools/train_ab.sh`, warm MIOpen database); no breakdown was taken there.
 
 **Why.** The fp16 step is about 2.5 s (512 px, 4 accumulated images,
 gradient checkpointing). SD-8 took attention out of the picture, and the
@@ -696,6 +1259,12 @@ Find (backward 8-10 s). Next: the shim's call log
 size the NT share against the convolutions.
 
 ### BLAS-7: shim GEMM efficiency at SD shapes
+
+Measured on the 6.4.4 stack. The shim is the same source on 10.2, built with
+LLVM 24; `blas4.py`'s largest shape (10240x512x1280) runs at 4.02 TFLOPS in
+fp32 and 5.04 in fp16 there, against 4.08 and 4.88 on 6.4.4. One fp32 kernel
+lost up to 93% under LLVM 24 at small m and large k until its interior loads
+were rewritten (MV-9).
 
 **Why.** The shim's GEMMs were 202 ms (57%) of an fp16 SD 1.5 step before the
 two-wavefront TN tile: about 917 GFLOP at ~4.5 TFLOPS on average, about two
@@ -843,6 +1412,9 @@ with no shape pattern, so fp32 keeps the old tiles.
 
 ### SD-9: SDXL attention
 
+Measured on the 6.4.4 stack; the node's kernels are unchanged on 10.2, where
+the SD 1.5 step with the node takes 342.3 ms.
+
 SDXL spends 0.42 s of its 2.75 s step in the fused attention, 0.39 s of it
 in self-attention at 4096 tokens (10 calls) and 1024 tokens (60 calls),
 head size 64. Sustained, per CFG-batch-2 call: 4096 tokens 21.2 ms, 1024
@@ -881,6 +1453,9 @@ the same way.
 
 ### LLM-10: image prompts
 
+Measured on the 6.4.4 stack. Patches 128, 129 and 132 are ported to b12973;
+no image prompt has been timed on 10.2.
+
 **Why.** A 1920x1080 image becomes 2061 prompt tokens with Qwen3.5 9B. Before
 patch 128 it took 50.4 s, against 8.8 s for 2028 text tokens. The vision
 encoder (the mmproj model, run by llama.cpp's multimodal code) took about
@@ -912,6 +1487,10 @@ with head size 96 or 128 (InternViT-6B's, for one) run on patch 130's
 kernel, 256 on patch 131's (LLM-11).
 
 ### LLM-11: prompt attention at head sizes 96-256
+
+Measured on the 6.4.4 stack. Patches 130, 131 and 136 are ported to b12973;
+b12973 also brings a GCN sparse-gather attention kernel, which has not been
+compared with 131.
 
 **Why.** Prompt attention grows with the square of the prompt, and at head
 size 128 the tile kernel ran it at 2.0-2.5 TFLOPS, or 0.9 where the GQA ratio
@@ -977,8 +1556,11 @@ layer, so the same VRAM spent on each layer's most-used experts serves more
 of a token's reads.
 
 **Done** (patches 139-141, `tools/moe_hot_calibrate.py`; how it works in
-docs/STACK.md, "Hot experts"). Measured with llama-server's fit, the desktop
-up, ten chat prompts not used to choose the set, 400 greedy tokens each:
+docs/STACK.md, "Hot experts"). On 10.2 the list fills llama.cpp's own MoE
+cache, which patch 140 extends with fixed placement (LLM-13), and the shipped
+figures are those of "LLMs on the shipped image". Measured on the 6.4.4
+stack with llama-server's fit, the desktop up, ten chat prompts not used to
+choose the set, 400 greedy tokens each:
 
 | Experts in VRAM | Generation tok/s |
 | --- | --- |
@@ -1015,8 +1597,9 @@ counting during generation: 48.8% against 50.2%.
   layer's CPU split, but the graph is built before the router runs.
 - The CPU's remaining experts (about 9.6 ms per token with hot experts): a
   larger budget helps directly, at 0.75 GB free with the desktop up.
-- Batches of 2-31 tokens (parallel requests, speculative decoding) take the
-  path without hot experts.
+- Batches of 5-31 tokens (parallel requests, longer drafts) take the path
+  without the list's fixed tables; patch 159 serves 2-4 token batches from
+  them (LLM-17).
 - Qwen3-Coder-Next (512 experts, 10 per token) routes less skewed: 2,048
   hot experts serve 31% of held-out coding answers' selections (3,072: 40%),
   and at a 32k context (2.4 GB of hot experts) generation goes 22.8 -> 24.5
@@ -1065,10 +1648,28 @@ free memory, which ROCm reports without the desktop's framebuffers (8,164
 MiB free while the desktop held about 200 MiB): it tried a 5,248 MiB cache
 above the requested cap. Cap it with `--max-mib`.
 
-**Not adopted.** Rebasing patches 100-142 onto b12191+ to use the cache
-would replace the hot list with something slower on this card.
+**Adopted in another form on 10.2.** The 10.2 image's llama.cpp (b12973) has
+the cache, and patch 140 was re-ported onto it instead of keeping its own hot
+path: the cache is filled from the calibrated list and its placement is
+fixed, with misses computed on the CPU (`LLAMA_ARG_MOE_CACHE_LIST`,
+`LLAMA_ARG_MOE_CACHE_CPU_SHARE=1`, set by `start-ollama.sh`). On llama.cpp
+b12734 with the then-ported patches (prompt kernels not yet ported), Ollama's
+arguments, generation tok/s: Gemma 4 64k 20.66 with whole layers, 20.81 with
+the cache and no list, 25.13 with the list and fixed placement; Qwen3.6 35B
+32k 24.60, 23.28 and 27.08 ([`b3.md`](migration/results/b3.md)). The list
+stays the lever; the cache carries it.
 
 ### LLM-14: Gemma 4's head-512 attention
+
+**On 10.2.** Gemma 4 26B-A4B heretic-ara Q4_K_M through Ollama on the shipped
+image, 64k context, headless: 32.53 tok/s short set, 2k / 8k reads 460.9 /
+412.5 tok/s (6.4.4: 31.32, 450.6, 398.5-414.0); 32k context 33.55, 417.0,
+380.0. Patches 144-146 and 148 are ported to b12973. Patch 149 was dropped:
+b12973's loader keeps a matmul scale with its weight. Patch 150 was dropped
+with the move to llama.cpp's MoE cache: b12973 applies the per-expert scales
+inside MUL_MAT_ID, and patch 140's port fills the cache's scale banks for the
+listed experts. What is left: the dispatch count (LLM-19) and the drafter
+(LLM-20). The rest of this section was measured on the 6.4.4 stack.
 
 **Why.** Gemma 4 26B-A4B (128 experts, 8 active, 30 layers) has five
 full-attention layers with head size 512 and 16 query heads over 2 K/V heads;
@@ -1140,32 +1741,55 @@ fiction prompts, greedy, in tok/s:
 | KDE, `-fitt 1900` | 2,145 MiB | 22.77 -> 26.23 | 22.32 -> 28.22 |
 | labwc (30 MiB held), default margin | 3,027 MiB | 24.92 -> 29.49 | 24.19 -> 31.29 |
 
-KL divergence against the CPU on chat-format text, one-token decodes:
-0.0137 without a list, 0.0105 with 3,953 MiB of hot experts. The hot
-budget is the VRAM free at load, so the greedy text can differ between
-starts; with `--moe-hot-mib` fixed it repeats.
+KL divergence against the CPU on the chat-format text's plain-token stream
+(see below), one-token decodes: 0.0137 without a list, 0.0105 with 3,953 MiB
+of hot experts. The hot budget is the VRAM free at load, so the greedy text
+can differ between starts; with `--moe-hot-mib` fixed it repeats.
 
-**Reading the KL divergence figures.** This section uses two texts, and
-their figures are not comparable. On plain prose without the chat template
-(two 2048-token or eight 512-token chunks) Gemma 4, an instruction-tuned
-model, has a perplexity near 280, and any change in rounding moves the
-result: a correct GPU build reads 0.34-0.46 against the CPU there, and the
-CPU's own two code paths differ by 0.36. Those figures only compare two
-builds on the same text (the same digits, or a shift inside the error
-bars). On chat turns in the model's own template (six 2048-token chunks,
-llama-perplexity built to parse the template's special tokens, CPU
-perplexity 1.66) the GPU reads 0.012-0.014 against the CPU with the same
-top token for 97.4-97.5% of positions. That is the figure to judge
-correctness by.
+**Reading the KL divergence figures.** Gemma 4 figures come from three token
+streams, and only figures from the same stream compare.
+
+- Plain prose without the chat template (two 2048-token or eight 512-token
+  chunks). Gemma 4, an instruction-tuned model, has a perplexity near 280
+  there, and any change in rounding moves the result: a correct GPU build
+  reads 0.34-0.46 against the CPU, and the CPU's own two code paths differ by
+  0.36. These figures only compare two builds on the same text (the same
+  digits, or a shift inside the error bars).
+- The chat-format text (six 2048-token chunks of chat turns) as the 6.4.4
+  stack's llama-perplexity tokenized it: its turn markers came out as plain
+  text (`<|turn>` as `<`, `|`, `turn`, `>`), not as control tokens, and the CPU
+  perplexity is 1.65-1.66. On this stream the GPU reads 0.012253 against the
+  CPU at the default batch and 0.013736 one token at a time, 0.010364 with a
+  hot list (6.4.4); llama.cpp b12734 on the 6.4.4 base 0.011192 (one token at
+  a time 0.011815; with the list, one token at a time, 0.010896)
+  ([`BASELINE.md`](migration/BASELINE.md),
+  [`b1.md`](migration/results/b1.md), [`b3.md`](migration/results/b3.md)).
+  The with/without-list pairs above (0.0137 / 0.0105) are valid comparisons
+  on this stream.
+- The same text with its turn markers as control tokens, which is what a
+  chat request produces (CPU perplexity 2.16 over the scored halves of each chunk).
+  Both stacks read 0.030-0.035
+  here, with single tokens at 15-25 nats: the shipped image 0.029214 one
+  token at a time and 0.027744 two at a time, the llama.cpp b12973 build
+  before patches 156-162 0.035011 at the default batch, the 10.2 base with
+  b12734 0.035550. The CPU disagrees with itself as much at another batch
+  size (one token at a time against the default batch: 0.0373 mean, 14.1 nats
+  at the worst token; [`b2.md`](migration/results/b2.md) section 1): the
+  model is ill-conditioned at its turn markers, and no backend defect shows.
+
+Figures from the second and third streams do not compare with each other:
+the 0.012 of 6.4.4 and the 0.029-0.035 of 10.2 measure different token
+sequences, and the 6.4.4 libraries score 0.035110 on the third stream.
 
 **Left.** The CPU experts: close to what DDR4-2800 delivers for the bytes
 they read; fewer bytes (a smaller down-projection type for the Q8_0
 layers), a list counted for the VRAM the 64k context leaves. Then the
-dispatch count (fusing the small kernels of each layer).
+dispatch count (fusing the small kernels of each layer; LLM-19).
 
 **Speculative decoding with Google's MTP drafter** (`gemma-4-26B-A4B-it-assistant`,
-Q4_K_M, 325 MB, `--spec-type draft-mtp --spec-draft-n-max 1`) does not pay
-for general use. A 2-token verify costs about 1.8 times one token, because
+Q4_K_M, 325 MB, `--spec-type draft-mtp --spec-draft-n-max 1`) did not pay
+for general use on the 6.4.4 stack; on 10.2, with patches 156-159, it does
+headless and is held back by the desktop case (LLM-20). A 2-token verify costs about 1.8 times one token, because
 the CPU experts read the experts of both tokens, so it breaks even at about
 80% of drafts accepted. Eleven assistant chats (explanation, how-to,
 summary, email edit, JSON extraction, tool call, two coding tasks,
@@ -1183,7 +1807,9 @@ the CPU at the verify batch sizes matches `-ub 1` (8 x 512: 0.429 at `-ub 2`,
 llama.cpp cannot create a Gemma4Assistant context without the target's
 (`requires ctx_other`), and `common_params_fit_impl` then fits the main model
 alone, which filled the card to 8051 of 8192 MiB. The drafter runs above
-reserved its memory with `-fitt 1900`.
+reserved its memory with `-fitt 1900`. Through Ollama on 10.2,
+`patches/ollama/ollama/draft-fit-pad.patch` adds the drafter to what the fit
+reserves (LLM-20).
 
 **Prompts.** rocprof of a 258-, a 1,977- and an 8,005-token prompt through
 llama-server (512-token batches, fit-sized offload, 32k context; 258 and
@@ -1237,6 +1863,11 @@ longer than the kernels that hide them. At long context, prompt attention
 at head size 512 (patch 145, ~2.1 TFLOPS).
 
 ### LLM-15: Qwen3.8 27B, a dense model larger than the card
+
+Measured on the 6.4.4 stack only. The model file is no longer kept, and the
+10.2 measurements use Qwen3.5 9B, which fits the card, as the dense model;
+this section is a record, not an open target. Its findings on batch cost
+carry over to LLM-17.
 
 **Why.** Qwen3.8 27B is a dense model (64 layers, three Gated DeltaNet
 layers to one full-attention layer, head size 256, 24 query heads over 4
@@ -1303,7 +1934,7 @@ with the MTP head (`-md mtp-Qwen3.8-27B-Q4_0.gguf`), on llama-server.
 ### PT-3: Triton for gfx803
 
 **Why.** The images run PyTorch in eager mode, which covers ComfyUI,
-sd-scripts, the training tools and Chatterbox. Triton is what generates
+sd-scripts and the training tools. Triton is what generates
 `torch.compile`'s kernels (its default inductor backend), and several
 libraries are written in it: Unsloth and Liger Kernel (LLM fine-tuning),
 SageAttention and FlashAttention's AMD Triton backend, some GPTQ/AWQ kernels,
@@ -1313,8 +1944,7 @@ not built for.
 
 **What exists.** Schaka/rocm-gfx803's ROCm 10 line built Triton for gfx803
 (`docker/triton.Dockerfile`, `scripts/build/triton.sh` and `patches/triton/` in
-that repository, and in this repository's history before the ROCm 10 line was
-removed), verified on an RX 470 and an RX 570:
+that repository), verified on an RX 470 and an RX 570:
 
 - `gfx803-isa-family`: Triton's AMD backend rejects an unknown ISA family and
   defaults to 32-lane waves; the patch adds a GCN family for gfx8 with 64-lane
@@ -1333,11 +1963,13 @@ removed), verified on an RX 470 and an RX 570:
   forced off and the NVPTX target included, which Triton's core library links
   unconditionally.
 
-Those patches target the Triton commit PyTorch 2.14 pins. PyTorch 2.8 (this
-stack) pins Triton 3.4 (`0cace8d2336a9dc399effbb11522eea7f7b8c0b2`, from
-`.ci/docker/ci_commit_pins/triton.txt`), where the patched code lives in other
-files (`TritonAMDGPUToLLVM/TargetUtils.cpp` and `TargetInfo.cpp`, no
-`TargetFeatures`). Read at that commit:
+Those patches target the Triton commit PyTorch 2.14 pins. This stack's
+PyTorch 2.15 (ROCm's release/2.15 fork) pins its own Triton in
+`.ci/docker/ci_commit_pins/triton.txt`, which has not been read against the
+patches yet. The 6.4.4 stack's PyTorch 2.8 pinned Triton 3.4
+(`0cace8d2336a9dc399effbb11522eea7f7b8c0b2`), where the patched code lives in
+other files (`TritonAMDGPUToLLVM/TargetUtils.cpp` and `TargetInfo.cpp`, no
+`TargetFeatures`); read at that commit:
 
 - There is no gfx8 family, and `TargetInfo::getWarpSize()` returns
   `isCDNA() ? 64 : 32`, so gfx803 would get 32-lane waves: the family patch is
@@ -1351,9 +1983,9 @@ files (`TritonAMDGPUToLLVM/TargetUtils.cpp` and `TargetInfo.cpp`, no
   fault is unknown until the patch's reproduction runs against it.
 
 **Plan.**
-1. Port the four patches to Triton 3.4 and build it with the recipe above, as
-   its own Dockerfile stage producing a wheel (LLVM from source is the long
-   part).
+1. Read the Triton commit PyTorch 2.15 pins against the four patches, port
+   them, and build it with the recipe above, as its own Dockerfile stage
+   producing a wheel (LLVM from source is the long part).
 2. On the card: Schaka's tests from the patch headers and
    `tools/correctness-suite/triton_dot_probe.py` for fp16, bf16, fp32 and int8.
 3. `torch.compile` against the CPU: `tools/imgvalidate.sh` and
@@ -1361,7 +1993,7 @@ files (`TritonAMDGPUToLLVM/TargetUtils.cpp` and `TargetInfo.cpp`, no
    Triton.
 4. Kernel speed: tile sizes and wave64-aware configurations for gfx803, measured
    against the shim on the same shapes.
-5. vLLM: a release that supports PyTorch 2.8, with the findings in Schaka's
+5. vLLM: a release that supports PyTorch 2.15, with the findings in Schaka's
    `vllm/NOTES.md` applied where they still hold.
 
 **Verify.** Every Triton kernel and every inductor case against a float64 CPU
@@ -1370,12 +2002,15 @@ since a Triton wheel must not change what eager mode computes.
 
 ### SD-7: fused Winograd F(2x2, 3x3)
 
+Measured on the 6.4.4 stack; the solver is re-ported to MIOpen 3.6.2 on 10.2
+(`patches/miopen/`).
+
 **Why.** Convolutions are 127 ms (37%) of an fp16 SD 1.5 step. At fp16 the
 input and output transforms take 9 ms per step and the filter transform
 17 ms; the rest (~100 ms) is the GEMM, which a fused kernel would still have
 to run. At fp32, before the shim's fp16 tiles, ~85 ms of 182 was outside the
 GEMM. `ConvHipWinogradF2x3`
-(`patches/miopen/winograd-f2x3-hip-gfx803.patch`) transforms the
+(`patches/miopen/winograd-f2x3-hip-gfx803-10.2.patch`) transforms the
 input into 4x4 tiles (4x the data of the input) in one kernel, writes them to
 DRAM, runs a strided-batched GEMM over them, writes the result, and
 transforms it back in a third kernel. Those round trips through DRAM are most
@@ -1398,9 +2033,9 @@ first: time the SD 1.5 conv shapes with the solver forced
 call log gives in shape. `MIOPEN_DEBUG_CONV_HIP_WINOGRAD_F2X3=0` disables the
 solver for comparison.
 
-**Cost.** A MIOpen change: rebuilding MIOpen also rebuilds MIGraphX and
-ONNX Runtime in the base image (~50 min), and users must clear their MIOpen
-find-db once, or old records keep choosing other solvers.
+**Cost.** A MIOpen change: the base image rebuilds MIOpen and every stage
+after it, and users must clear their MIOpen find-db once, or old records keep
+choosing other solvers.
 
 **Verify.** All 17 SD 1.5 conv shapes forward and backward-data against
 CPU float64, the 3-image VAE latent check, the UNet check, a training run.
@@ -1417,11 +2052,17 @@ batched GEMM accumulated over tiles, then the filter transform.
 
 llama.cpp uses the decode kernels (mmvq) up to 8 tokens and the prompt
 kernels (mmq) above. Whether mmvq is faster on gfx803 for 9-16 tokens, which
-speculative decoding and parallel requests produce, is unmeasured.
+speculative decoding and parallel requests produce, is unmeasured. On 10.2
+the mmq side of that comparison changed: LLVM 24 made the Q4_K mmq kernel at
+9-33 columns 9-13x slower until LLVM patch 0010 brought it back to 6.4.4's
+speed (MV-5), so measure against a build with 0010.
 
 ### LLM-1b: SDWA losses
 
-Patch 104's SDWA dot product makes 2-token decode 1-11% slower than the
+Folded into LLM-17 on 10.2: patch 156 runs the q4_K, q5_K and q6_K mat-vecs at
+two columns on a paired dot product (q4_K 248 -> 166 us), so the loss below
+remains for q2_K and q8_0, not re-measured on 10.2. Measured on 6.4.4:
+patch 104's SDWA dot product makes 2-token decode 1-11% slower than the
 compiler's code (q2_K, q6_K, q8_0), and lost 12-21% in the prompt kernels and
 up to 2.6x for table-lookup operands before those were excluded. Why is not
 known; the disassembly of the affected kernels against the generic build is
@@ -1440,37 +2081,51 @@ Measured, and not worth pursuing unless something changes:
   measured, so the kernel is near its bound. Keeping the transformed filters
   would cost 1.9 GB of VRAM beside 1.7 GB of fp16 UNet weights on an 8 GB
   card.
-- **HIP graphs for decode.** Already on by default and in use on gfx803: they
-  save ~1.2 ms of idle per dense token (LLM-5), and MoE generation measured
-  the same within noise either way (LLM-8).
+- **HIP graphs for decode.** They save ~1.2 ms of idle per dense token
+  (LLM-5, 6.4.4), but with experts on the CPU a replayed graph starts later
+  after each hand-off: MoE generation lost 1-3%, and 7% with hot experts
+  (LLM-8, LLM-12). The Ollama image runs with them off
+  (`GGML_CUDA_DISABLE_GRAPHS=1`); on 10.2 they gave Qwen4 nothing either
+  (LLM-16).
 - **Routing generic fp16 GEMMs in every layout to the unpipelined shim.**
   Slower than rocBLAS (633.5 -> 675.4 ms per fp16 SD 1.5 step); the pipelined
   fast tiles with fp16 operands (BLAS-4) are what made the fp16 route pay.
-- **Redefining `C10_WARP_SIZE` for gfx8** (PT-1 below): a global macro change
-  breaks kernels written for the old value.
+- **Per-site warp-size patches in PyTorch 2.15.** The 6.4.4 stack fixed four
+  kernels one by one because PyTorch 2.8's group_norm needed the 32-lane
+  value. In 2.15 group norm's 32-lane tile states its own width, and the
+  global 64-lane value is the fix (PT-2); a per-site variant was not needed.
 - **LoRA `addmm` with beta=1 fusion.** Accounts for ~360 launches of ~10 us each
   (~4 ms of a 2.5-3.4 s training step, under 0.2%), which does not justify a
   patch.
 
 ## Figures to re-measure
 
-Figures this file or FINDINGS still quotes that later changes may have moved,
-and claims that wait for a run. Most need the card; several can share one
-session.
+Figures this file or FINDINGS still quotes that the move to 10.2 or later
+changes may have moved, and claims that wait for a run. Most need the card;
+several can share one session.
 
-| Figure | Where | Why it may have moved | How |
+| Figure | Where | Status on 10.2 | How |
 | --- | --- | --- | --- |
-| Dense decode breakdown (Qwen3 8B 27.81 tok/s, LLM-5's table) | llama.cpp decode, LLM-5 | stale-L1 fix (+1.65 us per dispatch), patch 111 | rocprof `--hip-trace`; llama-bench tg at 0 and 5k depth |
-| MoE generation breakdown (25.58 tok/s, LLM-8's tables) | LLM-8 | stale-L1 fix, patches 111 and 112 | `GGML_SCHEDTIME` split timer and rocprof, `-ncmoe 99` |
-| SD 1.5 and SDXL kernel breakdowns (GEMMs 202 ms and 2.23 s per step) | Where the time goes, BLAS-7 | two-wavefront TN tile, SD-9 | `torch.profiler` |
-| SDXL end to end and VAE (83 and 99 s, 67 s of sampling) | SDXL inference, SD-12 | UNet step 3.36 -> 2.75 s | ComfyUI, 20 steps, both VAE precisions |
-| fp32 SD 1.5 image (35 -> 10.5 s; 644 and 526 ms per step) | front page, FINDINGS "Speed, start to finish" | SD-6 and SD-9 attention, stale-L1 fix | ComfyUI `--force-fp32`, warm images |
-| The memory bandwidth bound | card table, LLM-5 | LLM-5's estimates take the 222-229 GB/s of q8_0 and f16 matmuls as the bound; no read-only streaming kernel has measured it at sustained clocks | a read-only streaming kernel at sustained clocks |
-| `test-backend-ops`, full suite | Verifying a change | stale-L1 fix (FINDINGS section 4 has `SOLVE_TRI` passing with it), patches 108-112 | the full suite in the current Ollama image against the CPU backend |
-| The intermittent training fault | FINDINGS section 10 | stale-L1 fix: 25 clean 300-step runs in the setup it occurred in (fp32, PyTorch's attention), against an old rate of 2 in 16; the default setup's 16 clean runs use the fused attention instead | the kernel also changed (6.18.55 to 6.18.57), so a run on the old kernel without the fix would be needed to credit either |
-| Kernel TFLOPS in BLAS-1 to BLAS-6 and BLAS-7's ablations | Done, BLAS-7 | short timings at the boost clock (10-20% high) | re-time only where a decision depends on the absolute value |
+| Dense decode breakdown (Qwen3 8B 27.81 tok/s, LLM-5's table) | llama.cpp decode, LLM-5 | not re-measured; Qwen3 8B is not in the 10.2 set. The 10.2 dense figure is Qwen3.5 9B's 32.72 tok/s, without a breakdown | rocprof `--hip-trace` of the 9B at 0 and 5k depth |
+| MoE generation breakdown (25.58 tok/s, LLM-8's tables) | LLM-8 | not re-measured; the 35B generates 35.44 tok/s through Ollama on the shipped image, and patches 120-125 and 134 are not built | `GGML_SCHEDTIME` split timer and rocprof, the shipped image's arguments |
+| Gemma 4 token breakdown (48 ms at 64k, LLM-14) | LLM-14 | not re-measured; 1,012 dispatches per token on b12973 against 1,051 | rocprof `--hip-trace` of the shipped image |
+| SD 1.5 and SDXL kernel breakdowns (GEMMs 202 ms and 2.23 s per step) | Where the time goes, BLAS-7 | step totals level (SD 1.5 342.3 ms); per-kernel split not re-measured under LLVM 24 | `torch.profiler` |
+| SDXL step time | SDXL inference | 2.86-2.94 s per step on 10.2, timed while builds loaded the host; 2.8 on 6.4.4 | the gate's SDXL run (`tools/sdxl-check/sdxl.py`) on a quiet host |
+| SDXL end to end and VAE (83 and 99 s, 67 s of sampling) | SDXL inference, SD-12 | not re-measured (UNet step 3.36 -> 2.75 s on 6.4.4 since) | ComfyUI, 20 steps, both VAE precisions |
+| fp32 SD 1.5 image (35 -> 10.5 s; 644 and 526 ms per step) | front page, FINDINGS "Speed, start to finish" | not re-measured | ComfyUI `--force-fp32`, warm images |
+| fp32 LoRA training (2.87 s per step, TRAIN-1) | TRAIN-1 | not re-measured; fp16 2.50-2.60 s per step | `tools/train_ab.sh` with `--precision fp32` |
+| The memory bandwidth bound | card table, LLM-5 | unchanged question: no read-only streaming kernel has measured it at sustained clocks | a read-only streaming kernel at sustained clocks |
+| `test-backend-ops`, full suite | Verifying a change | done: 22431/22431 on llama.cpp b12973 with the image's patches, every op on ROCm0 against the CPU | rerun on every image change |
+| The intermittent training fault | FINDINGS section 10 | not run on 10.2: the gates train 20 steps | 300-step runs in the setup it occurred in (fp32, PyTorch's attention) |
+| Kernel TFLOPS in BLAS-1 to BLAS-6 and BLAS-7's ablations | Done, BLAS-7 | short timings at the boost clock (10-20% high), from the 6.4.4 compiler; `blas4.py` on 10.2 is within 2% (fp32) and 3% faster (fp16) on its largest shape | re-time only where a decision depends on the absolute value |
+| The vector-L1 invalidate's cost (RT-1) | RT-1, card table | not re-measured on 10.2 | empty-kernel dispatch timing with and without the CLR patch's slot |
+| Image prompts (LLM-10) and long prompt attention (LLM-11) | LLM-10, LLM-11 | not re-measured; patches 128-132 and 136 ported | an mmproj image prompt; a 13k-token prompt through llama-server |
+| Patch 153's bounds, 133's attention-tile spills, 112's overlap on b12973 | LLM-6, LLM-8, LLM-11 | ported, not re-measured on b12973 ([`b9.md`](migration/results/b9.md)) | per-patch off switches, test-backend-ops perf at the models' shapes |
 
 ## Done
+
+Measured on the 6.4.4 stack unless a section gives a 10.2 figure; the status
+table lists each target's 10.2 figure.
 
 ### TRAIN-2: fp16 training over a full-length run
 
@@ -1576,73 +2231,53 @@ sequences. The quarter-rate FMA is not a lever there.
 
 ### PT-2: PyTorch's warp-size mixing
 
-In gfx8 device code `C10_WARP_SIZE` is 32 (`c10/macros/Macros.h` gives 64 to
-gfx9 only), while the hardware runs 64-lane wavefronts and host code's
-`at::cuda::warp_size()` returns 64. A kernel that is launched or sized by
-one and computes with the other is wrong on gfx803 and correct on every
-architecture upstream tests. Four cases are fixed: layer_norm (PT-1); the
-binary prefix scan behind `torch.topk`
-([`gfx803-topk-scan-warp-size.patch`](../patches/pytorch/gfx803-topk-scan-warp-size.patch)),
-which wrote top-k results to wrong slots and, through its assert, hung the GPU
-until the driver reset it; index_put with accumulate
-([`gfx803-index-put-warp-size.patch`](../patches/pytorch/gfx803-index-put-warp-size.patch)),
-which dropped half of the repeated indices' sums; and embedding backward
-([`gfx803-embedding-backward-row-width.patch`](../patches/pytorch/gfx803-embedding-backward-row-width.patch)),
-which returned wrong weight gradients and faulted on some shapes. group_norm shows the
-opposite dependency: its weight and bias gradients need the 32, so the macro
-itself cannot change. FINDINGS section 5 describes all of them.
+**On 10.2.** PyTorch 2.15 for gfx8 compiles device code with a 64-lane
+`C10_WARP_SIZE`, as for gfx9
+([`gfx803-c10-warp-size-64-2.15.patch`](../patches/pytorch/gfx803-c10-warp-size-64-2.15.patch)).
+gfx803 runs 64-lane wavefronts only, and host code's `at::cuda::warp_size()`
+reports 64; with the device-side value at 32, kernels sized on the host and
+numbered, reduced or given shared memory per 32-lane warp on the device
+disagreed with themselves. Against the CPU, a build of the same tree without
+the patch fails reductions (161 of 206 right), layer norm (170 of 248),
+index_put with accumulate (12 of 20), sparse COO coalesce (23 of 45 wrong),
+softmax shared-memory sizes (13 of 64 wrong), kthvalue (0 of 108) and median
+(40 of 78), faults in embedding backward, and asserts in top-k; with the
+patch every one of them passes. Group norm, which needed the 32-lane value
+in PyTorch 2.8, reduces its fixed 32x16 tile with a 32-lane sum in 2.15 and
+passes 88 of 88 either way. PyTorch's OpInfo comparison on the 10.2 base:
+fp32 606 ok, 72 skipped, 22 expected failures, no error; fp16 512 ok, 128
+skipped, 54 failures and 9 errors (6.4.4: 584 ok, 94 skipped, 11 expected
+failures, 2 errors in fp32; 501 ok, 130 skipped, 54 failures, 8 errors, one
+process died in fp16; [`BASELINE.md`](migration/BASELINE.md)).
 
-At commit d618db8, 21 files under `aten/` use `C10_WARP_SIZE`, and 14 of them
-also call `at::cuda::warp_size()`:
+**On the 6.4.4 stack** (PyTorch 2.8, branch
+[`rocm-6.4.4`](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4)), the
+global value broke group_norm's weight and bias gradients, so four kernels
+were fixed one by one: layer_norm (PT-1); the binary prefix scan behind
+`torch.topk`, which wrote top-k results to wrong slots and, through its
+assert, hung the GPU until the driver reset it; index_put with accumulate,
+which dropped half of the repeated indices' sums; and embedding backward,
+which returned wrong weight gradients and faulted on some shapes. A read of
+the 14 `aten/` files that use both `C10_WARP_SIZE` and
+`at::cuda::warp_size()` named nine suspect kernels, and a second pass over 18
+more files five more; a GPU-against-CPU sweep (float64 reference, fp32 and
+fp16, shapes chosen to reach each kernel's path) found only the embedding
+one wrong among them. FINDINGS section 5 describes them.
 
-- `aten/src/ATen/native/cuda/block_reduce.cuh`
-- `aten/src/ATen/native/cuda/group_norm_kernel.cu`
-- `aten/src/ATen/native/cuda/Sorting.cu`
-- `aten/src/ATen/native/cuda/Repeat.cu`
-- `aten/src/ATen/native/cuda/PersistentSoftmax.cuh`
-- `aten/src/ATen/native/cuda/TensorTopK.cu`
-- `aten/src/ATen/native/cuda/SoftMax.cu`
-- `aten/src/ATen/native/cuda/Embedding.cu`
-- `aten/src/ATen/native/cuda/DepthwiseConv2d.cu`
-- `aten/src/ATen/native/cuda/Indexing.cu`
-- `aten/src/ATen/native/cuda/layer_norm_kernel.cu`
-- `aten/src/ATen/native/cuda/Normalization.cuh`
-- `aten/src/ATen/native/cuda/EmbeddingBag.cu`
-- `aten/src/ATen/native/cuda/DepthwiseConv3d.cu`
-
-`layer_norm_kernel.cu`, the two index_put launchers in `Indexing.cu` and
-`embedding_backward_feature_kernel` in `Embedding.cu` are done. A read of all
-14 files named nine suspect kernels; a GPU-against-CPU sweep (float64
-reference, fp32 and fp16, shapes chosen to reach each kernel's path) found
-only the embedding one wrong. Softmax and log-softmax forward and backward
-(persistent and block paths), embedding renorm, embedding_bag's
-per-sample-weights backward, depthwise conv2d's weight gradient and top-k's
-blockwise counts all match the reference. A second pass over the other 18
-files in `aten/` that use either value found five more suspects (top-k's
-multi-block path, sparse `coalesce` with dense dimensions above 32, `sort` on
-33 to 128 elements, `multinomial`'s row normalization, and the top-k scan the
-patch above fixes); all match the reference on the GPU.
-
-Mixing the two is not a bug by itself: a kernel whose shuffles use offsets
-below 32 and whose shared memory is sized from `blockDim` treats each half of
-a 64-lane wavefront as its own warp and stays correct (layer_norm's kernels
-are like that once launched consistently). The bug is a disagreement inside
-one kernel: a 64-lane ballot or lane-0 store counted with 32-lane warp
-numbers (the top-k scan), a launch or shared-memory size from one value and
-the kernel's indexing from the other (layer_norm), or a fixed block shape
-that assumes 32 lanes per warp. The audit listed, for each file, every
-kernel, the warp size its launch and shared memory use and the warp size its
-device code assumes (`C10_WARP_SIZE`, `warpSize`, `__lane_id()`, ballots,
-shuffle widths), and marked the disagreements.
-
-Each suspect got a GPU-against-CPU test of its op, run headless with
-`AMD_SERIALIZE_KERNEL=3` so that a trapping assert names its kernel and costs
-one reset.
+Mixing the two values is not a bug by itself: a kernel whose shuffles use
+offsets below 32 and whose shared memory is sized from `blockDim` treats each
+half of a 64-lane wavefront as its own warp and stays correct. The bug is a
+disagreement inside one kernel: a 64-lane ballot or lane-0 store counted with
+32-lane warp numbers (the top-k scan), a launch or shared-memory size from one
+value and the kernel's indexing from the other (layer_norm), or a fixed block
+shape that assumes 32 lanes per warp. Each suspect got a GPU-against-CPU test
+of its op, run headless with `AMD_SERIALIZE_KERNEL=3` so that a trapping
+assert names its kernel and costs one reset.
 
 **PyTorch's OpInfo comparison.** PyTorch's own test of every operator on the
 GPU against the CPU (`test_ops.py`, `test_compare_cpu`: each op's reference
-inputs, one dtype per op, tolerance 1e-3; 691 tests) catches what the audit
-missed. On the base image 584 pass, 94 are skipped by the tests themselves
+inputs, one dtype per op, tolerance 1e-3; 691 tests on 2.8) catches what the
+audit missed. On the 6.4.4 base image 584 pass, 94 are skipped by the tests themselves
 (non-deterministic outputs, MAGMA, slow cases), 11 are expected failures, and
 the 2 errors are Cholesky, which needs MAGMA (FINDINGS section 4); those two
 tests lack the MAGMA skip the other linear algebra tests have. No process
@@ -1655,7 +2290,7 @@ out-of-range values, tie order, float16 rounding), it found `torch.mode`
 wrong in fp16, from two compiler bugs (FINDINGS section 4,
 `patches/llvm/0003-*` and `0004-*`), and `nonzero_static` with an empty input and
 `size` > 0 dying of a division by zero in its launch arithmetic (every
-PyTorch 2.8 build; PyTorch main fills the output instead). `linalg_check.py`'s
+PyTorch 2.8 build). `linalg_check.py`'s
 batched eigh case failed intermittently because the HIP runtime's cache
 invalidate before each dispatch could run ahead of the previous kernel's end;
 `patches/clr/` now waits for it (FINDINGS section 4).
@@ -1717,6 +2352,10 @@ kernel read the transposed operand with lanes 32 KiB apart: 27 ms per call,
 244 -> 270 tok/s at a 2048-token batch. Not specific to gfx803.
 
 ### BLAS-6: GEMMs with 1-8 columns
+
+Measured on the 6.4.4 stack with Chatterbox's TTS, which the 10.2 images do
+not include; the kernel is unchanged in the shim and serves any PyTorch model
+that decodes one token at a time.
 
 A PyTorch model that generates one token at a time multiplies each weight
 matrix by 1 or 2 columns (2 with classifier-free guidance). rocBLAS ran the
@@ -1900,15 +2539,15 @@ base image's `hipcc` if the host has none) and copies the node into
 
 ### PT-1: layer_norm
 
-PyTorch's HIP layer_norm was wrong on gfx803: its device code reduces over
-32-lane warps (`C10_WARP_SIZE` is 32 for every AMD target except gfx9) while
-the host launched it with 64-wide blocks (`at::cuda::warp_size()`).
-[`gfx803-layer-norm-warp-size.patch`](../patches/pytorch/gfx803-layer-norm-warp-size.patch)
-sizes layer_norm's launches by the compiled warp size: native
-layer_norm matches a CPU float64 reference in 80 of 80 runs, all three
-gradients included.
-Redefining `C10_WARP_SIZE` as 64 for gfx8 also fixed layer_norm but broke
-group_norm's weight and bias gradients for more than 128 rows. Details:
+PyTorch's HIP layer_norm was wrong on gfx803: its device code reduced over
+32-lane warps (`C10_WARP_SIZE` was 32 for every AMD target except gfx9) while
+the host launched it with 64-wide blocks (`at::cuda::warp_size()`). On the
+6.4.4 stack (PyTorch 2.8) a patch sized layer_norm's launches by the compiled
+warp size, because the global 64-lane value broke group_norm's weight and
+bias gradients for more than 128 rows there; native layer_norm then matched a
+CPU float64 reference in 80 of 80 runs, all three gradients included. On 10.2
+(PyTorch 2.15) the global 64-lane value covers it (PT-2): 248 of 248 layer
+norm checks, forward and gradients, against 170 of 248 without it. Details:
 FINDINGS section 5.
 
 ### LLM-1: SDWA dot product in the decode kernels
@@ -2017,10 +2656,10 @@ comparisons. A 512 px
 ### Building and iterating
 
 - **Shim.** Compile in the base image without rebuilding it:
-  `hipcc -O2 -fPIC -shared --offload-arch=gfx803 -I/opt/rocm/include
-  sgemm_shim.cpp -o libtest.so -L/opt/rocm/lib -lrocblas -ldl`, then mount
-  the result over `/opt/rocm/lib/libgfx803_sgemm_shim_batched.so` in a test
-  container. `GFX803_SGEMM_MIN_TILES64` / `GFX803_SGEMM_MIN_TILES32` override
+  `hipcc -O2 -fPIC -shared --offload-arch=gfx803 sgemm_shim.cpp -o
+  libtest.so -lrocblas -ldl`, then mount the result over the library the
+  image preloads (`/opt/rocm/core-10.2/lib/libgfx803_sgemm_shim_batched.so`,
+  the image's `LD_PRELOAD`) in a test container. `GFX803_SGEMM_MIN_TILES64` / `GFX803_SGEMM_MIN_TILES32` override
   tile choice (0 = always, -1 = never), `GFX803_SGEMM_SHIM_DISABLE=1` passes
   everything to rocBLAS. In the image the shim builds in its own stage, so a
   shim change rebuilds only that stage.
@@ -2030,10 +2669,15 @@ comparisons. A 512 px
   training attention from `tools/` (`docker build --build-context
   tools=tools ...`).
 - **llama.cpp.** Patches in `patches/ollama/llama-cpp/` apply with
-  `git apply` in `Dockerfile-Ollama`, each checked by a marker grep. The
-  scheduler patches in `llama-cpp-sched/` (108, 112) apply before the CPU
-  build, because the scheduler is compiled into the `libggml-base` that build
-  installs, and the build greps the installed library for their markers. To build
+  `git apply` in `Dockerfile-Ollama` (Ollama applies everything under
+  `llama/compat` in file-name order), each checked by
+  `patches/ollama/check-markers.sh` against `markers.tsv`. The scheduler
+  patches in `llama-cpp-sched/` (112, 139, 140, 146, 151, 154, 155, 158, 159,
+  161) apply before the CPU build as well, because the scheduler is compiled
+  into the `libggml-base` that build installs, and the build greps the
+  installed library for their switches. The HIP kernels compile with
+  `HIP_DEVICE_FLAGS` (`-mllvm -amdgpu-sched-spill-area-revert=1 -Xarch_device
+  -fno-slp-vectorize`, MV-7). To build
   `test-backend-ops` from the patched tree, the Ollama builder's llama.cpp
   needs Ollama's compat sources (`llama/compat/*.cpp`, `*.h`) added to its
   `src/CMakeLists.txt`, or it fails on missing `llama-ollama-compat.h` and
@@ -2041,13 +2685,17 @@ comparisons. A 512 px
   (it has the gfx803 rocBLAS) with `LD_LIBRARY_PATH` pointing at the build's
   `bin/`. Editing a patch file's header text reruns the image's llama.cpp
   build (~12 min).
-- **PyTorch.** Patches in `patches/pytorch/`, each with a `.sh`
-  driver that applies it with `git apply` and checks a marker. Any change in
-  that folder, header text included, reruns the PyTorch build: ~35 min with a
-  warm ccache, hours without.
-- **MIOpen.** A change in `patches/miopen/` rebuilds MIOpen, then
-  MIGraphX and ONNX Runtime (~50 min). Old find-db records keep their solver
-  choices until the user find-db is cleared.
+- **PyTorch.** Patches in `patches/pytorch/` (the 64-lane warp size and the
+  int8 GEMM route for 2.15), each with a `.sh` driver that applies it with
+  `git apply` and checks a marker; `build-pytorch-2.15.sh` builds it. Any
+  change in that folder, header text included, reruns the PyTorch build:
+  hours without a warm ccache.
+- **MIOpen.** A change in `patches/miopen/` rebuilds MIOpen and the base
+  image's later stages. Old find-db records keep their solver choices until
+  the user find-db is cleared.
+- **Compiler.** A change in `patches/llvm/` rebuilds the toolchain image and
+  every library compiled with it (hours); `patches/llvm/check-codegen-10.2.sh`
+  tells the fixed compiler from the stock one for each patch.
 
 ### Verifying a change
 
@@ -2082,9 +2730,11 @@ Run what the change can affect, on the image's own binaries:
   kernels and a loss in the prompt kernels and for one operand type; the
   first version applied it everywhere and slowed the IQ4_XS model's prompts by
   8%.
-- **Do not change a global macro to fix one kernel.** Redefining
-  `C10_WARP_SIZE` fixed layer_norm and broke group_norm's backward, and was
-  the likely cause of a GPU memory fault during training.
+- **Check what a global macro reaches before changing it.** In PyTorch 2.8
+  redefining `C10_WARP_SIZE` for gfx8 fixed layer_norm and broke group_norm's
+  backward, so the 6.4.4 stack fixed four kernels one by one. In 2.15 the
+  same change is the fix (PT-2), because group norm states its 32-lane tile
+  itself; it was accepted only after the checks ran with and without it.
 - **Speed claims from microbenchmarks did not survive end-to-end checks.**
   Several kernel-level gains reported for this work shrank or vanished in a
   real step (the shim's +50% on large GEMMs is ~2% of a training step).
