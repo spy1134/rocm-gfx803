@@ -8,7 +8,7 @@ convolution and, in an image that has ONNX Runtime, MIGraphX EP inference --
 each of which can import fine and still fail (or silently fall back) on real
 hardware.
 
-See README.gfx803.md#verifying-on-hardware.
+docs/STACK.md describes when to run it and what it checks.
 """
 
 import sys
@@ -82,10 +82,10 @@ def check_torch():
     print("device:", torch.cuda.get_device_name(0))
 
     step("rocBLAS GEMM numerics (torch)")
-    # This used to print the sum and assert nothing, which is exactly how gfx803
-    # shipped a rocBLAS whose sgemm returned garbage: Tensile's assembly kernels
+    # A GEMM that runs is not a GEMM that is right: Tensile's assembly kernels
     # with WorkGroupMapping > 1 overwrote their own global read offsets on this
-    # arch, and rocBLAS still reported success. The rocBLAS build corrects the
+    # arch and returned wrong tiles while rocBLAS reported success, so the
+    # results are compared with a CPU reference. The rocBLAS build corrects the
     # kernel writer (patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch).
     #
     # Shapes matter more than size here. Which Tensile solution gets picked is a
