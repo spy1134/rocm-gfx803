@@ -16,7 +16,7 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 101	hip	ggml/src/ggml-cuda/fattn-tile.cuh	#elif defined(GCN4)	1
 102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	static __global__ void flash_attn_gcn4_decode_q8_0(	1
 102	hip	ggml/src/ggml-cuda/fattn.cu	if (!ggml_cuda_flash_attn_ext_gcn4_decode(ctx, dst)) {	1
-102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	launch_fattn<D, 1, ncols2, char, char>	1
+102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2	1
 102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	dst->src[5] || ggml_flash_attn_ext_has_bias(dst)	1
 128	hip	ggml/src/ggml-cuda/fattn-tile.cuh	ggml_cuda_fattn_tile_gcn4_ncols2_1_max_ncols(DKQ) < 32	1
 128	hip	ggml/src/ggml-cuda/fattn-tile.cuh	ggml_cuda_fattn_tile_get_nthreads<ncols2>(DKQ, DV, ncols1*ncols2)	1
@@ -67,3 +67,18 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 141	hip	ggml/src/ggml-cuda/mmvq.cu	this expert runs on another device	2
 148	hip	ggml/src/ggml-cuda/mmid-f32.cuh	mmid_f32_wq<GGML_TYPE_Q5_0, VPT>	1
 148	hip	ggml/src/ggml-cuda/mmid-f32.cuh	mmid_f32_wq<GGML_TYPE_Q8_0, VPT>	1
+156	hip	ggml/src/ggml-cuda/mmvq-gcn4.cuh	static __device__ __forceinline__ void gcn4_vec_dot_pairs(	1
+156	hip	ggml/src/ggml-cuda/mmvq.cu	getenv("GGML_CUDA_GCN4_MMVQ_PAIRS")	1
+157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_DECODE_2TOK")	1
+157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	launch_fattn<D, ncols1, ncols2, char, char>	1
+158	cpu	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
+158	hip	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
+159	cpu	src/llama-moe-cache.cpp	static constexpr int64_t fixed_max_tokens = 4;	1
+159	hip	src/llama-moe-cache.cpp	static constexpr int64_t fixed_max_tokens = 4;	1
+160	hip	ggml/src/ggml-cuda/mmvf.cu	getenv("GGML_CUDA_GCN4_BF16_MMVF")	1
+160	hip	ggml/src/ggml-cuda/mmvf.cuh	struct ggml_cuda_mmvf_gcn4_epilogue {	1
+161	cpu	src/models/qwen4exp.cpp	moe_overlap = ffn_shexp;	1
+161	cpu	src/llama-graph.cpp	the overlap goes between	1
+161	hip	src/models/qwen4exp.cpp	moe_overlap = ffn_shexp;	1
+162	hip	ggml/src/ggml-cuda/fusion.cu	getenv("GGML_CUDA_GCN4_HC_FUSION")	1
+162	hip	ggml/src/ggml-cuda/dsv4-hc.cu	void ggml_cuda_op_dsv4_hc_post_sigmoid(	1

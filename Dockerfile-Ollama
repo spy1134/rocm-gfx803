@@ -69,6 +69,8 @@ RUN cmake -S llama/server --preset cpu \
     && { grep -q moe-cache-list dist/lib/ollama/libllama-common.so.1.* \
          && grep -q slot_map_fixed dist/lib/ollama/libllama.so.1.* \
          || { echo "the installed libraries lack 140-moe-hot-experts.patch" >&2; exit 1; }; } \
+    && { grep -q LLAMA_MTP_DRAFT_VOCAB dist/lib/ollama/libllama.so.1.* \
+         || { echo "the installed libllama.so lacks 158-mtp-draft-vocab-prefix.patch" >&2; exit 1; }; } \
     && { grep -q GGML_SCHED_HOST_READ_EVENT dist/lib/ollama/libggml-base.so.1.* \
          && grep -q GGML_SCHED_EARLY_HOST_INPUTS dist/lib/ollama/libggml-base.so.1.* \
          && grep -q GGML_SCHED_PREFETCH_SLOTS dist/lib/ollama/libggml-base.so.1.* \
@@ -116,6 +118,10 @@ RUN mkdir -p /opt/llama/bin \
           /opt/llama/bin/llama-server >/dev/null \
     && grep -q flash_attn_gcn4_prompt_qreg16 /opt/llama/bin/libggml-hip.so \
     && grep -q mmid_f32_gemm /opt/llama/bin/libggml-hip.so \
+    && grep -q GGML_CUDA_GCN4_MMVQ_PAIRS /opt/llama/bin/libggml-hip.so \
+    && grep -q GGML_CUDA_GCN4_FA_DECODE_2TOK /opt/llama/bin/libggml-hip.so \
+    && grep -q GGML_CUDA_GCN4_BF16_MMVF /opt/llama/bin/libggml-hip.so \
+    && grep -q GGML_CUDA_GCN4_HC_FUSION /opt/llama/bin/libggml-hip.so \
     || { echo "the tools in /opt/llama/bin lack the gfx803 patches" >&2; exit 1; }
 
 # Patches to Ollama's own Go code. Applied after the llama-server builds so a
