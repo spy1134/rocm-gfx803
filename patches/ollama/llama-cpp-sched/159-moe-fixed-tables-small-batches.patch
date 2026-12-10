@@ -1,0 +1,104 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+140 and 141): a MoE cache that keeps a calibrated expert list (patch 140)
+also serves ubatches of 2 to 4 tokens through its fixed tables, not only
+one-token ubatches.
+
+WHY
+---
+Patch 140's fixed tables map a token's selected experts to their cache
+slots (the device computes those) and to the host experts (the CPU computes
+the rest). It used them for one-token ubatches only; every other ubatch of
+up to 32 tokens read all of its experts from system RAM. Below the 32-token
+offload threshold those run on the CPU: 8 experts in each of Gemma 4
+26B-A4B's 30 layers, all on the CPU, although 2-3 GB of them sit in VRAM.
+
+A draft model's verify step is such a batch: one drafted token makes a
+2-token ubatch. With Gemma 4's assistant drafter (draft-mtp, one draft
+token) every verify step ran the CPU-only expert path, so the drafter made
+generation slower even at 76-93% acceptance. Through Ollama 0.40.21, Gemma
+4 26B-A4B at 64k with its expert list, headless, RX 590: 25.3 tok/s with
+the drafter against 31.9 without. llama-server also reads the last 4 tokens
+of a prompt as their own ubatch (a checkpoint for the sliding-window cache),
+which took the same path.
+
+The device skips an expert id of -1 only in mul_mat_vec_q and
+mul_mat_vec_q_moe (patch 141). On GCN, MUL_MAT_ID runs mul_mat_vec_q_moe
+for up to 4 tokens with every quantized expert type (get_mmvq_mmid_max_batch
+for GCN: 4 for Q4_K, Q5_K, Q6_K, Q8_0, Q2_K, Q3_K, IQ4_XS; more for the
+others), and patch 141's -1 handling was verified for 1 to 4 tokens. So the
+tables serve up to 4 tokens; larger ubatches keep the host-expert path.
+
+WHAT
+----
+get_slot_map and get_cpu_map return the fixed tables for ubatches of 1 to
+fixed_max_tokens (4) tokens. The lookup (ggml_get_rows of the table by the
+selected ids) and the GPU-plus-CPU sum were already written for any token
+count.
+
+VERIFIED ON REAL HARDWARE (RX 590, image rocm-gfx803-ollama:latest
+6d31c7c04399 with this patch's libllama mounted, headless, Gemma 4 26B-A4B
+heretic-ara Q4_K_M, 64k, q8_0 cache, -b/-ub 1024, list cache, Ollama's
+llama-server arguments; tok/s greedy short set | gen after a 2k prompt |
+gen after an 8k prompt):
+  without this patch, drafter on      20.86 | 19.03 | 17.50  (76% accepted)
+  with this patch, drafter on         32.38 | 29.69 | 25.01  (77% accepted)
+  drafter off, without / with patch   31.76 / 31.65 | 34.56 / 34.47 | 33.74 / 33.64
+  Through Ollama itself (draft_num_predict 1): 32.49 | 29.93 | 24.82, against
+  25.3 | 20.4 | 18.6 without the patch. Prompt reads unchanged (2k ~455,
+  8k ~415 tok/s). The drafter still loses after long prompts: its 2-token
+  verify runs Gemma's head-512 attention on the gemm path, whose cost grows
+  with the context (0.5 ms per call at 1k keys, 3.8 ms at 8k, against
+  0.05 / 0.22 ms for one token); with a 2-token decode attention kernel as
+  well, drafter on is 34.65 | 35.22 | 35.53 through Ollama against 32.35 |
+  35.58 | 34.62 off.
+  KLD against the CPU reference (Gemma chat text, 6 x 2048, -ub 2, list
+  cache 4,078 MiB): 0.029231 +- 0.004750, same top 97.13%, against
+  0.035385 +- 0.005719, 96.73% without the patch (2-token ubatches then ran
+  every expert on the CPU).
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 21edf8e..45e51ac 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -394,11 +394,16 @@ struct llama_moe_cache::impl {
+     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
+     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
+ 
+-    // with a list and a CPU share of 1, the cache keeps the listed experts: a one-token ubatch maps the selected experts
+-    // through fixed tables, the device skips the experts it does not hold (id -1) and the CPU computes them, so the
+-    // host never reads the selected experts back before the device can go on
++    // with a list and a CPU share of 1, the cache keeps the listed experts: a ubatch of up to fixed_max_tokens tokens
++    // maps the selected experts through fixed tables, the device skips the experts it does not hold (id -1) and the CPU
++    // computes them, so the host never reads the selected experts back before the device can go on
+     bool fixed = false;
+ 
++    // the device skips an id of -1 only in mul_mat_vec_q and mul_mat_vec_q_moe; on GCN MUL_MAT_ID takes them for up to 4
++    // tokens with every quantized expert type. A draft model's verify batch (2 tokens for one draft token) needs the
++    // tables: without them all of its experts run on the CPU, slower than generating without the draft model
++    static constexpr int64_t fixed_max_tokens = 4;
++
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+     std::vector<moe_cache_lru::fill> cpu;
+@@ -938,9 +943,10 @@ struct llama_moe_cache::impl {
+         }
+         const layer & l = layers[il];
+ 
+-        // a fixed cache serves one-token ubatches; batches up to max_batch read the host experts, which keeps the cache as loaded
++        // a fixed cache serves ubatches of up to fixed_max_tokens tokens; batches up to max_batch read the host experts,
++        // which keeps the cache as loaded
+         if (fixed) {
+-            return n_tokens == 1 && cpu_part ? l.slot_map_fixed : nullptr;
++            return n_tokens >= 1 && n_tokens <= fixed_max_tokens && cpu_part ? l.slot_map_fixed : nullptr;
+         }
+ 
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+@@ -970,7 +976,7 @@ struct llama_moe_cache::impl {
+                 return nullptr;
+             }
+         }
+-        return fixed ? (n_tokens == 1 ? layers[il].cpu_map_fixed : nullptr) : layers[il].cpu_map;
++        return fixed ? (n_tokens >= 1 && n_tokens <= fixed_max_tokens ? layers[il].cpu_map_fixed : nullptr) : layers[il].cpu_map;
+     }
+ 
+     ggml_tensor * get_experts(const ggml_tensor * w) const {
