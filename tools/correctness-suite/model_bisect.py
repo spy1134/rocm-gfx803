@@ -42,14 +42,15 @@ def cos_sim(a, b):
     b = b.reshape(-1).astype(np.float64)
     na, nb = np.linalg.norm(a), np.linalg.norm(b)
     denom = na * nb
-    # An additive epsilon here (the previous `+ 1e-12`) silently corrupts the
-    # ratio whenever both vectors have a legitimately tiny-but-nonzero
-    # magnitude -- 1e-12 can dwarf denom and crush a correct near-1.0 cosine
-    # down to ~0, misreported as a divergence. float64 division is safe far
-    # below that; only guard the actual 0/0 case. (Same bug, same fix, as
-    # common.hpp's cos_sim in this same directory.)
+    # No additive epsilon in the denominator: for vectors of tiny but nonzero
+    # magnitude (a product reduction lands near 1e-20) an epsilon of 1e-12
+    # dwarfs denom and turns a correct cosine near 1.0 into ~0. float64
+    # division is exact enough far below that, so only the zero cases need a
+    # rule, the same rule as cos_sim in common.hpp.
+    if na == 0.0 and nb == 0.0:
+        return 1.0  # both exactly zero: the outputs agree
     if denom == 0.0:
-        return 1.0  # both vectors exactly zero -- legitimate match
+        return 0.0  # one all zero, the other not: no match
     return float(a @ b / denom)
 
 

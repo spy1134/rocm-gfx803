@@ -38,20 +38,21 @@ physical access.
   `v[4:5]`; reading them tells you the exact address a stalled load is waiting
   on, which is the fork between "software computed a bad address" and
   "hardware dropped a valid request".
-- `repro-and-capture.sh` -- runs the workload until one attempt hangs, then
-  fires the above automatically. Runs the workload as the invoking user
-  (rootless podman owns the image store) and uses sudo only for debugfs; do
-  **not** run the whole script under sudo or podman will not find the image.
+- `repro-and-capture.sh COMMAND [ARGS...]` -- runs the workload in a
+  container (`IMG`, default `rocm-gfx803:rocm10.2`; `ENGINE` docker or
+  podman) until one attempt hangs, then fires `wavescan.py` and `gprdump.py`
+  automatically. Run it as yourself and let it use sudo only for debugfs:
+  under sudo, rootless podman will not find the image.
 
 ## Disassembling a capture
 
-`llvm-objdump`'s raw-binary mode is not available in this ROCm build; use
+`llvm-objdump`'s raw-binary mode was not available in the ROCm 6.4.4 build; use
 `llvm-mc` instead:
 
 ```sh
 python3 -c 'd=open("stuck_code.bin","rb").read(); print(" ".join("0x%02x"%b for b in d[384:640]))' > hex.txt
-podman run --rm -v $PWD/hex.txt:/hex.txt:ro <rocm-image> \
-    /opt/rocm/llvm/bin/llvm-mc -arch=amdgcn -mcpu=gfx803 -disassemble /hex.txt
+docker run --rm -v $PWD/hex.txt:/hex.txt:ro rocm-gfx803:rocm10.2 \
+    /opt/rocm/core-10.2/lib/llvm/bin/llvm-mc -arch=amdgcn -mcpu=gfx803 -disassemble /hex.txt
 ```
 
 `codedump.py` dumps 1280 bytes starting 512 before the PC, so the stuck

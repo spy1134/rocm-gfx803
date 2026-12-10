@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the spike checks on the card, each in a fresh container, and checks the
+# Runs the bring-up checks on the card, each in a fresh container, and checks the
 # kernel log after each one. Stops at the first failure or kernel message.
 #
 #   gate.sh IMAGE OUT [ROUNDS]

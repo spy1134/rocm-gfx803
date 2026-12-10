@@ -1,7 +1,6 @@
 # MIOpen checks for the ROCm 10.2 image
 
-Library-level checks of the gfx803 MIOpen build (`patches/miopen/*-10.2.*`), for images where
-PyTorch does not exist yet. Each check runs inside the image with the card passed through
+Library-level checks of the gfx803 MIOpen build (`patches/miopen/*-10.2.*`), without PyTorch, so they also run on build stages of the image that come before it. Each check runs inside the image with the card passed through
 (`--device=/dev/kfd --device=/dev/dri --group-add video`); `tools/gate/runtime/run.sh step` does that
 in a fresh container and checks the kernel log afterwards.
 

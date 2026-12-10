@@ -12,9 +12,9 @@ purely from the real kernel + plain HIP runtime + caller-side allocator reuse,
 which pins the defect at the kernel/runtime level rather than MIOpen's host
 logic.
 
-This is a portable re-validation tool: rebuilt and rerun against any ROCm stack
-(including the ROCm 7 port, where we must confirm the bug is fixed / unchanged).
-There are no MIOpen dependencies beyond the prebuilt kernel code objects.
+This is a portable re-validation tool: rebuild the code objects and rerun it
+against any ROCm stack. There are no MIOpen dependencies beyond the prebuilt
+kernel code objects.
 
 ## What it proved (on ROCm 6.4.4 / gfx803)
 
@@ -66,15 +66,16 @@ MIOpen layer is touched.
 ```
 This emits `codeobj/v_*.hsaco` and `codeobj/v2_*.hsaco` (first/second call
 variants for threadwise/warpwise/blockwise/multiblock at the padding combos the
-sweep needs). The committed `codeobj/` are for ROCm 6.4.4 / gfx803; **rebuild
-them for a different ROCm**.
+sweep needs). The committed `codeobj/` were built on the ROCm 6.4.4 stack
+(branch `rocm-6.4.4`) for gfx803; they still document the bug, but **rebuild
+them for ROCm 10.2** or any other ROCm before you validate that stack.
 
 ## Build + run the harness
 
 ```
 hipcc -O2 -I<rocm>/include miopen_reduce_kernel_harness.cpp -o reduce_harness \
       -L<rocm>/lib -Wl,-rpath,<rocm>/lib
-REDUCE_HSACO_DIR=<dir containing the .hsaco files> ./reduce_harness
+REDUCE_HSACO_DIR=<dir containing the .hsaco files> ./reduce_harness   # default: ./codeobj
 ```
 
 Prints one line per shape:
@@ -89,5 +90,6 @@ Exit code 0 iff zero failed.
 1. Rebuild `codeobj/` for the target ROCm (same CK source).
 2. Run the harness; record the baseline failure count.
 3. Apply candidate fix (e.g. a HIP-runtime patch), rerun, confirm count -> 0.
-4. Also run the real ORT `ReductionOpTest` suite — standalone harnesses have
-   historically passed while ORT still failed, so both gates are required.
+4. Where ONNX Runtime is built (the `rocm-6.4.4` branch's images; the ROCm
+   10.2 images have none), also run its `ReductionOpTest` suite: standalone
+   harnesses have passed while ORT still failed.

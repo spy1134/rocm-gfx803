@@ -1,8 +1,8 @@
 """torch.topk on the GPU against the CPU, plus the samplers built on it.
 
 On gfx803 the top-k kernels number warps by PyTorch's device-side warp size; where that is 32 on the
-64-lane hardware (PyTorch 2.8 without patches/pytorch/gfx803-topk-scan-warp-size.patch, 2.15 without
-gfx803-c10-warp-size-64-2.15.patch) the first case ends in a device assert, which resets the GPU when
+64-lane hardware (PyTorch 2.8 without gfx803-topk-scan-warp-size.patch of the rocm-6.4.4 branch, 2.15 without
+patches/pytorch/gfx803-c10-warp-size-64-2.15.patch) the first case ends in a device assert, which resets the GPU when
 compute-wave save/restore (amdgpu cwsr_enable) is off and ends only the process when it is on.
 Values must match exactly; indices must point at elements with the returned values (ties may pick
 different, equally valid, indices).

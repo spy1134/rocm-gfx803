@@ -6,7 +6,7 @@ and 1 when it shows the bug, so it drops into a script. They use HIP only.
 
 `build.sh IMAGE OUT` compiles them with that image's hipcc into `OUT/bin` (and their gfx803 assembly into
 `OUT/*.s`), together with `../../correctness-suite/pytorch/rocprim_merge_sort_repro.hip` as `mergesort`. No card
-is needed. To run one on the card, in a fresh container with the kernel-log check, use the A2 harness:
+is needed. To run one on the card, in a fresh container with the kernel-log check, use the runtime probes' runner `tools/gate/runtime/run.sh`:
 
 ```sh
 tools/gate/compiler/build.sh rocm-gfx803:rocm10.2 OUT

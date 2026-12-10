@@ -100,7 +100,7 @@ static Variant& loadV(const char* prefix, M m, Pad p)
     auto it = g_vars.find(key);
     if(it != g_vars.end()) return it->second;
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.hsaco", getenv("REDUCE_HSACO_DIR") ?: "/scratch/ckbuild",
+    snprintf(path, sizeof(path), "%s/%s.hsaco", getenv("REDUCE_HSACO_DIR") ?: "codeobj",
              key);
     Variant v;
     if(hipModuleLoad(&v.mod, path) != hipSuccess)

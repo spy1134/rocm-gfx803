@@ -7,7 +7,7 @@ buffer instruction fetched through a descriptor with word3 bit 27 clear stay val
 in the per-CU vector L1 and scalar cache from one kernel dispatch to the next. A
 kernel that reads a page a copy kernel has just refilled, at a virtual address the
 allocator recycled, can be served the page's old contents, silently.
-`patches/clr/clr-gfx8-tc-invalidate-6.4.4.patch` rebuilds `libamdhip64`
+`patches/clr/clr-gfx8-tc-invalidate-10.2.patch` rebuilds `libamdhip64`
 with a PM4 `ACQUIRE_MEM` (vector L1 and scalar cache) ahead of each kernel
 dispatch; `CLR_GFX8_TC_INVALIDATE=0` switches it off in the same binary. The patch
 header holds the mechanism, the evidence, the cost and which cache bits matter.
@@ -27,9 +27,10 @@ regression checks and for stacks where the bug shows up through PyTorch. The
 reader direction needs a recycled virtual address, survives `synchronize()`,
 `AMD_SERIALIZE_KERNEL=3`, SYSTEM-scope fences and GPUVM TLB invalidation, and is
 not an out-of-bounds read (`PAD_BYTES`/`PAD_FILL` show that). The copy-engine
-direction (the GPU's own answer correct, the host copy of it wrong) does not
-reproduce on 6.4.4, where ROCr uses no SDMA on gfx8 by default; `conbrace3.py`
-compares an on-device error against a post-copy error to tell the two apart.
+direction (the GPU's own answer correct, the host copy of it wrong) did not
+reproduce on ROCm 6.4.4, where ROCr uses no SDMA on gfx8 by default. The ROCm
+10.2 images copy with SDMA (`patches/rocr/rocr-gfx8-sdma-blit-10.2.patch`);
+`conbrace3.py` compares an on-device error against a post-copy error to tell the two apart.
 
 ## Running
 
@@ -71,12 +72,12 @@ python3 -u probe_rocblas.py || echo "regression: stale reads back"
 | `wavesize_proof.hip` | rocSOLVER's wave-partial reduction pattern at `WarpSize` 32 and 64, see `patches/rocsolver/`. Build it with `hipcc --offload-arch=gfx803` |
 
 Run each probe twice, once with `CLR_GFX8_TC_INVALIDATE=0` as the control. Only a probe
-that fails with the knob off can show the fix at work; on ROCm 6.4.4 those are
-`loadpaths.hip` and `probe_rocblas.py`. The cross-stream ones (`multistream2`, `ms3`, `ms4`) also take
+that fails with the knob off can show the fix at work; on ROCm 6.4.4 and 10.2
+those are `loadpaths.hip` and `probe_rocblas.py`. The cross-stream ones (`multistream2`, `ms3`, `ms4`) also take
 `CLR_GFX8_TC_RECORD_FENCE=0`, which turns off only the event-record site. The end-to-end
 gate is `tools/correctness-suite/torch_op_suite.py`.
 
-## Expected results (gfx803, ROCm 6.4.4, one binary, knob toggled)
+## Expected results (gfx803, one binary, knob toggled; ROCm 6.4.4 unless a line names 10.2)
 
 ```
 loadpaths      (off) -> stale reads of 1,000, by kernel entry (none, wbinvl1_vol, wbinvl1, dcache_inv):

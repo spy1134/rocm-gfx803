@@ -52,8 +52,7 @@ Where the table differs from PyTorch: the 64-bit (`_64`) and the internal
 `notransv` entry points are the same templates instantiated with other index
 types or a transposed output, so the public 32-bit routine stands in for them;
 `solve` above n = 64, `inv` below n = 33 and the `ormqr` path of `lstsq` are not
-called in the form PyTorch calls them. The PyTorch-level checks themselves
-cover those paths once PyTorch exists on the image.
+called in the form PyTorch calls them. The PyTorch-level checks in `tools/correctness-suite/pytorch/` cover those paths.
 
 ## Running them
 

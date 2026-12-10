@@ -4,7 +4,7 @@ Hardware probes for the runtime layer of the ROCm 10.2 stack on gfx803 (RX 590):
 cache-maintenance fix (`patches/clr`), device printf (`patches/device-libs`), the legacy doorbell
 and double-mapped ring (`patches/rocr`) under several producers and under queue eviction, copies
 under allocation churn, pageable host memory, and stock libraries under the rebuilt CLR. They use
-HIP only, so they run on an image that has no gfx803 PyTorch or rocBLAS yet; where a probe stands
+HIP only, so they also run on build stages of the image that have no gfx803 PyTorch or rocBLAS; where a probe stands
 for one in `tools/tc-staleness` that needs PyTorch or rocBLAS, its header says which.
 
 Each probe exits 0 when clean and 1 when it found what it looks for, so it drops into a script.

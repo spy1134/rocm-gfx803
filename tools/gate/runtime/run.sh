@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the A2 probes and runs one of them on the card in a fresh container, then checks the
+# Builds the runtime probes and runs one of them on the card in a fresh container, then checks the
 # kernel log for amdgpu and KFD messages.
 #
 #   run.sh build IMAGE OUT                         compile every probe into OUT/bin (no card)

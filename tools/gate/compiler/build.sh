@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile the A3 reproducers in an image, with that image's hipcc, into OUT/bin. No card needed.
+# Compile the code generation reproducers in an image, with that image's hipcc, into OUT/bin. No card needed.
 # The merge-sort reproducer of patch 0004 is tools/correctness-suite/pytorch/rocprim_merge_sort_repro.hip.
 #
 # Usage: build.sh IMAGE OUT

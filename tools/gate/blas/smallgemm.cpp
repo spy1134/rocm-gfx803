@@ -3,7 +3,7 @@
 //
 // gfx803's shader caches are not kept coherent between dispatches by the stock runtime: a kernel can read the old
 // contents of memory that a copy has just refilled. Small GEMMs read every operand once and show it as wrong
-// products; the rocBLAS small-shape patch of the 6.4.4 stack steered problems with m, n, k <= 8 away from Tensile's
+// products; the rocBLAS small-shape patch of the ROCm 6.4.4 stack (branch rocm-6.4.4) steered problems with m, n, k <= 8 away from Tensile's
 // assembly kernels for that reason. With the cache fix in libamdhip64 every solution, assembly or source, must be
 // exact here, and with CLR_GFX8_TC_INVALIDATE=0 most of them are wrong in most calls.
 //

@@ -17,9 +17,8 @@ The probe does both observations that pinned the bug down:
     while the second (different CUs, or evicted lines) is correct.
 
 Exit code 0 = clean, 1 = poisoned. Run it twice with CLR_GFX8_TC_INVALIDATE=0 to
-confirm the bug is present, then with =1 (the default once
-patches/rocm-systems/gfx803-tc-invalidate-acquire-mem.patch is in the runtime) to
-confirm the fix.
+confirm the bug is present, then with =1 (the default of a libamdhip64 built with
+patches/clr/clr-gfx8-tc-invalidate-10.2.patch) to confirm the fix.
 """
 
 import argparse

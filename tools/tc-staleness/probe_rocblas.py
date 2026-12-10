@@ -14,8 +14,8 @@ right, later calls wrong".
 Usage (inside rocm-gfx803:rocm10.2 with --device flags):
   python3 -u probe_rocblas.py [--max-n 64] [--ops regex] [--reps 6]
 Controls: NOFREE=1 turns hipFree into a no-op, which passes every case on the unpatched runtime;
-CLR_GFX8_TC_INVALIDATE=0 switches the libamdhip64 fix off in the patched one, and the run then stops at case 225
-(ROCm 6.4.4's rocBLAS) or case 61 (the ROCm 10.2 build).
+CLR_GFX8_TC_INVALIDATE=0 switches the libamdhip64 fix off in the patched one, and the run then stops at case 61
+with the ROCm 10.2 build (case 225 with ROCm 6.4.4's rocBLAS).
 PAD_BYTES and PAD_FILL (zero, nan, ff) surround each buffer with known bytes to tell a stale read from an out-of-bounds one.
 """
 import argparse

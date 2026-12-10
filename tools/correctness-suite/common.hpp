@@ -47,14 +47,13 @@ inline double cos_sim(const std::vector<float>& a, const std::vector<float>& b)
         nb += (double)b[i] * b[i];
     }
     double denom = std::sqrt(na) * std::sqrt(nb);
-    // IEEE754 double division is safe down to ~1e-308 -- an absolute epsilon
-    // here (the previous `+ 1e-12`) silently corrupts the ratio whenever both
-    // vectors have a legitimately tiny-but-nonzero magnitude (e.g. a Prod
-    // reduction over many sub-1 values easily lands at 1e-20ish): 1e-12
-    // dwarfs denom in that regime and crushes a correct near-1.0 cosine down
-    // to ~0, misreported as WRONG. Only guard the actual 0/0 case.
+    // No additive epsilon in the denominator: for vectors of tiny but nonzero
+    // magnitude (a Prod reduction over many sub-1 values lands near 1e-20) an
+    // epsilon of 1e-12 dwarfs denom and turns a correct cosine near 1.0 into
+    // ~0, reported as WRONG. Double division is exact enough down to ~1e-308,
+    // so only the zero cases need a rule.
     if(na == 0.0 && nb == 0.0)
-        return 1.0; // both vectors exactly zero -- legitimate match
+        return 1.0; // both exactly zero: the outputs agree
     if(denom == 0.0)
         return 0.0; // one vector all zeros and the other not: no match
     return dot / denom;

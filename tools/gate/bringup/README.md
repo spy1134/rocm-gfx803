@@ -46,6 +46,6 @@ runtime bug can still hang the GPU; run them with nothing important open.
 
 ```
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
-    -v "$PWD/tools/gate/bringup:/spike:ro" -v /tmp/a1:/out rocm-gfx803:rocm10.2 \
+    -v "$PWD/tools/gate/bringup:/spike:ro" -v /tmp/bringup:/out rocm-gfx803:rocm10.2 \
     sh -c 'sh /spike/spike.sh build /out/bin && sh /spike/spike.sh vadd /out/bin 100'
 ```

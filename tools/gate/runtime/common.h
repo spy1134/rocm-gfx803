@@ -1,4 +1,4 @@
-// Shared helpers for the A2 runtime probes.
+// Shared helpers for the runtime probes.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdio>

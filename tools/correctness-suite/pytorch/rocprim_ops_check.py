@@ -2,7 +2,7 @@
 
 On ROCm 6.4.4, rocSPARSE exported rocPRIM kernels under the names PyTorch's copies have, without gfx803
 code, and most of these failed to launch on gfx803 ("invalid device function") unless PyTorch was built with
-patches/pytorch/gfx803-rocprim-private-namespace.patch. ROCm 10.2's rocPRIM gives its kernels hidden
+gfx803-rocprim-private-namespace.patch (rocm-6.4.4 branch). ROCm 10.2's rocPRIM gives its kernels hidden
 visibility, so no library exports them. Every case must launch and match.
 """
 import torch

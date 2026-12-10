@@ -1,29 +1,58 @@
 #!/bin/sh
-LOG=/data/hangcap4.log
-: > $LOG
-for i in 1 2 3 4 5 6 7 8 9 10; do
-    echo "=== attempt $i $(date +%T) ===" >> $LOG
-    timeout --signal=KILL 150 podman run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
-      -v /data/pool-suite-bin3:/suite:ro \
-      -v /data/ringfix-libs2/libhsa-runtime64.so.1.21.0:/opt/rocm/lib/libhsa-runtime64.so.1.21.0:ro \
-      -v /data/ringfix-libs2/libamdhip64.so.7.14.60850-0000000:/opt/rocm/lib/libamdhip64.so.7.14.60850-0000000:ro \
-      docker.io/library/rocm-gfx803:rocm7-regression /suite/activ_sweep > /tmp/k$i.out 2>&1
+# Run a workload in a container until one attempt hangs, then read the hung waves
+# and leave the process alive (see README.md for why it is not killed).
+#
+#   IMG=rocm-gfx803:rocm10.2 ./repro-and-capture.sh /path/in/image/to/workload [args...]
+#
+# Environment: IMG (image), ENGINE (docker or podman), ATTEMPTS (10), TIMEOUT (seconds
+# an attempt may take before it counts as hung, 150), LOG (capture log), MOUNT
+# (optional host:container[:ro] volume for the workload binary).
+# Run it as yourself, not under sudo: sudo is used only for the debugfs reads.
+set -u
+[ $# -ge 1 ] || { echo "usage: $0 COMMAND [ARGS...]" >&2; exit 2; }
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+IMG=${IMG:-rocm-gfx803:rocm10.2}
+ENGINE=${ENGINE:-docker}
+ATTEMPTS=${ATTEMPTS:-10}
+TIMEOUT=${TIMEOUT:-150}
+LOG=${LOG:-$PWD/hangcap.log}
+NAME=$(basename -- "$1" | cut -c1-15)
+: > "$LOG"
+i=1
+while [ "$i" -le "$ATTEMPTS" ]; do
+    echo "=== attempt $i $(date +%T) ===" >> "$LOG"
+    out=$PWD/hangcap-attempt$i.out
+    # The timeout kills only the client: the container and its hung process keep
+    # running, and they are what the capture below reads.
+    if [ -n "${MOUNT:-}" ]; then
+        timeout --signal=KILL "$TIMEOUT" $ENGINE run --rm --device=/dev/kfd --device=/dev/dri \
+            --group-add video -v "$MOUNT" "$IMG" "$@" > "$out" 2>&1
+    else
+        timeout --signal=KILL "$TIMEOUT" $ENGINE run --rm --device=/dev/kfd --device=/dev/dri \
+            --group-add video "$IMG" "$@" > "$out" 2>&1
+    fi
     rc=$?
-    cases=$(grep -c "cos=\|maxabsdiff=" /tmp/k$i.out)
-    echo "attempt $i rc=$rc cases=$cases" >> $LOG
+    echo "attempt $i rc=$rc" >> "$LOG"
     sync
-    [ $rc -eq 0 ] && continue
-    [ $rc -ne 137 ] && { echo "NOT A HANG rc=$rc" >> $LOG; break; }
-    P=$(pgrep -x activ_sweep | head -1)
-    echo "### HUNG attempt $i after $cases cases pid=$P ###" >> $LOG
-    echo "-- waves (first 4) --" >> $LOG
-    echo user | sudo -S python3 /tmp/wavescan2.py 2>/dev/null | head -6 >> $LOG
-    W=$(echo user | sudo -S python3 /tmp/wavescan2.py 2>/dev/null | grep -m1 "^SE" | sed "s/SE\([0-9]*\) CU\([0-9]*\) SIMD\([0-9]*\) W\([0-9]*\).*/\1 \2 \3 \4/")
-    echo "-- gprs of wave [$W] --" >> $LOG
-    echo user | sudo -S python3 /tmp/gprdump.py $W >> $LOG 2>&1
-    echo "-- process VA maps (kfd/gpu ranges) --" >> $LOG
-    echo user | sudo -S cat /proc/$P/maps 2>/dev/null | head -40 >> $LOG
+    i=$((i + 1))
+    [ "$rc" -eq 0 ] && continue
+    [ "$rc" -ne 137 ] && { echo "NOT A HANG rc=$rc" >> "$LOG"; break; }
+    P=$(pgrep -x "$NAME" | head -1)
+    echo "### HUNG attempt $((i - 1)) pid=$P ###" >> "$LOG"
+    echo "-- waves --" >> "$LOG"
+    sudo python3 "$HERE/wavescan.py" > "$PWD/wavescan.out" 2>&1
+    head -40 "$PWD/wavescan.out" >> "$LOG"
+    W=$(grep -m1 "^SE" "$PWD/wavescan.out" | sed "s/SE\([0-9]*\) CU\([0-9]*\) SIMD\([0-9]*\) W\([0-9]*\).*/\1 \2 \3 \4/")
+    if [ -n "$W" ]; then
+        echo "-- gprs of wave [$W] --" >> "$LOG"
+        # shellcheck disable=SC2086  # W is four numbers
+        sudo python3 "$HERE/gprdump.py" $W >> "$LOG" 2>&1
+    fi
+    if [ -n "$P" ]; then
+        echo "-- process VA maps --" >> "$LOG"
+        sudo head -60 "/proc/$P/maps" >> "$LOG" 2>&1
+    fi
     sync
     break
 done
-echo "CAPTURE DONE" >> $LOG
+echo "CAPTURE DONE" >> "$LOG"

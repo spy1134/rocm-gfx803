@@ -1,13 +1,13 @@
-# Repro of the documented gfx803 CLAP crash, WITHOUT the plugin's
-# ConvActivationFusion workaround -- i.e. the exact "revert" the user asked for:
-# ROCMExecutionProvider gets the fused Conv+Bias+Activation nodes ORT's default
-# optimizer produces, same as any other arch.
+# Repro of the gfx803 CLAP crash under ONNX Runtime (rocm-6.4.4 branch images
+# only: the 10.2 images ship no ONNX Runtime), WITHOUT the ConvActivationFusion
+# workaround: ROCMExecutionProvider gets the fused Conv+Bias+Activation nodes
+# ORT's default optimizer produces, same as any other arch.
 #
-# docs/ARCH_NOTES.md: "Session churn is the amplifier, not the cause: a churn
-# loop usually dies within a handful of iterations, but a crash on the very
-# first session of a fresh process was also observed. One long-lived session
-# survived 180 consecutive inferences." -- so this churns sessions, not just
-# inferences within one, to match the reproduction that was actually used.
+# Session churn is the amplifier, not the cause: a churn loop usually dies
+# within a handful of iterations, a crash on the very first session of a fresh
+# process was also seen, and one long-lived session survived 180 consecutive
+# inferences. So this churns sessions, not just inferences within one
+# (docs/history/KERNEL_BUGS-6.4.4.md has the investigation).
 import sys
 import time
 import numpy as np
