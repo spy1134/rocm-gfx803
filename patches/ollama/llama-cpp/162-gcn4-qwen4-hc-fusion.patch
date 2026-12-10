@@ -1,0 +1,249 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803,
+Qwen4-35B-A3B's hyper-connection mix and combine run as three kernels instead
+of eight. The results are the same bits. gfx803-specific: the matcher runs
+only for GCN4. GGML_CUDA_GCN4_HC_FUSION=0 turns it off. Needs patch 160 (its
+mat-vec carries two of the fusions).
+
+WHY
+---
+qwen4exp's build_hc_mix and build_hc_combine produce, per attention or FFN
+block, the node chain
+
+    MUL_MAT(hc_down_inject) -> SCALE(1/hc) -> VIEW(lo) -> SILU
+        -> MUL_MAT(hc_up) -> RESHAPE -> DSV4_HC_PRE(gated)
+    VIEW(inject) -> SIGMOID -> SCALE(2) -> DSV4_HC_POST
+
+eight dispatches, all of them small: the two mat-vecs move ~4 MB each, the
+others a few KB. At 80 blocks per token that is ~640 of the ~2,050 dispatches
+of a Qwen4 decode, and on gfx803 each dispatch costs a launch gap of a few
+microseconds on top of its own time (a kernel trace of one-token decodes on an
+RX 590: 24.6 ms of kernels and 11.7 ms of short gaps between them in a 52.5 ms
+traced token). b12973's own hc_post fusion matches SCALE -> SIGMOID -> SCALE
+-> DSV4_HC_POST, which this graph never builds: the merged down_inject scales
+by 1/hc before the inject view, so the chain at the combine starts at the
+SIGMOID.
+
+WHAT
+----
+Three matches in ggml_cuda_try_fuse, each only when the intermediate tensors
+have no other reader and no output overlaps an input
+(ggml_cuda_check_fusion_memory_ranges):
+
+- MUL_MAT(BF16) -> SCALE -> VIEW at offset 0 -> SILU: patch 160's mat-vec
+  stores scale*x + bias into the SCALE node's tensor (still read later
+  through the inject view) and silu of the viewed rows into the SILU node's.
+- MUL_MAT(BF16) -> RESHAPE [n_embd, hc, tokens] -> gated DSV4_HC_PRE: the
+  mat-vec groups the hc rows of one embedding position in one block and
+  computes the sigmoid-gated stream mean from them; the product itself is
+  never stored.
+- SIGMOID -> SCALE (no bias) -> DSV4_HC_POST: the existing gated hc_post
+  kernel with an input scale of 1.
+
+Every fused kernel evaluates the expressions of the nodes it replaces
+(scale_f32's scale*x + bias, the SILU and SIGMOID unary ops, dsv4_hc_pre_f32's
+stream loop) on the same F32 values, so the outputs are the same bits; the
+mat-vec products are 160's either way. The mat-vec fusions need 160's shape
+conditions (one or two columns, the hc_pre one K = 256 and 8 a multiple of
+hc); otherwise the nodes run unfused.
+
+The hc_pre fusion also declines when the graph allocator placed the stream
+mean over the up mat-vec's input (the silu output, free once the unfused
+mat-vec has read it): in the fused kernel other blocks may still be reading
+it. In a 16k-context Qwen4 server that is 22 of the 80 mixes of a decoded
+token; they run unfused.
+
+MEASURED
+--------
+Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
+B9's patch set + 160), libraries mounted into b9-ollama:b12973-r5, then in
+p2-ollama:b12973-r5 (migration/p2/Dockerfile.p2; the same results).
+Qwen4-35B-A3B (OpenUncensored Q4_K_M), llama-server with -fit, a 1536 MiB fit
+target, 16k context, f16 cache, no desktop; two rounds at a load average <= 4.
+
+- test-backend-ops MUL_MAT and DSV4_HC_* 5911/5911 with the fusions on and
+  with GGML_CUDA_GCN4_HC_FUSION=0, including
+  migration/p2/tbo-p2-cases.patch's whole mix/combine chain at one and two
+  tokens.
+- Same bits as 160 alone: KL-divergence lines against the CPU backend
+  identical at -ub 1 (0.013535; -ub 2 0.013724 against the unpatched
+  0.013950); the greedy 300-token answer and all six chat answers identical
+  to 160 alone.
+- Kernel trace of one-token decodes: 2,047 -> 1,675 dispatches per token,
+  short gaps between kernels 11.68 -> 9.58 ms; in a microbenchmark the fused
+  up mat-vec with the hc_pre epilogue takes the plain call's time (26.6 us).
+- Generation, tok/s, unpatched -> 160 + 162 (300-token answer; median of 6
+  chat answers; 64 tokens after a 2,976- and an 8,031-token prompt; same
+  session): 20.56 -> 23.26, 20.55 -> 23.33, 18.83 -> 21.12, 16.74 -> 18.49
+  (+10 .. +13%; 160 alone is +6 .. +8%). Prompt reading unchanged (280
+  tok/s).
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -280,19 +280,12 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             scale);
+ }
+ 
+-void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
++static void ggml_cuda_op_dsv4_hc_post_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * post, const bool gated, const float gate_in, const float gate_out) {
+     const ggml_tensor * x        = dst->src[0];
+     const ggml_tensor * residual = dst->src[1];
+     const ggml_tensor * comb     = dst->src[3];
+ 
+-    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
+-    const bool          gated = gate_scale_in != nullptr;
+-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
+-
+-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+-    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+-
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+     GGML_ASSERT(residual->type == GGML_TYPE_F32);
+     GGML_ASSERT(post->type == GGML_TYPE_F32);
+@@ -331,3 +324,21 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
+             gate_in, gate_out);
+ }
++
++void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
++    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
++    const bool          gated = gate_scale_in != nullptr;
++    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
++
++    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
++    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
++
++    ggml_cuda_op_dsv4_hc_post_impl(ctx, dst, post, gated, gate_in, gate_out);
++}
++
++void ggml_cuda_op_dsv4_hc_post_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * sigmoid, const ggml_tensor * scale_out) {
++    // the gated kernel with an input scale of 1: 1.0f*p is p, so it computes what the SIGMOID and SCALE nodes do
++    ggml_cuda_op_dsv4_hc_post_impl(ctx, dst, sigmoid->src[0], true, 1.0f, ggml_get_op_params_f32(scale_out, 0));
++}
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -6,3 +6,6 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ // gate_scale_in/gate_scale_out: the SCALE nodes of a fused SCALE -> SIGMOID -> SCALE chain feeding src[2]
+ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
++// sigmoid/scale_out: the SIGMOID and SCALE nodes of a fused SIGMOID -> SCALE chain feeding src[2]
++void ggml_cuda_op_dsv4_hc_post_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const ggml_tensor * sigmoid, const ggml_tensor * scale_out);
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2351,11 +2351,109 @@ static bool ggml_cuda_match_moe_tail(const ggml_cgraph * cgraph, int node_idx,
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
++static bool ggml_cuda_gcn4_hc_fusion_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_GCN4_HC_FUSION");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++// The hyper-connection mixes of qwen4exp: per mix, the down/inject mat-vec, its 1/hc scale, the silu, the up mat-vec
++// and the gated stream mean, then sigmoid, scale and hc_post at the combine; ten small dispatches per layer, each a
++// launch gap of its own on gfx803. Every fused kernel evaluates the expressions of the nodes it replaces on the same
++// F32 values, so the results are the same bits as unfused.
++static int ggml_cuda_try_fuse_gcn4_hc(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, const int i) {
++    if (!ggml_cuda_gcn4_hc_fusion_enabled() || ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_GCN4) {
++        return 0;
++    }
++    ggml_tensor * node = cgraph->nodes[i];
++
++    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_BF16) {
++        // MUL_MAT -> SCALE -> VIEW (the leading rows) -> SILU; the SCALE output stays, its other rows are read later
++        static const ggml_op ops_silu[] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
++        const int out_silu[] = { i + 1, i + 3 };
++        if (ggml_can_fuse_subgraph(cgraph, i, 4, ops_silu, out_silu, 2) &&
++                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}})) {
++            ggml_tensor * scale = cgraph->nodes[i + 1];
++            ggml_tensor * view  = cgraph->nodes[i + 2];
++            ggml_tensor * silu  = cgraph->nodes[i + 3];
++            if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && scale->type == GGML_TYPE_F32 &&
++                    silu->type == GGML_TYPE_F32 && ggml_are_same_shape(scale, node) && view->data == scale->data &&
++                    view->nb[0] == sizeof(float) && view->nb[1] == scale->nb[1] && view->ne[1] == scale->ne[1] &&
++                    silu->nb[0] == sizeof(float) && silu->ne[1] == view->ne[1] && silu->ne[0] == view->ne[0] &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_silu, 2)) {
++                ggml_cuda_mmvf_gcn4_epilogue epi;
++                epi.mode   = GGML_CUDA_MMVF_GCN4_EPI_SCALE_SILU;
++                epi.scale  = ggml_get_op_params_f32(scale, 0);
++                epi.bias   = ggml_get_op_params_f32(scale, 1);
++                epi.dst2   = (float *) silu->data;
++                epi.n_silu = (int) silu->ne[0];
++                epi.s2     = (int) (silu->nb[1] / sizeof(float));
++                if (ggml_cuda_mul_mat_vec_bf16_gcn4(*ctx, node->src[0], node->src[1], scale, epi)) {
++                    return 3;
++                }
++            }
++        }
++
++        // MUL_MAT -> RESHAPE [n_embd, hc, tokens] -> gated DSV4_HC_PRE, which reads the product as its gate
++        static const ggml_op ops_pre[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
++        const int out_pre[] = { i + 2 };
++        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops_pre, out_pre, 1) &&
++                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 1, 1}})) {
++            ggml_tensor * gate = cgraph->nodes[i + 1];
++            ggml_tensor * pre  = cgraph->nodes[i + 2];
++            const ggml_tensor * x = pre->src[0];
++            if (ggml_get_op_params_i32(pre, 1) != 0 && x->type == GGML_TYPE_F32 && pre->type == GGML_TYPE_F32 &&
++                    x->nb[0] == sizeof(float) && pre->nb[0] == sizeof(float) && ggml_are_same_shape(x, gate) &&
++                    x->ne[3] == 1 && node->ne[0] == x->ne[0]*x->ne[1] && node->ne[1] == x->ne[2] &&
++                    pre->ne[0] == x->ne[0] && pre->ne[1] == x->ne[2] &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_pre, 1)) {
++                ggml_cuda_mmvf_gcn4_epilogue epi;
++                epi.mode   = GGML_CUDA_MMVF_GCN4_EPI_HC_PRE;
++                epi.scale  = ggml_get_op_params_f32(pre, 0);
++                epi.dst2   = (float *) pre->data;
++                epi.s2     = (int) (pre->nb[1] / sizeof(float));
++                epi.xn     = (const float *) x->data;
++                epi.n_embd = (int) x->ne[0];
++                epi.hc     = (int) x->ne[1];
++                epi.sx1    = (int) (x->nb[1] / sizeof(float));
++                epi.sx2    = (int) (x->nb[2] / sizeof(float));
++                if (ggml_cuda_mul_mat_vec_bf16_gcn4(*ctx, node->src[0], node->src[1], node, epi)) {
++                    return 2;
++                }
++            }
++        }
++        return 0;
++    }
++
++    // SIGMOID -> SCALE -> DSV4_HC_POST: the gated hc_post kernel with an input scale of 1
++    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
++        static const ggml_op ops_post[] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++        const int out_post[] = { i + 2 };
++        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops_post, out_post, 1) &&
++                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}})) {
++            const ggml_tensor * scale = cgraph->nodes[i + 1];
++            if (ggml_get_op_params_f32(scale, 1) == 0.0f && node->src[0]->type == GGML_TYPE_F32 &&
++                    scale->type == GGML_TYPE_F32 && ggml_are_same_shape(node->src[0], scale) &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_post, 1)) {
++                ggml_cuda_op_dsv4_hc_post_sigmoid(*ctx, cgraph->nodes[i + 2], node, scale);
++                return 2;
++            }
++        }
++    }
++    return 0;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+ 
++    if (int n = ggml_cuda_try_fuse_gcn4_hc(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
+     ggml_tensor * node = cgraph->nodes[i];
+ 
+     if (node->op == GGML_OP_MUL_MAT) {
