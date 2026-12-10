@@ -53,7 +53,7 @@ generated Tensile source and loaded in place of the image's:
 Results exact against the int64 CPU product (256x256 block). NN kernel VGPRs:
 196 -> 118 (two waves per SIMD, as on 6.4.4). LLVM tests: SLPVectorizer/AMDGPU,
 CostModel/AMDGPU, LoopVectorize/AMDGPU, PhaseOrdering/AMDGPU 103/103 with the
-regenerated checks. Not run: tools/a6-pytorch/int_mm.py's 18 shapes on an
+regenerated checks. Not run: tools/gate/pytorch/int_mm.py's 18 shapes on an
 image built with the patch, other i8 code on gfx8 (ONNX Runtime and MIGraphX
 int8; llama.cpp is not built with this compiler).
 

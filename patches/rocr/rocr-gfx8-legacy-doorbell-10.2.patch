@@ -4,7 +4,7 @@ that GFX7 and GFX8 GPUs (gfx803: Polaris, RX 460 to RX 590) become HSA agents.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in
 rocm-gfx803:rocm10.2-a1 (image id ca2ce858f9a0, all three patches,
-host kernel 6.18.57 LTS), tools/a1-spike/gate.sh, two rounds, each step in
+host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
 a fresh container, kernel log free of amdgpu and KFD messages after every
 step:
 rocminfo lists gfx803 as a KERNEL_DISPATCH agent; a vector add through HSA
@@ -83,7 +83,7 @@ but every queue larger than 64 packets fails to create; that patch applies on
 top of this one.
 
 To check: in the image, `rocminfo` must list gfx803 as a KERNEL_DISPATCH
-agent, and tools/a1-spike must pass.
+agent, and tools/gate/bringup must pass.
 
 diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_aql_queue.h
 index dee070b..cf93bd1 100644

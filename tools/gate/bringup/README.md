@@ -1,4 +1,4 @@
-# a1-spike: does the ROCm 10.2 runtime run a gfx803 card
+# gate/bringup: does the ROCm 10.2 runtime run a gfx803 card
 
 Small checks that a gfx803 card (RX 460 to RX 590) works on the ROCm 10.2
 runtime with the ROCR patches in `patches/rocr/`. They need the card; they do
@@ -23,7 +23,7 @@ From the repository root, with the image built
 (`docker build -t rocm-gfx803:rocm10.2-a1 -f Dockerfile .`):
 
 ```
-tools/a1-spike/gate.sh rocm-gfx803:rocm10.2-a1 /path/to/out
+tools/gate/bringup/gate.sh rocm-gfx803:rocm10.2-a1 /path/to/out
 ```
 
 `gate.sh` compiles the programs once in a container without the card, then
@@ -46,6 +46,6 @@ runtime bug can still hang the GPU; run them with nothing important open.
 
 ```
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
-    -v "$PWD/tools/a1-spike:/spike:ro" -v /tmp/a1:/out rocm-gfx803:rocm10.2-a1 \
+    -v "$PWD/tools/gate/bringup:/spike:ro" -v /tmp/a1:/out rocm-gfx803:rocm10.2-a1 \
     sh -c 'sh /spike/spike.sh build /out/bin && sh /spike/spike.sh vadd /out/bin 100'
 ```

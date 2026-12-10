@@ -4,7 +4,7 @@ larger than 64 packets can be created on gfx803.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in
 rocm-gfx803:rocm10.2-a1 (image id ca2ce858f9a0, all three patches,
-host kernel 6.18.57 LTS), tools/a1-spike/gate.sh, two rounds, each step in
+host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
 a fresh container, kernel log free of amdgpu and KFD messages after every
 step:
 hsa_queue_create succeeds for every size from 64 to 131072 packets (the
@@ -81,7 +81,7 @@ WHAT
 
 Applies after rocr-gfx8-legacy-doorbell-10.2.patch.
 
-To check: tools/a1-spike/hsa_queue_probe must create queues of 64 to 131072
+To check: tools/gate/bringup/hsa_queue_probe must create queues of 64 to 131072
 packets and complete its full-ring fills; CLR's queue log
 (AMD_LOG_LEVEL=3 AMD_LOG_MASK=16) must report "size 16384" for each HIP
 stream; the kernel log must stay clean. With only the doorbell patch,

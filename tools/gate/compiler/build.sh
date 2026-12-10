@@ -6,7 +6,7 @@
 set -eu
 IMAGE=${1:?image}; OUT=${2:?out}
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SUITE="$(cd "$HERE/../correctness-suite/pytorch" && pwd)"
+SUITE="$(cd "$HERE/../../correctness-suite/pytorch" && pwd)"
 mkdir -p "$OUT/bin"
 OUT="$(cd "$OUT" && pwd)"
 echo "image $(docker image inspect --format '{{.Id}}' "$IMAGE") ($IMAGE), build $(date '+%F %T')" > "$OUT/build.log"

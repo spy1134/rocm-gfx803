@@ -12,5 +12,5 @@ for src in fusion_grouped bn_fwd_train comgr_route; do
     hipcc -O2 --offload-arch=gfx803 "$HERE/$src.cpp" -o "$OUT/bin/$src" \
         -I"$ROCM/include" -L"$ROCM/lib" -lMIOpen
 done
-sh "$HERE/../correctness-suite/build.sh" "$OUT/suite-bin" "$ROCM"
+sh "$HERE/../../correctness-suite/build.sh" "$OUT/suite-bin" "$ROCM"
 echo "built: $(ls "$OUT/bin" | tr '\n' ' ')"

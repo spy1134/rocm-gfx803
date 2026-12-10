@@ -59,11 +59,11 @@ Queue types: KFD lists queue type 1 (SDMA) beside the compute queues in every pr
 (`sizes`, `bwprobe`, `copychurn`, two in `wrap`); `migration/b8p/probe.sh` with `QTYPES=1` on
 `b8pr4-ollama:b12734-r4` + the library: compute 0/1/2 and SDMA queue 3 (stock 10.2: compute only).
 
-A1 gate basics (`tools/a1-spike/spike.sh`): rocminfo lists gfx803 as KERNEL_DISPATCH, hsa_vadd 1 and 10,000
+A1 gate basics (`tools/gate/bringup/spike.sh`): rocminfo lists gfx803 as KERNEL_DISPATCH, hsa_vadd 1 and 10,000
 dispatches, queue probe 64-131,072 packets, HIP vadd 1 (queues at 16,384) and 10,000 launches, image calls refused
 with a kernel running afterwards: all PASS.
 
-A2 runtime probes (`tools/a2-runtime`, the "-on" rows of `migration/r2/lists/reg-a2.txt`): tcgraph, loadpaths,
+A2 runtime probes (`tools/gate/runtime`, the "-on" rows of `migration/r2/lists/reg-a2.txt`): tcgraph, loadpaths,
 tccross, splitk 0 stale; hostcall all launches returned; copychurn 3,000 iterations 0 wrong (hipHostMalloc 962,
 hipHostRegister 1,009, pageable 1,029; SDMA queue present); mtqueue 32,000 + 32,000 kernels right; evict 3.92 M
 launches counted exactly across 4,773 evictions. Same as the R4 gate.

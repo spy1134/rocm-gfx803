@@ -2,12 +2,12 @@
 
 Library-level checks of the gfx803 MIOpen build (`patches/miopen/*-10.2.*`), for images where
 PyTorch does not exist yet. Each check runs inside the image with the card passed through
-(`--device=/dev/kfd --device=/dev/dri --group-add video`); `tools/a2-runtime/run.sh step` does that
+(`--device=/dev/kfd --device=/dev/dri --group-add video`); `tools/gate/runtime/run.sh step` does that
 in a fresh container and checks the kernel log afterwards.
 
 Build the C++ checks and the correctness suite first (no GPU needed):
 
-    sh tools/a5-miopen/build.sh OUT
+    sh tools/gate/miopen/build.sh OUT
 
 | Check | What it compares | Exit code |
 | --- | --- | --- |

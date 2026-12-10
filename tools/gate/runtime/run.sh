@@ -17,7 +17,7 @@ usage() { echo "usage: run.sh build IMAGE OUT | run.sh step IMAGE OUT NAME LIMIT
 MODE=${1:-}; IMAGE=${2:-}; OUT=${3:-}
 [ -n "$MODE" ] && [ -n "$IMAGE" ] && [ -n "$OUT" ] || usage
 HERE="$(cd "$(dirname "$0")" && pwd)"
-TC="$(cd "$HERE/../tc-staleness" && pwd)"
+TC="$(cd "$HERE/../../tc-staleness" && pwd)"
 mkdir -p "$OUT/bin"
 OUT="$(cd "$OUT" && pwd)"
 SUMMARY="$OUT/summary.txt"

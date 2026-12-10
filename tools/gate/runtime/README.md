@@ -1,4 +1,4 @@
-# tools/a2-runtime
+# tools/gate/runtime
 
 Hardware probes for the runtime layer of the ROCm 10.2 stack on gfx803 (RX 590): the CLR
 cache-maintenance fix (`patches/clr`), device printf (`patches/device-libs`), the legacy doorbell
@@ -12,8 +12,8 @@ Each probe exits 0 when clean and 1 when it found what it looks for, so it drops
 card, then checks the kernel log:
 
 ```sh
-tools/a2-runtime/run.sh build rocm-gfx803:rocm10.2-a2 OUT
-GPU_LOCK=/path/to/gpu.lock tools/a2-runtime/run.sh step rocm-gfx803:rocm10.2-a2 OUT loadpaths-off 600 \
+tools/gate/runtime/run.sh build rocm-gfx803:rocm10.2-a2 OUT
+GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a2 OUT loadpaths-off 600 \
     -e CLR_GFX8_TC_INVALIDATE=0 -- /out/bin/loadpaths
 ```
 
@@ -25,7 +25,7 @@ with fault keywords. Probes that read `/sys/class/kfd/kfd/proc/<pid>` (`mtqueue`
 
 | file | what it shows | without the fix it covers |
 |---|---|---|
-| `../tc-staleness/loadpaths.hip` | stale reads of a recycled 4 KiB buffer per load path and per kernel-entry invalidate | `CLR_GFX8_TC_INVALIDATE=0`: buffer loads with descriptor bit 27 clear and scalar buffer loads read stale data on nearly every trial; with the fix every cell is 0 |
+| `../../tc-staleness/loadpaths.hip` | stale reads of a recycled 4 KiB buffer per load path and per kernel-entry invalidate | `CLR_GFX8_TC_INVALIDATE=0`: buffer loads with descriptor bit 27 clear and scalar buffer loads read stale data on nearly every trial; with the fix every cell is 0 |
 | `splitk.hip` | partial sums of a split-K style atomic accumulation served from L1 to the next kernel (stands for `probe_rocblas.py`, which needs a gfx803 rocBLAS) | `CLR_GFX8_TC_INVALIDATE=0`: wrong elements; with the fix 0 |
 | `tcgraph.hip` | the same stale read inside a HIP graph: direct launches against graph replays | `CLR_GFX8_TC_INVALIDATE=0`: both modes stale on nearly every step. CLR's default graph executor copies the captured packets into the ring in bulk, so a fix that only covers single dispatches leaves replays stale; the fix routes gfx7/gfx8 graphs to the per-command executor (`DEBUG_HIP_GRAPH_CLASSIC_PATH=1` selects it on any GPU) |
 | `tccross.hip` | host copy of a buffer a kernel just wrote (same stream, and on another stream after an event), and a kernel reader on another stream after an event; 4 KiB, 64 KiB, 1 MiB (stands for `conbrace3.py`, `ms3.py`, `multistream2.py`, `xprobe2.py`) | `CLR_GFX8_TC_INVALIDATE=0`: the cross-stream kernel reader at 4 KiB reads stale data on nearly every trial (larger sizes evict the L1 themselves); host copies stay right, as on 6.4.4 |

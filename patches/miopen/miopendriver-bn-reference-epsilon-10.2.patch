@@ -22,7 +22,7 @@ MIOpenDriver passes its EPSILON; the gtest callers (test/gtest/
 test_operations.hpp) pass the test's epsilon, and they always pass saved
 statistics, where it is not used. MIOpen's library is not changed.
 
-Verified on an RX 590 (gfx803) with tools/a5-miopen/bn_drv.sh (the 30
+Verified on an RX 590 (gfx803) with tools/gate/miopen/bn_drv.sh (the 30
 commands of tools/correctness-suite/miopen/bn_bwd_driver_cmds.txt), against
 MIOpen built from this tree in rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
 

@@ -1,4 +1,4 @@
-# a4-blas: rocBLAS, the SGEMM shim and rocSOLVER at library level
+# gate/blas: rocBLAS, the SGEMM shim and rocSOLVER at library level
 
 Checks of the gfx803 math libraries of the ROCm 10.2 image, called directly
 through their C APIs, without PyTorch. They are the library-level twins of the
@@ -57,13 +57,13 @@ cover those paths once PyTorch exists on the image.
 
 ## Running them
 
-`run.sh` in `tools/a2-runtime` runs one check in a fresh container with the
+`run.sh` in `tools/gate/runtime` runs one check in a fresh container with the
 GPU devices and checks the kernel log afterwards; mount this directory and the
 virtual environment with its docker arguments, for example
 
 ```
-tools/a2-runtime/run.sh step rocm-gfx803:rocm10.2-a4 OUT gemm 900 \
-    -v "$PWD/tools/a4-blas:/t:ro" -v "$VENV:/venv:ro" -- /venv/bin/python -u /t/gemm.py check
+tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a4 OUT gemm 900 \
+    -v "$PWD/tools/gate/blas:/t:ro" -v "$VENV:/venv:ro" -- /venv/bin/python -u /t/gemm.py check
 ```
 
 `smallgemm.cpp` builds with the image's hipcc:

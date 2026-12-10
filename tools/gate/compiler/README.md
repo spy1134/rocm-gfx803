@@ -1,16 +1,16 @@
-# tools/a3-compiler
+# tools/gate/compiler
 
 Card reproducers for the gfx8 code generation patches of the ROCm 10.2 stack (`patches/llvm/*-10.2.patch`)
 and for comgr's embedded device libraries (`patches/device-libs`). Each one exits 0 when the code is right
 and 1 when it shows the bug, so it drops into a script. They use HIP only.
 
 `build.sh IMAGE OUT` compiles them with that image's hipcc into `OUT/bin` (and their gfx803 assembly into
-`OUT/*.s`), together with `../correctness-suite/pytorch/rocprim_merge_sort_repro.hip` as `mergesort`. No card
+`OUT/*.s`), together with `../../correctness-suite/pytorch/rocprim_merge_sort_repro.hip` as `mergesort`. No card
 is needed. To run one on the card, in a fresh container with the kernel-log check, use the A2 harness:
 
 ```sh
-tools/a3-compiler/build.sh rocm-gfx803:rocm10.2-a3 OUT
-GPU_LOCK=/path/to/gpu.lock tools/a2-runtime/run.sh step rocm-gfx803:rocm10.2-a3 OUT clamp 120 -- /out/bin/clamp
+tools/gate/compiler/build.sh rocm-gfx803:rocm10.2-a3 OUT
+GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a3 OUT clamp 120 -- /out/bin/clamp
 ```
 
 Build the stock-compiler binaries in an image with the stock compiler and run them there, so that every

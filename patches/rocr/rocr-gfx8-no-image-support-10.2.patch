@@ -5,13 +5,13 @@ open a gfx803 card at all.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in
 rocm-gfx803:rocm10.2-a1 (image id ca2ce858f9a0, all three patches,
-host kernel 6.18.57 LTS), tools/a1-spike/gate.sh, two rounds, each step in
+host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
 a fresh container, kernel log free of amdgpu and KFD messages after every
 step:
 HIP opens the card (hipGetDeviceProperties: gfx803, 36 CUs, maxTexture1D,
 maxTexture2D, maxTexture3D all 0); hipMallocArray and
 hipCreateTextureObject return 801 (hipErrorNotSupported) and a kernel runs
-right afterwards (tools/a1-spike/notex.hip). Without this patch the same
+right afterwards (tools/gate/bringup/notex.hip). Without this patch the same
 image reported no HIP device. Not run: a system with a gfx9 or newer GPU
 next to the gfx8 one, and gfx94x/gfx950/gfx125x.
 
@@ -102,7 +102,7 @@ them means porting the SI/CI/VI addrlib back; that is a separate decision.
 
 To check: rocminfo and HIP programs see the card; a HIP program calling
 hipMallocArray and hipCreateTextureObject gets an error status and can still
-run a kernel afterwards (tools/a1-spike/notex.hip).
+run a kernel afterwards (tools/gate/bringup/notex.hip).
 
 Applies after rocr-gfx8-legacy-doorbell-10.2.patch and
 rocr-gfx8-double-mapped-aql-ring-10.2.patch.

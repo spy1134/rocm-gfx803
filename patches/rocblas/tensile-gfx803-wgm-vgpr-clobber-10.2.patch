@@ -74,8 +74,8 @@ the stock generator's; only the WGM > 1 assembly kernels differ in their
 disassembly)
 
 Every WGM > 1 assembly solution rocBLAS can run (the 53 fp32 WGM 8 ones of
-tools/a4-blas/wgm-solutions-gfx803.txt), forced by index with
-tools/a4-blas/wgmsweep.cpp on 17 shapes from 1x1x1 to 1024^3 and
+tools/gate/blas/wgm-solutions-gfx803.txt), forced by index with
+tools/gate/blas/wgmsweep.cpp on 17 shapes from 1x1x1 to 1024^3 and
 768x768x3072, all four transposes, 3 calls each, against a CPU reference in
 double; the GlobalSplitU > 1 ones with atomics allowed
 (rocblas_set_atomics_mode), which they need:
@@ -85,7 +85,7 @@ double; the GlobalSplitU > 1 ones with atomics allowed
   this patch      : 0 of 824 wrong
 
   tools/repros/rocblas_sweep.cpp (21 fp32 NN shapes, 5 calls): 0 of 235
-  wrong (stock generator: 95). tools/a4-blas/smallgemm.cpp: 0 wrong of
+  wrong (stock generator: 95). tools/gate/blas/smallgemm.cpp: 0 wrong of
   159,928 calls, with and without the SGEMM shim.
 
 The other 21 of the 74 WGM > 1 assembly solutions (13 fp32 TT WGM 4, all 8

@@ -20,7 +20,7 @@ Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803, MEC firmware 730), 2026-11-30, in
 rocm-gfx803:rocm10.2-a2 (sha256:1f5a0c11221d907b22fee1e364f3de8dda2cbc356f92f011c5887851160047e2),
-one binary with the flag toggled (tools/a2-runtime, tools/tc-staleness):
+one binary with the flag toggled (tools/gate/runtime, tools/tc-staleness):
   * loadpaths.hip, 1,000 trials per cell: 0 stale in every cell; with
     CLR_GFX8_TC_INVALIDATE=0 buffer loads with descriptor bit 27 clear 999,
     scalar buffer loads with bit 27 clear 989 (the same shape as on 6.4.4).

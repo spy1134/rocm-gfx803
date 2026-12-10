@@ -10,7 +10,7 @@
 # passes.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CMDS=${1:-$HERE/../correctness-suite/miopen/bn_bwd_driver_cmds.txt}
+CMDS=${1:-$HERE/../../correctness-suite/miopen/bn_bwd_driver_cmds.txt}
 export PATH=$PATH:/opt/rocm/bin
 n=0; bad=0
 while read -r line; do

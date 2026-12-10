@@ -4,7 +4,7 @@
 # For rocSPARSE it also counts, in the gfx803 code object, the clamped subtracts (v_sub_u32_e64 ... clamp) that
 # the patched compiler emits for saturating subtracts, against literal-operand subtracts without a clamp.
 # Runs without the card:
-#   docker run --rm -v "$PWD/tools/a4-blas:/t:ro" IMAGE sh /t/imgcheck.sh
+#   docker run --rm -v "$PWD/tools/gate/blas:/t:ro" IMAGE sh /t/imgcheck.sh
 # Exits 1 when a family has more than one regular file, gfx803 code is missing, or the shim is not preloaded.
 set -eu
 lib=/opt/rocm/core-10.2/lib

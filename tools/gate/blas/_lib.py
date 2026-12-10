@@ -1,4 +1,4 @@
-"""ctypes access to the HIP runtime, rocBLAS, rocSOLVER and the SGEMM shim for the a4-blas checks.
+"""ctypes access to the HIP runtime, rocBLAS, rocSOLVER and the SGEMM shim for the gate/blas checks.
 
 Matrices are numpy arrays in column-major (Fortran) order, as the libraries expect. Every failed HIP call
 or library status ends the program with exit code 2, so that a broken set-up never reads as a wrong result.

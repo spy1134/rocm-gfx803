@@ -2,7 +2,7 @@
 
 Checks of the gfx803 PyTorch 2.15 build (`patches/pytorch/*-2.15.*`) that the older suite in
 `tools/correctness-suite/pytorch/` does not cover. Each runs inside the image with the card passed through
-(`--device=/dev/kfd --device=/dev/dri --group-add video`); `tools/a2-runtime/run.sh step` does that in a fresh
+(`--device=/dev/kfd --device=/dev/dri --group-add video`); `tools/gate/runtime/run.sh step` does that in a fresh
 container and checks the kernel log afterwards. Every reference is computed on the CPU, in float64 or exact
 integers, from the same rounded inputs. NaN counts as wrong everywhere.
 

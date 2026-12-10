@@ -41,7 +41,7 @@ __GFX9__. Host code, CUDA builds and wave32 targets (GFX10 and newer) are
 unchanged.
 
 VERIFICATION (RX 590, gfx803, image rocm-gfx803:rocm10.2-a6 8cbf27ce627e)
-The checks of tools/a6-pytorch and tools/correctness-suite, against the CPU,
+The checks of tools/gate/pytorch and tools/correctness-suite, against the CPU,
 with the image's torch/lib replaced by a build of the same tree without this
 patch, and by a build with it (same replacement, as a control):
 

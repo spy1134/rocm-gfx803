@@ -4,7 +4,7 @@
 # resolves; no MIOpen database for gfx803 in the image; the user database name it will use.
 # Exit code 0 only if every check passes.
 #
-#   docker run --rm -v <repo>/tools/a5-miopen:/t:ro IMAGE sh /t/imgcheck.sh
+#   docker run --rm -v <repo>/tools/gate/miopen:/t:ro IMAGE sh /t/imgcheck.sh
 set -u
 LIB=/opt/rocm/core-10.2/lib
 bad=0

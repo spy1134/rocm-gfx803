@@ -27,7 +27,7 @@ if [ "${#comgr[@]}" -eq 1 ]; then
     [ "$(readlink -f "${comgr[0]}")" = "$expected" ] || { echo "FAIL: mapped ${comgr[0]}, the image has $expected"; ok=0; }
     # The probes link libamd_comgr.so.3 from the mapped file's directory, which the check above
     # proved resolves to the mapped file.
-    sh "$HERE/../../patches/llvm/check-comgr-10.2.sh" "$(dirname "${comgr[0]}")" fixed || { echo "FAIL: comgr probes"; ok=0; }
+    sh "$HERE/../../../patches/llvm/check-comgr-10.2.sh" "$(dirname "${comgr[0]}")" fixed || { echo "FAIL: comgr probes"; ok=0; }
 fi
 [ "$ok" -eq 1 ] && echo "PASS: MIOpen's run-time compile used $expected" || echo "FAIL"
 [ "$ok" -eq 1 ]
