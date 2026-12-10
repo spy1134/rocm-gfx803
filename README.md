@@ -1,5 +1,8 @@
 # rocm-gfx803: ROCm 6.4.4 for AMD Polaris (gfx803)
 
+> **This branch is the archived ROCm 6.4.4 stack and is no longer developed.** The current stack, built on
+> ROCm 10.2 with newer PyTorch, llama.cpp and Ollama, is on the [`main` branch](../../tree/main).
+
 Run Stable Diffusion, LoRA training and local language models on Radeon RX 470,
 480, 570, 580 and 590 cards, with results you can trust.
 
