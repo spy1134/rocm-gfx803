@@ -17,7 +17,7 @@
 set -u
 FP16=0; [ "${1:-}" = "--fp16" ] && { FP16=1; shift; }
 S=$(cd "$(dirname "$0")" && pwd)
-W=$(realpath -m "${1:-opinfo-work}"); IMAGE=${2:-rocm-gfx803:rocm6.4.4}
+W=$(realpath -m "${1:-opinfo-work}"); IMAGE=${2:-rocm-gfx803:rocm10.2}
 mkdir -p "$W/deps" "$W/src" "$W/out"
 run() { timeout "${TO:-1500}" docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
   --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH=/w/deps -e PYTORCH_TEST_WITH_SLOW=1 -e PYTHONDONTWRITEBYTECODE=1 \

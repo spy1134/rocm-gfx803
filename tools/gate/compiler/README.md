@@ -9,8 +9,8 @@ and 1 when it shows the bug, so it drops into a script. They use HIP only.
 is needed. To run one on the card, in a fresh container with the kernel-log check, use the A2 harness:
 
 ```sh
-tools/gate/compiler/build.sh rocm-gfx803:rocm10.2-a3 OUT
-GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a3 OUT clamp 120 -- /out/bin/clamp
+tools/gate/compiler/build.sh rocm-gfx803:rocm10.2 OUT
+GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2 OUT clamp 120 -- /out/bin/clamp
 ```
 
 Build the stock-compiler binaries in an image with the stock compiler and run them there, so that every

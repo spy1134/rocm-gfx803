@@ -20,10 +20,10 @@ read and the wait times out.
 ## Running
 
 From the repository root, with the image built
-(`docker build -t rocm-gfx803:rocm10.2-a1 -f Dockerfile .`):
+(`docker build -t rocm-gfx803:rocm10.2 -f Dockerfile .`):
 
 ```
-tools/gate/bringup/gate.sh rocm-gfx803:rocm10.2-a1 /path/to/out
+tools/gate/bringup/gate.sh rocm-gfx803:rocm10.2 /path/to/out
 ```
 
 `gate.sh` compiles the programs once in a container without the card, then
@@ -46,6 +46,6 @@ runtime bug can still hang the GPU; run them with nothing important open.
 
 ```
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
-    -v "$PWD/tools/gate/bringup:/spike:ro" -v /tmp/a1:/out rocm-gfx803:rocm10.2-a1 \
+    -v "$PWD/tools/gate/bringup:/spike:ro" -v /tmp/a1:/out rocm-gfx803:rocm10.2 \
     sh -c 'sh /spike/spike.sh build /out/bin && sh /spike/spike.sh vadd /out/bin 100'
 ```

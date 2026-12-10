@@ -47,14 +47,16 @@
 # built on this one run the same check as their last step.
 #
 # Build, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-r5 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-toolchain --target toolchain -f Dockerfile .
+# or ./setup.sh, which builds these and the ComfyUI and Ollama images in order.
 # Pinned by digest as well as tag: AMD can re-push a tag, and a moved base
 # changes every stage below.
 ARG BASE_IMAGE=rocm/dev-ubuntu-26.04:10.2.0-full@sha256:818e7a795c091e5b5334bd309566b0b70d6ef274d8133d081a75a7fbc1100fab
-# The machine that builds the image also runs other GPU work whose speed is
-# measured; the CLR build takes this many parallel jobs, and the LLVM build
-# LLVM_PARALLEL_LEVEL (at most 14). At 4 the LLVM stage takes hours; pass a
-# larger value with --build-arg when the machine is free.
+# The CLR build takes this many parallel jobs, and the LLVM build
+# LLVM_PARALLEL_LEVEL (at most 14). The defaults keep the machine usable while
+# it builds; at 4 the LLVM stage takes hours, so pass larger values with
+# --build-arg when the machine is otherwise idle.
 ARG BUILD_PARALLEL_LEVEL=4
 ARG LLVM_PARALLEL_LEVEL=4
 # TheRock's build image at the TheRock commit of the base image

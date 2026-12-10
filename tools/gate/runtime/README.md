@@ -12,8 +12,8 @@ Each probe exits 0 when clean and 1 when it found what it looks for, so it drops
 card, then checks the kernel log:
 
 ```sh
-tools/gate/runtime/run.sh build rocm-gfx803:rocm10.2-a2 OUT
-GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a2 OUT loadpaths-off 600 \
+tools/gate/runtime/run.sh build rocm-gfx803:rocm10.2 OUT
+GPU_LOCK=/path/to/gpu.lock tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2 OUT loadpaths-off 600 \
     -e CLR_GFX8_TC_INVALIDATE=0 -- /out/bin/loadpaths
 ```
 

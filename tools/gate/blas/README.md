@@ -62,7 +62,7 @@ GPU devices and checks the kernel log afterwards; mount this directory and the
 virtual environment with its docker arguments, for example
 
 ```
-tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2-a4 OUT gemm 900 \
+tools/gate/runtime/run.sh step rocm-gfx803:rocm10.2 OUT gemm 900 \
     -v "$PWD/tools/gate/blas:/t:ro" -v "$VENV:/venv:ro" -- /venv/bin/python -u /t/gemm.py check
 ```
 

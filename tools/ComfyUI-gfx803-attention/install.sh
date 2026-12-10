@@ -17,7 +17,7 @@ mkdir -p "${NODE_DEST}"
 
 # The host usually has no ROCm of its own; the base image's hipcc is the
 # compiler the ComfyUI image runs against anyway. GFX803_IMAGE overrides it.
-IMAGE="${GFX803_IMAGE:-rocm-gfx803:rocm10.2-r5}"
+IMAGE="${GFX803_IMAGE:-rocm-gfx803:rocm10.2}"
 # A library links the HIP runtime of the ROCm it was compiled with by soname
 # (libamdhip64.so.6 on ROCm 6, .so.7 on ROCm 10) and does not load against
 # another, so a library newer than its source is rebuilt anyway when it was

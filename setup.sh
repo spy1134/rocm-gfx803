@@ -16,7 +16,8 @@ set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGS="$DIR/setup-logs"
-BASE=rocm-gfx803:rocm6.4.4
+BASE=rocm-gfx803:rocm10.2
+TOOLCHAIN=rocm-gfx803:rocm10.2-toolchain
 COMFY=rocm-gfx803-comfyui:latest
 OLLAMA=rocm-gfx803-ollama:latest
 
@@ -128,9 +129,9 @@ fi
 have() { docker image inspect "$1" >/dev/null 2>&1; }
 echo
 echo "${B}Already built${N}"
-images=("$BASE" "$COMFY" "$OLLAMA")
-labels=("the base" "image making and training" "language models")
-for i in 0 1 2; do
+images=("$BASE" "$TOOLCHAIN" "$COMFY" "$OLLAMA")
+labels=("the base" "the compiler stage (for language models)" "image making and training" "language models")
+for i in 0 1 2 3; do
   if have "${images[$i]}"; then ok "${labels[$i]} (${images[$i]})"; else echo "  -     ${labels[$i]} (not yet)"; fi
 done
 
@@ -158,8 +159,14 @@ if [ "$MODE" = ask ]; then
     *) echo "Nothing chosen; run ./setup.sh again when ready."; exit 0 ;;
   esac
 fi
-TARGETS=(base)
-case "$MODE" in all) TARGETS+=(comfyui ollama) ;; comfyui) TARGETS+=(comfyui) ;; ollama) TARGETS+=(ollama) ;; esac
+# The Ollama image compiles llama.cpp with the base's patched compiler, which is
+# the Dockerfile's toolchain stage under its own tag. Building it first costs
+# nothing extra: the base build that follows reuses every cached stage.
+case "$MODE" in
+  all)     TARGETS=(toolchain base comfyui ollama) ;;
+  comfyui) TARGETS=(base comfyui) ;;
+  ollama)  TARGETS=(toolchain base ollama) ;;
+esac
 
 if ! have "$BASE" && [ "$YES" = 0 ]; then
   echo
@@ -172,14 +179,15 @@ fi
 # ---------------------------------------------------------------- build
 mkdir -p "$LOGS"
 build() {
-  local tag=$1 file=$2 label=$3 log="$LOGS/$4.log" start=$SECONDS
+  local tag=$1 file=$2 label=$3 log="$LOGS/$4.log" start=$SECONDS target=()
+  [ -n "${5:-}" ] && target=(--target "$5")
   echo
   echo "${B}Building $label${N}  (log: ${log#$DIR/})"
   # Plain progress, filtered to one line per build step, keeps the output
   # readable; the full log has everything if something goes wrong. Success is
   # docker build's own exit status: the filter finds nothing to show when every
   # step comes from the cache.
-  docker build --progress=plain --build-context tools="$DIR/tools" -t "$tag" -f "$DIR/$file" "$DIR" 2>&1 | tee "$log" \
+  docker build --progress=plain --build-context tools="$DIR/tools" "${target[@]}" -t "$tag" -f "$DIR/$file" "$DIR" 2>&1 | tee "$log" \
     | { grep --line-buffered -E '^#[0-9]+ \[[^]]+\] ' | sed -u -E 's/^#[0-9]+ /  /' | cut -c1-100; true; }
   if [ "${PIPESTATUS[0]}" -eq 0 ]; then
     echo "  ${G}done${N} in $(( (SECONDS - start) / 60 )) min"
@@ -192,6 +200,7 @@ build() {
 }
 for t in "${TARGETS[@]}"; do
   case "$t" in
+    toolchain) build "$TOOLCHAIN" Dockerfile    "the compiler stage"                toolchain toolchain || exit 1 ;;
     base)    build "$BASE"   Dockerfile         "the base (GPU libraries, PyTorch)" base || exit 1 ;;
     comfyui) build "$COMFY"  Dockerfile-ComfyUI "image making and training"         comfyui || exit 1 ;;
     ollama)  build "$OLLAMA" Dockerfile-Ollama  "language models (Ollama)"          ollama || exit 1 ;;

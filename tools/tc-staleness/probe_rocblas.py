@@ -11,7 +11,7 @@ torch.linalg.solve uses) reaches Tensile through trtri + gemm inside librocblas.
 run the stock Tensile fp32 kernels; each gemm shape is repeated because a Tensile fault shows as "first call
 right, later calls wrong".
 
-Usage (inside rocm-gfx803:rocm6.4.4 with --device flags):
+Usage (inside rocm-gfx803:rocm10.2 with --device flags):
   python3 -u probe_rocblas.py [--max-n 64] [--ops regex] [--reps 6]
 Controls: NOFREE=1 turns hipFree into a no-op, which passes every case on the unpatched runtime;
 CLR_GFX8_TC_INVALIDATE=0 switches the libamdhip64 fix off in the patched one, and the run then stops at case 225

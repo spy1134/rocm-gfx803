@@ -3,8 +3,8 @@
 # for gfx803 and the gfx803 patch set in patches/ollama/. At runtime it loads
 # the base's gfx803 rocBLAS, HIP runtime and HSA runtime.
 # Build the base and its toolchain stage first, from the repository root:
-#   docker build -t rocm-gfx803:rocm10.2-r5 -f Dockerfile .
-#   docker build -t rocm-gfx803:rocm10.2-r5-toolchain --target toolchain -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2 -f Dockerfile .
+#   docker build -t rocm-gfx803:rocm10.2-toolchain --target toolchain -f Dockerfile .
 #   docker build --build-arg JOBS=8 -t rocm-gfx803-ollama:latest -f Dockerfile-Ollama .
 #
 # The image also carries llama.cpp's own tools from the same build in
@@ -14,12 +14,12 @@
 # Ollama run the shipped binaries. llama-perplexity there parses special
 # tokens in its input, so a chat-format text keeps its turn markers as the
 # control tokens a chat sends.
-ARG BASE_IMAGE=rocm-gfx803:rocm10.2-r5
+ARG BASE_IMAGE=rocm-gfx803:rocm10.2
 # The HIP backend is compiled with the base's patched compiler: ROCm 10.2's
 # stock LLVM generates wrong or spilling gfx8 code for several of llama.cpp's
 # kernels (patches/llvm/). Its RUNPATH points at /opt/rocm/lib, so at runtime
 # it picks up the base's gfx803 builds.
-ARG BUILDER_IMAGE=rocm-gfx803:rocm10.2-r5-toolchain
+ARG BUILDER_IMAGE=rocm-gfx803:rocm10.2-toolchain
 
 FROM ${BUILDER_IMAGE} AS ollama-builder
 
