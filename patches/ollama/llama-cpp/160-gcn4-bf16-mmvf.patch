@@ -1,0 +1,369 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): on gfx803, a BF16
+x F32 mat-vec kernel for one or two src1 columns that reads 16 bytes per lane
+and gives a row as many lanes as its length needs. It replaces mul_mat_vec_f
+for BF16 weights at those batch sizes. gfx803-specific: the host selects it
+only for GCN4. GGML_CUDA_GCN4_BF16_MMVF=0 turns it off.
+
+WHY
+---
+Qwen4-35B-A3B (qwen4exp) mixes four hyper-connection streams before and after
+every attention and FFN block. Each mix runs two BF16 mat-vecs:
+hc_*_down_inject (260 rows x 8192) and hc_*_up (8192 rows x 256), 161 calls
+per generated token. A kernel trace of one-token decodes on an RX 590 put them
+at 7.4 ms of a 52.5 ms traced token: 47 us per hc_up call and 44 us per
+down_inject call, for 4.2 MB and 4.3 MB of weights, about 90 GB/s of the
+card's 256 GB/s.
+
+mul_mat_vec_f gives each output row a block of 128 threads that loads one int
+(two BF16 weights) per thread and step. For hc_up a row is 256 weights, so the
+kernel is 8192 blocks of 128 threads of which each thread loads once: the card
+spends the call starting blocks. For down_inject a row is 8192 weights, so
+each of 260 blocks walks 32 dependent load steps, and 260 blocks cannot hide
+the memory latency of a step on 36 compute units. The cost is the layout, not
+the BF16 type: the same shapes in F32 run the same way.
+
+WHAT
+----
+mul_mat_vec_bf16_gcn4: each lane loads a uint4 (8 BF16 weights) and two float4
+of src1 per step; LPR lanes share a row, with LPR the smallest power of two
+that covers the row in one step up to 64 lanes for K <= 512 (K = 256: 32
+lanes, 8 rows per 256-thread block), 128 or 256 lanes with two rows per group
+up to K = 4096, and the whole 1024-thread block on two rows (four for two
+columns) above that. Partial sums reduce with __shfl_xor inside a wave and
+through shared memory across waves. Rows past the end are clamped for the
+loads and not stored.
+
+The kernel takes an epilogue used by patch 162 (scale + silu, and the gated
+hc_pre stream mean); this patch calls it only with the plain store. For the
+hc_pre epilogue a block takes the hc stream rows of G/hc embedding positions
+(row = stream*n_embd + position), grouped stream-major so that a wave reads
+neighbouring rows: with the streams of one position in one wave the loads of a
+wave land n_embd rows apart and the 8192 x 256 call took 41.7 instead of 26.6
+us in a microbenchmark. It is used for BF16 weights, F32 src1, one or two
+columns, 2D tensors, K a multiple of 8, 16-byte aligned rows and data;
+anything else falls back to mul_mat_vec_f before a launch. Its sums add in a
+different order than mul_mat_vec_f's, so the results change in the last bits.
+
+MEASURED
+--------
+Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
+B9's patch set), first with the patched libggml-hip mounted into
+b9-ollama:b12973-r5, then in the image built by migration/p2/Dockerfile.p2
+(p2-ollama:b12973-r5: the same test-backend-ops result, KL-divergence lines
+and greedy texts). Qwen4-35B-A3B (OpenUncensored Q4_K_M, the base model's
+tensor shapes), llama-server with -fit, a 1536 MiB fit target, 16k context,
+f16 cache, no desktop; two rounds at a load average <= 4.
+
+- test-backend-ops MUL_MAT and DSV4_HC_* 5911/5911, with the kernel on and
+  with GGML_CUDA_GCN4_BF16_MMVF=0; the BF16 cases of
+  migration/p2/tbo-p2-cases.patch (Qwen4's hc shapes at one and two columns,
+  the whole mix/combine chain) included.
+- KL divergence against the CPU backend's logits (512-token chunks): -ub 1
+  0.013662 -> 0.013535 (same top token 96.57 -> 96.77%); -ub 2 with 162
+  0.013950 -> 0.013724.
+- Per call in a kernel trace of one-token decodes: hc_up 47.4 -> 23.5 us,
+  down_inject 44.3 -> 25.3 us; the hc mat-vecs of a token 7.38 -> 3.93 ms.
+- Generation, tok/s, unpatched -> patched (300-token answer; median of 6
+  chat answers; 64 tokens after a 2,976- and an 8,031-token prompt): 20.47
+  -> 22.05, 20.50 -> 22.11, 18.87 -> 20.22, 16.73 -> 17.76 (+6 .. +8%). The
+  2,976-token prompt reads at 280 tok/s either way (its BF16 products are
+  batched).
+- Qwen3.6 35B-A3B has no BF16 weights. Gemma 4 26B-A4B: perplexity digits
+  and all greedy texts unchanged.
+
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -699,6 +699,248 @@ static void mul_mat_vec_f_cuda(
+         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+ }
+ 
++
++// gfx803 BF16 x F32 mat-vec for one or two src1 columns. Each lane reads 16 bytes (8 weights) per step and a group of
++// LPR lanes shares a row, so a short row (K = 256: 32 lanes) or a long one (K = 8192: the whole 1024-thread block)
++// is read in one or two steps with every load in flight at once. The stock kernel gives each row a 128-thread block
++// that loads 4 bytes per thread and step: a K = 256 row is one tiny block, a K = 8192 row waits for 32 dependent
++// loads, and both reach ~90 GB/s of the card's 256 GB/s.
++static bool ggml_cuda_mmvf_gcn4_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_GCN4_BF16_MMVF");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++static __device__ __forceinline__ float mmvf_gcn4_bf16_lo(const uint32_t u) { return __uint_as_float(u << 16); }
++static __device__ __forceinline__ float mmvf_gcn4_bf16_hi(const uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
++
++template <int BS, int LPR, int R, int NC>
++static __global__ void __launch_bounds__(BS) mul_mat_vec_bf16_gcn4(
++        const uint32_t * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
++        const int ncols, const int nrows, const int stride_row, const int stride_col_y, const int stride_col_dst,
++        const ggml_cuda_mmvf_gcn4_epilogue epi) {
++    constexpr int G  = BS/LPR;
++    constexpr int NW = LPR > 64 ? LPR/64 : 1;
++    const int g = threadIdx.x / LPR;
++    const int l = threadIdx.x % LPR;
++
++    // the hc_pre epilogue needs the hc stream rows of one embedding position in one block: row = stream*n_embd + i0.
++    // Groups are stream-major so the lanes of a wave read neighbouring rows: with the streams of one position in a
++    // wave its loads land n_embd rows apart and the call takes 1.6x as long on an RX 590.
++    const int hc = epi.hc;
++    int row0;
++    if (epi.mode == GGML_CUDA_MMVF_GCN4_EPI_HC_PRE) {
++        row0 = (g / (G/hc))*epi.n_embd + min(int(blockIdx.x)*(G/hc) + g % (G/hc), epi.n_embd - 1);
++    } else {
++        row0 = (int(blockIdx.x)*G + g)*R;
++    }
++
++    float sum[R][NC];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int j = 0; j < NC; ++j) {
++            sum[r][j] = 0.0f;
++        }
++    }
++
++    const uint4 * xr[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        xr[r] = (const uint4 *) (x + int64_t(min(row0 + r, nrows - 1))*(stride_row/2));
++    }
++
++    for (int c8 = l; c8 < ncols/8; c8 += LPR) {
++        float4 ya[NC];
++        float4 yb[NC];
++#pragma unroll
++        for (int j = 0; j < NC; ++j) {
++            const float4 * y4 = (const float4 *) (y + int64_t(j)*stride_col_y);
++            ya[j] = y4[2*c8 + 0];
++            yb[j] = y4[2*c8 + 1];
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const uint4 u = xr[r][c8];
++#pragma unroll
++            for (int j = 0; j < NC; ++j) {
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_lo(u.x), ya[j].x, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_hi(u.x), ya[j].y, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_lo(u.y), ya[j].z, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_hi(u.y), ya[j].w, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_lo(u.z), yb[j].x, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_hi(u.z), yb[j].y, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_lo(u.w), yb[j].z, sum[r][j]);
++                sum[r][j] = fmaf(mmvf_gcn4_bf16_hi(u.w), yb[j].w, sum[r][j]);
++            }
++        }
++    }
++
++    constexpr int W = LPR < 64 ? LPR : 64;
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int j = 0; j < NC; ++j) {
++#pragma unroll
++            for (int o = W/2; o > 0; o >>= 1) {
++                sum[r][j] += __shfl_xor(sum[r][j], o, 64);
++            }
++        }
++    }
++
++    __shared__ float part[G][NW][R*NC];
++    if (l % 64 == 0) {
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int j = 0; j < NC; ++j) {
++                part[g][l/64][r*NC + j] = sum[r][j];
++            }
++        }
++    }
++    __syncthreads();
++
++    if (epi.mode == GGML_CUDA_MMVF_GCN4_EPI_HC_PRE) {
++        // the same expression and stream order as dsv4_hc_pre_f32<true>, on the same F32 gate values
++        const int t = threadIdx.x;
++        if (t >= (G/hc)*NC) {
++            return;
++        }
++        const int e_local = t / NC;
++        const int j       = t % NC;
++        const int i0      = int(blockIdx.x)*(G/hc) + e_local;
++        if (i0 >= epi.n_embd) {
++            return;
++        }
++        float acc = 0.0f;
++        for (int ih = 0; ih < hc; ++ih) {
++            float gate = 0.0f;
++#pragma unroll
++            for (int w = 0; w < NW; ++w) {
++                gate += part[ih*(G/hc) + e_local][w][j];
++            }
++            const float xv = epi.xn[i0 + int64_t(ih)*epi.sx1 + int64_t(j)*epi.sx2];
++            const float wv = 1.0f / (1.0f + expf(-gate));
++            acc += xv * wv;
++        }
++        epi.dst2[i0 + int64_t(j)*epi.s2] = epi.scale * acc;
++        return;
++    }
++
++    const int t = threadIdx.x;
++    if (t >= G*R*NC) {
++        return;
++    }
++    const int gg = t / (R*NC);
++    const int k  = t % (R*NC);
++    const int r  = k / NC;
++    const int j  = k % NC;
++    const int row = (int(blockIdx.x)*G + gg)*R + r;
++    if (row >= nrows) {
++        return;
++    }
++    float v = 0.0f;
++#pragma unroll
++    for (int w = 0; w < NW; ++w) {
++        v += part[gg][w][k];
++    }
++    if (epi.mode == GGML_CUDA_MMVF_GCN4_EPI_SCALE_SILU) {
++        // the expressions of scale_f32 and of the SILU unary op, on the same F32 values they would read back
++        const float vs = epi.scale * v + epi.bias;
++        dst[int64_t(j)*stride_col_dst + row] = vs;
++        if (row < epi.n_silu) {
++            epi.dst2[int64_t(j)*epi.s2 + row] = ggml_cuda_op_silu_single(vs);
++        }
++        return;
++    }
++    dst[int64_t(j)*stride_col_dst + row] = v;
++}
++
++template <int BS, int LPR, int R>
++static void mul_mat_vec_bf16_gcn4_launch(
++        const uint32_t * x, const float * y, float * dst, const int ncols, const int nrows, const int ncols_dst,
++        const int stride_row, const int stride_col_y, const int stride_col_dst, const ggml_cuda_mmvf_gcn4_epilogue & epi,
++        cudaStream_t stream) {
++    constexpr int G = BS/LPR;
++    const int nblocks = epi.mode == GGML_CUDA_MMVF_GCN4_EPI_HC_PRE ? (epi.n_embd + G/epi.hc - 1)/(G/epi.hc) :
++                                                                     (nrows + G*R - 1)/(G*R);
++    if (ncols_dst == 1) {
++        mul_mat_vec_bf16_gcn4<BS, LPR, R, 1><<<nblocks, BS, 0, stream>>>(
++            x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, epi);
++    } else {
++        mul_mat_vec_bf16_gcn4<BS, LPR, R, 2><<<nblocks, BS, 0, stream>>>(
++            x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, epi);
++    }
++}
++
++bool ggml_cuda_mul_mat_vec_bf16_gcn4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        ggml_tensor * dst, const ggml_cuda_mmvf_gcn4_epilogue & epi) {
++    if (!ggml_cuda_mmvf_gcn4_enabled() || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_GCN4) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src1->ne[0] != src0->ne[0]) {
++        return false;
++    }
++    const int64_t ncols     = src0->ne[0];
++    const int64_t nrows     = src0->ne[1];
++    const int64_t ncols_dst = src1->ne[1];
++    // 16-byte loads of weights and src1
++    if (ncols_dst < 1 || ncols_dst > 2 || ncols % 8 != 0 || src0->nb[0] != 2 || src0->nb[1] % 16 != 0 ||
++            src1->nb[0] != 4 || (ncols_dst > 1 && src1->nb[1] % 16 != 0) ||
++            (uintptr_t) src0->data % 16 != 0 || (uintptr_t) src1->data % 16 != 0 ||
++            dst->nb[0] != 4 || dst->ne[0] != nrows || dst->ne[1] != ncols_dst || nrows > INT_MAX/2 || ncols > INT_MAX/2) {
++        return false;
++    }
++
++    const int stride_row     = src0->nb[1] / 2;
++    const int stride_col_y   = src1->nb[1] / 4;
++    const int stride_col_dst = dst->nb[1] / 4;
++    const uint32_t * x = (const uint32_t *) src0->data;
++    const float    * y = (const float    *) src1->data;
++    float          * d = (float          *) dst->data;
++    cudaStream_t stream = ctx.stream();
++
++    // measured on an RX 590 with Qwen4's shapes (8192 x 256, 260 x 8192) and 512/128/64 x 2048
++    if (ncols <= 512) {
++        if (epi.mode == GGML_CUDA_MMVF_GCN4_EPI_HC_PRE && (epi.hc <= 0 || 8 % epi.hc != 0 || ncols != 256)) {
++            return false;
++        }
++        int lpr = 8;
++        while (lpr < 64 && lpr*8 < ncols) {
++            lpr *= 2;
++        }
++        switch (lpr) {
++            case  8: mul_mat_vec_bf16_gcn4_launch<256,  8, 1>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream); break;
++            case 16: mul_mat_vec_bf16_gcn4_launch<256, 16, 1>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream); break;
++            case 32: mul_mat_vec_bf16_gcn4_launch<256, 32, 1>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream); break;
++            default: mul_mat_vec_bf16_gcn4_launch<256, 64, 1>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream); break;
++        }
++        return true;
++    }
++    if (epi.mode == GGML_CUDA_MMVF_GCN4_EPI_HC_PRE) {
++        return false;
++    }
++    if (ncols <= 4096) {
++        if (ncols <= 1024) {
++            mul_mat_vec_bf16_gcn4_launch<256, 128, 2>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream);
++        } else {
++            mul_mat_vec_bf16_gcn4_launch<256, 256, 2>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream);
++        }
++        return true;
++    }
++    if (ncols_dst == 1) {
++        mul_mat_vec_bf16_gcn4_launch<1024, 1024, 2>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream);
++    } else {
++        mul_mat_vec_bf16_gcn4_launch<1024, 1024, 4>(x, y, d, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, epi, stream);
++    }
++    return true;
++}
++
+ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+     const ggml_cuda_mm_fusion_args_host * fusion) {
+     // a BF16 src1 only for BF16 and FP8 weights
+@@ -811,6 +1053,9 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+                     ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+                 break;
+             }
++            if (!ids && !fusion && ggml_cuda_mul_mat_vec_bf16_gcn4(ctx, src0, src1, dst, ggml_cuda_mmvf_gcn4_epilogue{})) {
++                break;
++            }
+             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
+--- a/ggml/src/ggml-cuda/mmvf.cuh
++++ b/ggml/src/ggml-cuda/mmvf.cuh
+@@ -12,3 +12,30 @@ void ggml_cuda_op_mul_mat_vec_f(
+     const int64_t src1_padded_row_size, cudaStream_t stream);
+ 
+ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);
++
++// gfx803 BF16 mat-vec epilogues: PLAIN stores the product; SCALE_SILU stores scale*x + bias (the SCALE node's output)
++// and silu of its first n_silu rows into dst2; HC_PRE takes the rows as the hc gate of dsv4_hc_pre and stores the
++// gated stream mean into dst2
++enum ggml_cuda_mmvf_gcn4_epi_mode {
++    GGML_CUDA_MMVF_GCN4_EPI_PLAIN      = 0,
++    GGML_CUDA_MMVF_GCN4_EPI_SCALE_SILU = 1,
++    GGML_CUDA_MMVF_GCN4_EPI_HC_PRE     = 2,
++};
++
++struct ggml_cuda_mmvf_gcn4_epilogue {
++    int           mode   = GGML_CUDA_MMVF_GCN4_EPI_PLAIN;
++    float         scale  = 1.0f;
++    float         bias   = 0.0f;
++    float       * dst2   = nullptr;
++    int           n_silu = 0;
++    int           s2     = 0;
++    const float * xn     = nullptr;
++    int           n_embd = 0;
++    int           hc     = 1;
++    int           sx1    = 0;
++    int           sx2    = 0;
++};
++
++// false when the shape or the device is not one it handles; then nothing was launched
++bool ggml_cuda_mul_mat_vec_bf16_gcn4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        ggml_tensor * dst, const ggml_cuda_mmvf_gcn4_epilogue & epi);

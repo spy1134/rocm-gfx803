@@ -1,0 +1,79 @@
+# patch	tree	file (relative to the llama.cpp tree)	exact string (grep -F)	expected count
+090	cpu	tools/server/server-context.cpp	fit_params_target is indexed by the model's device list	1
+112	cpu	src/llama-graph.cpp	struct build_experts_ctx {	1
+112	cpu	src/models/qwen35moe.cpp	moe_overlap	1
+139	cpu	ggml/src/ggml-backend.cpp	host_read_events[GGML_SCHED_MAX_BACKENDS]	1
+140	cpu	common/arg.cpp	LLAMA_ARG_MOE_CACHE_LIST	1
+140	cpu	src/llama-moe-cache.cpp	a cached expert's weight and input scales are read from the slot	1
+146	cpu	src/models/gemma4.cpp	moe_overlap = cur_mlp;	1
+151	cpu	ggml/src/ggml-backend.cpp	getenv("GGML_SCHED_EARLY_HOST_INPUTS")	1
+151	cpu	ggml/src/ggml-backend.cpp	an unused source can come before a used one	1
+154	cpu	ggml/src/ggml-backend.cpp	getenv("GGML_SCHED_PREFETCH_SLOTS")	1
+155	cpu	ggml/src/ggml-backend.cpp	getenv("GGML_SCHED_FILTERED_SLOTS")	1
+155	cpu	src/llama-moe-cache.h	bool dry_run = false	1
+tbo-m1-cases	cpu	tests/test-backend-ops.cpp	gcn4_fattn_extra_eval	2
+tbo-m1-cases	cpu	tests/test-backend-ops.cpp	B3_SKIP_IDS_MMVQ	1
+tbo-m1-cases	cpu	tests/test-backend-ops.cpp	TBO_MASKED_ROWS	2
+tbo-p100w-cases	cpu	tests/test-backend-ops.cpp	gcn4_p100_widths	2
+perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.prompt, true, true);	2
+101	hip	ggml/src/ggml-cuda/fattn-tile.cuh	static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd_gcn4(	1
+101	hip	ggml/src/ggml-cuda/fattn-tile.cuh	#elif defined(GCN4)	1
+102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	static __global__ void flash_attn_gcn4_decode_q8_0(	1
+102	hip	ggml/src/ggml-cuda/fattn.cu	if (!ggml_cuda_flash_attn_ext_gcn4_decode(ctx, dst)) {	1
+102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2	1
+102	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	dst->src[5] || ggml_flash_attn_ext_has_bias(dst)	1
+128	hip	ggml/src/ggml-cuda/fattn-tile.cuh	ggml_cuda_fattn_tile_gcn4_ncols2_1_max_ncols(DKQ) < 32	1
+128	hip	ggml/src/ggml-cuda/fattn-tile.cuh	ggml_cuda_fattn_tile_get_nthreads<ncols2>(DKQ, DV, ncols1*ncols2)	1
+129	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	static __global__ void flash_attn_gcn4_prompt(	1
+129	hip	ggml/src/ggml-cuda/fattn.cu	if (!ggml_cuda_flash_attn_ext_gcn4_prompt(ctx, dst)) {	1
+129	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	if (dst->src[5] || ggml_flash_attn_ext_has_bias(dst)) {	1
+130	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	static __global__ void flash_attn_gcn4_prompt_qreg(	1
+130	hip	ggml/src/ggml-cuda/fattn-common.cuh	const bool split_kv = split_kv_for_tail ||	1
+131	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	static __global__ void flash_attn_gcn4_prompt_qreg16(	1
+133	hip	ggml/src/ggml-cuda/common.cuh	static __device__ __forceinline__ int ggml_cuda_butterfly_xor(int x, int offset) {	1
+133	hip	ggml/src/ggml-cuda/common.cuh	x = fmaxf(x, ggml_cuda_butterfly_xor<width>(x, offset));	1
+133	hip	ggml/src/ggml-cuda/fattn-tile.cuh	flash_attn_tile_reduce_sum<warp_size, DKQ, ncols1*ncols2>	1
+133	hip	ggml/src/ggml-cuda/quantize.cu	ggml_cuda_butterfly_xor<vals_per_scale/4>(amax, offset)	1
+133	hip	ggml/src/ggml-cuda/quantize.cu	sum_q = warp_reduce_sum_impl<int, vals_per_sum/4>(sum_q);	1
+133	hip	ggml/src/ggml-cuda/topk-moe.cu	ggml_cuda_butterfly_xor<warp_size>(max_expert, mask)	2
+136	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	const int tile_z   = lin % gqa + gqa*(lin/(gqa*gridDim.x));	2
+144	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<512>	1
+145	hip	ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh	static void ggml_cuda_flash_attn_ext_gcn4_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {	1
+145	hip	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext_gcn4_gemm_applies(device, dst)	1
+145	hip	ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh	dst->src[5] || ggml_flash_attn_ext_has_bias(dst)	1
+153	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	min_rows = tile_heads == 1 ? 3 : tile_heads == 2 ? 12 : 8;	1
+100	hip	ggml/src/ggml-cuda/mmq.cuh	ggml_cuda_mmq_get_config_gcn4	2
+100	hip	ggml/src/ggml-cuda/mmq-config-gcn4.cuh	ggml_cuda_mmq_get_config_gcn4	1
+103	hip	ggml/src/ggml-cuda/mmvq.cu	mmvq_gcn4_two_rows	2
+104	hip	ggml/src/ggml-cuda/common.cuh	sext(%3), sext(%3) src0_sel:BYTE_0 src1_sel:BYTE_1	4
+104	hip	ggml/src/ggml-cuda/mmq-vec-dot.cuh	vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMQ, true>	1
+105	hip	ggml/src/ggml-cuda/vecdotq.cuh	meta = *(const int4 * __restrict__)bq5_K	1
+106	hip	ggml/src/ggml-cuda/convert.cu	ggml_get_to_fp32_ld_cuda	1
+106	hip	ggml/src/ggml-cuda/ggml-cuda.cu	#define GCN4_CUBLAS_MIN_BATCH 128	1
+107	hip	ggml/src/ggml-cuda/concat.cu	concat_dim0_src1_transposed	2
+111	hip	ggml/src/ggml-cuda/mmvq.cu	cache.type == src1->type	2
+111	hip	ggml/src/ggml-cuda/ggml-cuda.cu	mmvq_src1_commit_pending	1
+113	hip	ggml/src/ggml-cuda/fusion.cu	static int ggml_cuda_try_fuse_mm_reshape_add(	1
+115	hip	ggml/src/ggml-cuda/ssm-conv.cu	ssm_conv_step_silu_f32	3
+115	hip	ggml/src/ggml-cuda/fusion.cu	bool ggml_cuda_try_conv_step(	1
+116	hip	ggml/src/ggml-cuda/norm.cu	moe_tail_rms_norm_mul_q8_1_f32	5
+116	hip	ggml/src/ggml-cuda/fusion.cu	struct ggml_cuda_moe_tail_match {	1
+117	hip	ggml/src/ggml-cuda/gated_delta_net.cu	gated_delta_net_col_cuda	2
+118	hip	ggml/src/ggml-cuda/mmq.cu	ggml_cuda_mmid_f32(	1
+118	hip	ggml/src/ggml-cuda/mmid-f32.cuh	static bool ggml_cuda_mmid_f32(	1
+119	hip	ggml/src/ggml-cuda/moe-weighted-reduction.cu	moe_weighted_reduction_f32_x4	3
+122	hip	ggml/src/ggml-cuda/mmvq.cu	static __global__ void mul_mat_vec_q_group(	1
+122	hip	ggml/src/ggml-cuda/fusion.cu	static void ggml_cuda_group_shared_input_products(	1
+127	hip	ggml/src/ggml-cuda/ggml-cuda.cu	gcn4_dst_pad	3
+132	hip	ggml/src/ggml-cuda/ggml-cuda.cu	cc == GGML_CUDA_CC_GCN4 && !prefer_f32_output	1
+135	hip	ggml/src/ggml-cuda/mmvf.cu	#pragma unroll 8	1
+137	hip	ggml/src/ggml-cuda/ggml-cuda.cu	ne11_gemm	8
+141	hip	ggml/src/ggml-cuda/mmvq.cu	this expert runs on another device	2
+148	hip	ggml/src/ggml-cuda/mmid-f32.cuh	mmid_f32_wq<GGML_TYPE_Q5_0, VPT>	1
+148	hip	ggml/src/ggml-cuda/mmid-f32.cuh	mmid_f32_wq<GGML_TYPE_Q8_0, VPT>	1
+156	hip	ggml/src/ggml-cuda/mmvq-gcn4.cuh	static __device__ __forceinline__ void gcn4_vec_dot_pairs(	1
+156	hip	ggml/src/ggml-cuda/mmvq.cu	getenv("GGML_CUDA_GCN4_MMVQ_PAIRS")	1
+157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_DECODE_2TOK")	1
+157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	launch_fattn<D, ncols1, ncols2, char, char>	1
+158	cpu	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
+158	hip	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
