@@ -1,221 +1,205 @@
-# rocm-gfx803: ROCm 6.4.4 for AMD Polaris (gfx803)
+# rocm-gfx803: ROCm 10.2 for AMD Polaris (gfx803)
 
-Run Stable Diffusion, LoRA training and local language models on Radeon RX 470,
-480, 570, 580 and 590 cards, with results you can trust.
+Run local language models, Stable Diffusion and LoRA training on Radeon RX 460-590 and R9 Fury/Nano cards, fast and
+with results you can trust.
 
-AMD dropped these cards (gfx803, "Polaris") from ROCm after version 6.0. The
-software still builds for them, but much of it returns wrong numbers or runs far
-below what the hardware can do. This project rebuilds a ROCm 6.4.4 stack for
-Polaris with those problems fixed, and packages ready-to-run tools on top of it.
-Every fix is checked against a CPU reference, because the usual failure on this
-hardware is a program that finishes and returns wrong results.
+AMD dropped these cards (gfx803, "Polaris") from ROCm in version 6.0. Stock ROCm 10.2 does not even see the card,
+and the parts that can be made to run often return wrong numbers or run far below what the hardware can do. This
+project rebuilds the parts of ROCm 10.2, PyTorch 2.15 and llama.cpp/Ollama that are wrong or slow on gfx8, and
+checks every fix against a CPU reference, because the usual failure on this hardware is a program that finishes and
+returns wrong results. Everything ships as Docker images built from this repository.
 
-## What you get
+## What runs
 
-- **ComfyUI** for Stable Diffusion 1.5 and SDXL image generation, with an
-  optional gfx803 attention node that makes it faster.
-- **LoRA training** for SD 1.5 and SDXL with sd-scripts, in 8 GB of VRAM.
-- **Ollama** for local language models: dense and mixture-of-experts (MoE)
-  models, long prompts, and image input, with the MoE experts in system RAM
-  when the model does not fit on the card.
-- **The base image** (`rocm-gfx803:rocm6.4.4`): PyTorch 2.8, MIGraphX and ONNX
-  Runtime for gfx803, for your own projects.
+| Workload | Image | Start with | Headline (RX 590 8 GB, no desktop on the card) |
+| --- | --- | --- | --- |
+| Local language models through Ollama, including mixture-of-experts (MoE) models whose experts stay in system RAM | `rocm-gfx803-ollama:latest` | `./start-ollama.sh` | Gemma 4 26B-A4B (64k context) 32.5 tok/s, reads a 2,000-token prompt at 461 tok/s; Qwen3.6 35B-A3B 35.4 tok/s, 604 tok/s |
+| Qwen 4 35B-A3B through llama-server (Ollama cannot load it yet), with vision and its MTP drafter | `rocm-gfx803-ollama:latest` | `./start-qwen4.sh` | 31.5 tok/s, 2,000-token prompt at 364 tok/s (401 without the drafter) |
+| ComfyUI: Stable Diffusion 1.5 and SDXL, with a gfx803 attention node | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh` | SD 1.5 UNet step 342 ms (512 px, CFG); SDXL 1024 px about 2.9 s per step |
+| LoRA training for SD 1.5 (sd-scripts, `gfx803-train`) in 8 GB | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh bash` | 2.5-2.6 s per step (fp16, batch 1, gradient accumulation 4) |
+| Your own PyTorch 2.15 code on gfx803 | `rocm-gfx803:rocm10.2` | `container-args.sh` | rocBLAS, MIOpen, rocSOLVER, rocSPARSE and PyTorch rebuilt for gfx803 |
 
-## Requirements
+The full tables with the configuration of every row are in
+[`docs/migration/results/m2.md`](docs/migration/results/m2.md) (language models) and
+[`docs/migration/BASELINE.md`](docs/migration/BASELINE.md) (image generation, training, the earlier stack).
 
-- A gfx803 card: RX 470, 480, 570, 580 or 590. The smaller RX 460, 550 and 560
-  and the R9 Fury/Nano generation share the instruction set but are untested.
-  8 GB of VRAM is recommended; training needs it.
-- Linux with Docker and the buildx plugin, and your user in the `docker` group
-  (`sudo usermod -aG docker $USER`, then log in again).
-- About 100 GB of free disk space during the build. The finished images take
-  about 31 GB.
+## Qwen 4 35B-A3B: built to run fast here
+
+Qwen 4 35B-A3B has 256 experts, sparse attention with an indexer, and an n-gram table beside its weights. On an 8 GB
+card most of it lives in system RAM. Stock llama.cpp runs it, but slowly; this stack generates about 1.7x faster and
+reads prompts about 12x faster than stock llama.cpp on HIP, with the same accuracy against the CPU.
+
+| Build | Settings | Generation (tok/s) | Prompt read (tok/s) | KL divergence vs CPU |
+| --- | --- | --- | --- | --- |
+| Stock llama.cpp b12997, HIP, on this stack's ROCm libraries | 8k context, f16 KV cache, default batch, no drafter, `-fitt 1536` | 18.3 | 32.8 (2,595 tokens) | 0.0132 |
+| Stock llama.cpp b12997, Vulkan (RADV), `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` | same, `-fitt 2048` | 20.2 | 171 (2,595 tokens) | 0.0132 |
+| This stack, the llama.cpp port alone | same as the first row | 20.6 | 280 (2,595 tokens) | 0.0125 |
+| This stack, `start-qwen4.sh DRAFT=0` | 32k context, q8_0 KV cache, `-b/-ub 2048`, expert list, patches 156-162 | 27.1 | 401 (2k), 403 (8k) | 0.0143 (q8_0 cache, `-ub 1`) |
+| This stack, `start-qwen4.sh` (default) | same + MTP drafter, one token per step | 31.5 | 364 (2k), 365 (8k) | |
+
+All rows: Qwen4-35B-A3B-Uncensored-Q4_K_M (from OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF, the file
+`start-qwen4.sh` defaults to), greedy, weights and n-gram table read into RAM at start (`-lm none -lzm off`; left
+memory-mapped, generation falls to 4-7 tok/s), headless. The first three rows were measured in one session
+([`b9.md`](docs/migration/results/b9.md)), the last two on the shipped image
+([`m2.md`](docs/migration/results/m2.md)). Where the difference comes from:
+
+- **Prompts:** the Q4_K matrix kernels. Stock llama.cpp picks a Q4_K tile that spills registers on gfx803, and ROCm
+  10.2's compiler stopped forming the 24-bit multiply-add these kernels use for byte products; patch 100 and the
+  compiler patch 0010 fix both. Batches of 2,048 tokens copy each expert to the card once per batch (+40%).
+- **Generation:** the q8_0 KV cache runs a gfx803 decode attention kernel (+19% at 8k tokens deep), the most-used
+  experts stay on the card (+9.5% with 3.6 GB of them), and three Qwen 4 kernels (BF16 mat-vec, shared-expert work
+  overlapped with the CPU, fused hyper-connections: patches 160-162) add 19-23%.
+- **Drafting:** the MTP head has the card verify two tokens at once; patches 156-158 make that cheap on hardware
+  without integer dot products, and 159 keeps the expert list working for those two-token batches.
+
+[`docs/FINDINGS.md`](docs/FINDINGS.md) explains each cause;
+[`docs/OPTIMIZATION_TARGETS.md`](docs/OPTIMIZATION_TARGETS.md) lists what could still get faster.
+
+## Compared with upstream and with the earlier stack
+
+Stock ROCm 10.2 does not enumerate a gfx803 card at all. The "upstream" column runs upstream Ollama 0.40.19 with
+llama.cpp b12734, without this repository's llama.cpp patches, on gfx803-rebuilt ROCm libraries
+([`b1.md`](docs/migration/results/b1.md)). The earlier stack is this repository's ROCm 6.4.4 images
+([`BASELINE.md`](docs/migration/BASELINE.md)). All through Ollama's server, headless, q8_0 KV cache, mean of the
+greedy short-answer set.
+
+| Model and measurement | Upstream llama.cpp | Earlier stack (ROCm 6.4.4) | This stack (ROCm 10.2) |
+| --- | --- | --- | --- |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k: generation | 20.0 tok/s | 31.3 tok/s | **32.5 tok/s** |
+| same, 2,000-token prompt read | 24.7 tok/s | 451 tok/s | **461 tok/s** |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k: generation | 24.4 tok/s | 36.2 tok/s | **35.4 tok/s** |
+| same, 2,000-token prompt read | 30.0 tok/s | 597 tok/s | **604 tok/s** |
+| Qwen3.5-9B-Heretic-Q4_K_M (dense), 32k: generation | | 31.4 tok/s | **32.7 tok/s** |
+| same, with its MTP head as drafter (llama-server) | | 31.9 tok/s | **43.3 tok/s** |
+| Qwen 4 35B-A3B | does not load in Ollama 0.40.19 | does not run | **31.5 tok/s** (`start-qwen4.sh`) |
+
+| Image generation and training | Earlier stack (ROCm 6.4.4) | This stack (ROCm 10.2) |
+| --- | --- | --- |
+| SD 1.5 UNet step, 512 px, CFG batch 2, gfx803 attention node | 343 ms | 342 ms |
+| SDXL 1024 px, 20 euler steps (Pony Diffusion V6 XL, fp16) | 2.8 s per step | 2.86-2.94 s per step (measured with other work on the host) |
+| SD 1.5 LoRA training step (fp16, warm MIOpen database) | 2.60 s | 2.50-2.60 s |
+| SDXL fp16 UNet error against a float32 CPU UNet | 1x | 0.97-0.98x |
+
+Generation is mostly limited by memory bandwidth, so the move to 10.2 kept it level or better; the 10.2 compiler and
+runtime needed their own fixes to get there (SDMA copies, paged host memory, the compiler patches 0006-0010). The
+whole parity table is in [`docs/migration/README.md`](docs/migration/README.md).
 
 ## Quick start
 
 ```
 git clone https://github.com/spy1134/rocm-gfx803.git
 cd rocm-gfx803
-./setup.sh                        # check the system and build the images
+./setup.sh                        # check the machine and build the images
+./start-ollama.sh                 # Ollama at http://127.0.0.1:11434
+./start-ollama.sh run qwen3:8b    # chat with a small model in the terminal
 ./start-comfyui.sh                # ComfyUI at http://localhost:8188
-./start-ollama.sh run qwen3:8b    # chat with a local language model
+./start-qwen4.sh                  # Qwen 4 at http://127.0.0.1:8092/v1 (model files: see --help)
 ```
 
-`setup.sh` reports anything that is missing, asks which components to build,
-and can be interrupted and resumed. The first build takes several hours, because
-the main libraries are compiled for gfx803; later rebuilds reuse that work.
-[`docs/STACK.md`](docs/STACK.md) covers each component in detail: building,
-running, training, models that fit in 8 GB, and troubleshooting.
+`setup.sh` reports anything missing, asks which parts to build, and can be stopped and resumed. It builds the
+compiler stage, the base, ComfyUI and Ollama in that order. The first build compiles LLVM, the math libraries and
+PyTorch for gfx803 and takes many hours; later rebuilds reuse that work. Each start script explains its options in
+its header (`./start-qwen4.sh --help`). [`docs/STACK.md`](docs/STACK.md) covers building, running, fitting models
+into 8 GB and troubleshooting.
 
-## What to expect
+## Requirements
 
-Measured on an RX 590 8 GB with the current images.
+- **A gfx803 card:** RX 460, 470, 480, 540, 550, 560, 570, 580, 590 or R9 Fury/Nano. Everything here is measured on
+  an RX 590 8 GB; the others share the instruction set and are untested. 8 GB of VRAM is needed for training and for
+  the larger models.
+- **Linux with Docker** and the buildx plugin, and your user in the `docker` group. Tested on kernel 6.18 LTS;
+  kernels 6.12 and 6.13 have been reported to crash with these cards.
+- **System RAM for MoE models:** their routed experts live in system RAM, so a 26-35B MoE model at Q4_K_M needs most
+  of its file size free in RAM (16-34 GB). The measurements here come from a 64 GB host.
+- **Disk:** about 100 GB free during the first build. The finished images share their layers: the base is about
+  27 GB, ComfyUI adds about 4.4 GB and Ollama about 0.3 GB.
 
-| Task | Time or speed |
+## What to expect, and limits
+
+- **8 GB is the whole budget.** A desktop on the same card takes VRAM too. The start scripts read how much is in use
+  at start and leave a margin beyond it (768 MiB for Ollama, 1,024 MiB for Qwen 4). With 950 MiB held the way a
+  desktop holds it, every shipped model still fits; the tightest is Qwen 4 with its drafter (351 MiB free at peak).
+  Start the servers with your usual programs already open.
+- **A desktop on the same card** slows the MoE models a little (Gemma 4 32.5 -> 30.5 tok/s with 950 MiB held), and
+  very long single GPU jobs can starve the compositor; run long benchmarks or stress tests with no desktop session on
+  the card.
+- **Gemma 4's drafter ships off.** Headless it makes short answers 8-11% faster, but with a desktop running it costs
+  2-8% after long prompts, because its VRAM comes out of the expert list.
+- **Not in the 10.2 images:** MIGraphX and ONNX Runtime (use the `rocm-6.4.4` branch), and HIP image/texture objects
+  (ROCm 10.2's image library no longer supports gfx8).
+- **Rare 1-2 s pauses** can happen when the host compacts memory under pressure and the driver briefly evicts the GPU
+  queues; the images make them rare (the earlier stack had them too). The cause and the host settings that reduce
+  them are in [`docs/FINDINGS.md`](docs/FINDINGS.md).
+- **Mining-edition cards** often ship with memory clocked above its rating, which causes faults and freezes that look
+  like software bugs. Check the memory clock first ([`docs/STACK.md`](docs/STACK.md)).
+- **Keep the driver's compute-wave save and restore on** (`amdgpu.cwsr_enable`, default 1). With it off, a
+  device-side assert resets the whole GPU instead of ending one program.
+- **If you write your own HIP code:** an atomic on fine-grained host memory whose result the kernel does not use
+  stores its operand instead of updating the value (`atomicAdd()` of 5 to 1 leaves 5). Use the returned value, or
+  keep such counters in device memory.
+
+## How correctness is checked
+
+Every fix is held against a CPU reference, never against "it runs":
+
+- **llama.cpp:** the full `test-backend-ops` suite against the CPU (22,431 of 22,431 cases on the shipped
+  llama.cpp, plus gfx803-specific attention, skipped-expert and masked-row cases), and KL divergence of whole models
+  against the CPU backend (Qwen3.6 35B 0.0052, Qwen3.5 9B 0.0038, Qwen 4 0.0125-0.0143).
+- **PyTorch:** OpInfo sweeps against the CPU in fp32 and fp16, plus checks of the operators whose kernels count lanes
+  per warp.
+- **Math libraries and the runtime:** library-level checks of rocBLAS, rocSOLVER, MIOpen and the HIP runtime
+  (`tools/gate/`), stale-cache probes (`tools/tc-staleness/`), and a sweep of every Tensile assembly GEMM that uses a
+  work-group mapping above 1.
+- **Images:** the SDXL UNet in fp16 against a float32 CPU UNet, block by block (`tools/sdxl-check/`).
+
+[`docs/FINDINGS.md`](docs/FINDINGS.md) gives each bug's symptom, cause, fix and how to reproduce the check.
+
+## Where to dig
+
+| Document | What it holds |
 | --- | --- |
-| SD 1.5 image, 512 px, 20 steps (ComfyUI, fp32) | 10.5 s |
-| SDXL, 1024 px (fp16) | about 2.7 s per step |
-| SD 1.5 LoRA training, 4 images at 512 px (fp16) | 2.5 s per step |
-| Qwen3 8B, 13,300-token prompt, then generation (Ollama) | 66 s, then 25 tokens/s |
-| Qwen2.5-Coder 7B, 13,300-token prompt, then generation | 56 s, then 29 tokens/s |
-| Qwen3.5 9B, 13,500-token prompt, then generation | 55 s, then 31 tokens/s |
-| Qwen3.6 35B-A3B (MoE, experts in system RAM), 13,500-token prompt, then generation | 26 s, then 25 tokens/s |
-| Qwen3.6 35B-A3B chat generation with its most-used experts in VRAM (Ollama, 32k context) | 36 tokens/s |
-| A 1080p image as a prompt (Qwen3.5 9B / Qwen3.6 35B-A3B) | 13.4 s / 9.4 s |
-
-Against the same software without this project's fixes:
-
-| Workload | Before | Now | Speedup |
-| --- | --- | --- | --- |
-| SD 1.5 image, 20 steps at 512 px (ComfyUI, fp32) | 35 s | 10.5 s | 3.3x |
-| SD 1.5 LoRA training step (fp16 now, fp32 before) | 12.1 s | 2.5 s | 4.8x |
-| Prompt processing, 512 tokens (Qwen3 8B, Q4_K_M) | 14 tokens/s | 223 tokens/s | 16x |
-| A coding agent's first request (12,000-token prompt) | 18 min | 71 s | 15x |
-| A 1080p image as a prompt (Qwen3.6 35B-A3B) | 51.7 s | 9.4 s | 5.5x |
-| Text generation (Qwen3 8B, short context) | 27 tokens/s | 30.5 tokens/s | 1.1x |
-
-For images and training, "before" is an early setup that already computed
-correct results; the original stack was faster in places, but its results were
-wrong. Text generation is limited mainly by memory bandwidth, so it had the
-least room to improve. [`docs/OPTIMIZATION_TARGETS.md`](docs/OPTIMIZATION_TARGETS.md)
-has the measurements behind each change and what could still get faster.
-
-### Where the speed comes from
-
-- **Matrix multiply.** A correct replacement for rocBLAS's fp32 GEMM, with
-  register-tiled and pipelined kernels, reaches 3.9-5 TFLOPS on large matrices.
-  fp16 GEMMs that rocBLAS runs slowly, or would sum in fp16, run on the same
-  kernels with fp32 sums.
-- **Convolution.** A new Winograd kernel replaces MIOpen's, which corrupts
-  memory on gfx803, and runs about 2x faster than the GEMM path for most SD 1.5
-  convolutions.
-- **Attention.** Fused attention kernels for ComfyUI, training and llama.cpp
-  compute from registers in fp32, without the large score matrices.
-- **Language models.** Prompts use fp32 GEMMs instead of emulated int8 dot
-  products; MoE models copy their experts to the card in the background while
-  it computes, and keep their most-used experts in VRAM for generation;
-  generation kernels were rewritten to avoid register spills.
-
-## What this fixes
-
-Without this project's changes, on these cards:
-
-- SD 1.5 LoRA training learned from wrong attention gradients (loss 3-4 instead
-  of 0.1-0.2).
-- MIOpen's binary Winograd convolutions corrupted memory and hung the GPU under
-  sustained load, sometimes taking the machine down with it.
-- MIOpen's BatchNorm training returned wrong statistics and gradients whenever
-  a feature map's height times width was not a multiple of 4.
-- PyTorch's `layer_norm`, `index_put`, `topk`, embedding backward, `nonzero`,
-  boolean-mask indexing, `unique` and large sorts returned wrong results, failed
-  to launch, or hung the GPU. The cause in several cases is one warp-size
-  mismatch on 64-lane hardware.
-- rocBLAS, rocSOLVER and `torch.linalg` returned wrong numbers at random: the
-  card keeps cache lines that buffer loads fetched (in the vector L1 and the
-  scalar cache) valid from one kernel launch to the next, so a kernel could
-  read the old contents of a recycled buffer. rocSOLVER and
-  rocSPARSE also shipped without any gfx803 code, so their kernels never ran.
-- PyTorch's binary ops on an fp16 and an fp32 tensor (`torch.maximum`, `mse_loss`,
-  `gelu_backward` and others) crashed whenever the element count was not a
-  multiple of 16384, and a failed device `assert()` faulted instead of reporting:
-  AMD's compiler reads some of a function's implicit arguments from address 0
-  on gfx8 when the function is not inlined.
-- fp16 `torch.sort` and `torch.mode` and rocSPARSE's `csrsort` returned
-  unsorted or mixed-up results: on gfx8 AMD's compiler drops the clamp of a
-  saturating add or subtract with a constant, which rocPRIM's merge sorts rely
-  on, and places dynamic shared memory less aligned than CUDA code assumes.
-- Ollama read prompts about ten times slower than the card allows, generated
-  text below its memory bandwidth, could fill VRAM until the desktop stalled,
-  and ran fp16-weight matmuls (vision encoders) with about 1% error. The
-  background copy of MoE experts that speeds up its prompts gave wrong
-  prompt results for MoE models that read a view of an expert weight, such
-  as Gemma 4. Gemma 4's head-512 attention layers ran on a kernel that spills
-  registers on gfx803, so its generation halved by 20k tokens of context and
-  long prompts ran at a third of the speed of short ones.
-
-All of these are fixed or mitigated. [`docs/FINDINGS.md`](docs/FINDINGS.md)
-gives each problem's symptom, cause, fix and how to reproduce the check.
-
-## Validation
-
-- Fixes are compared against float64 CPU results operation by operation, and
-  for whole models (the SD 1.5 UNet, Ollama's language models).
-- Training was stress-tested for 45 minutes at full load, a run that previously
-  crashed in five attempts out of five.
-- `tools/imgvalidate.sh <image>` checks a built image on the card in about 15
-  minutes, including a control run that must reproduce a known bug with its fix
-  switched off.
-- All measurements are from one RX 590. Other Polaris cards share the chip
-  design and should behave alike, but their clocks, memory and firmware differ,
-  and none has been tested.
-
-## Known issues
-
-- **Mining-edition cards** often ship with memory clocked above its rating,
-  which causes random faults and freezes that look like software bugs. Check
-  the memory clock first (see "Mining-tuned VRAM clocks" in
-  [`docs/STACK.md`](docs/STACK.md)).
-- **Linux kernels 6.12 and 6.13** have been reported to crash with these cards.
-- **Keep the driver's compute-wave save and restore on** (`amdgpu.cwsr_enable`,
-  default 1; check `/sys/module/amdgpu/parameters/cwsr_enable`). With it off, a
-  device-side assert does not just end the program that hit it: the driver
-  resets the GPU, which clears VRAM for every program using the card (see "A
-  device-side trap resets the GPU" in [`docs/FINDINGS.md`](docs/FINDINGS.md)).
-- **If you write your own HIP code:** an atomic on fine-grained host memory (a
-  plain `hipHostMalloc`, or `hipHostMallocCoherent`) whose result the kernel
-  does not use stores its operand instead of updating the value (`atomicAdd()`
-  of 5 to 1 leaves 5). Use the returned value, or keep such counters in device
-  memory.
-
-## Documentation
-
-- [`docs/STACK.md`](docs/STACK.md): building and running the images, ComfyUI,
-  LoRA training, Ollama and fitting models into 8 GB, every patch in the
-  images, and host-side caveats.
-- [`docs/FINDINGS.md`](docs/FINDINGS.md): what breaks on gfx803, why, and how
-  each fix was checked, with steps to reproduce.
-- [`docs/OPTIMIZATION_TARGETS.md`](docs/OPTIMIZATION_TARGETS.md): where the
-  time goes, what has been measured, and what could still get faster.
-- [`docs/KERNEL_BUGS.md`](docs/KERNEL_BUGS.md): the earlier kernel-level
-  investigations, and a method for finding more.
+| [`docs/STACK.md`](docs/STACK.md) | How the images are built and run: components and pins, every patch set, the compiler flags, the start scripts, fitting 8 GB, host caveats |
+| [`docs/FINDINGS.md`](docs/FINDINGS.md) | What breaks on gfx803, why, and how each fix was checked |
+| [`docs/OPTIMIZATION_TARGETS.md`](docs/OPTIMIZATION_TARGETS.md) | Where the time goes, what has been measured, what could still get faster |
+| [`docs/migration/`](docs/migration/README.md) | The move from ROCm 6.4.4 to 10.2, phase by phase, with every measurement |
+| [`docs/history/`](docs/history/README.md) | Investigations of the earlier stack, with the method used to find the GEMM bugs |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How changes are made and checked here |
 
 | Path | What it holds |
 | --- | --- |
-| `Dockerfile`, `Dockerfile-ComfyUI`, `Dockerfile-Ollama` | the base image (ROCm 6.4.4 with the gfx803 libraries, PyTorch and the SGEMM shim), ComfyUI with training, and Ollama |
-| `setup.sh`, `start-*.sh`, `container-args.sh` | the setup check and the launchers |
+| `Dockerfile`, `Dockerfile-ComfyUI`, `Dockerfile-Ollama` | the base (ROCm 10.2 with the gfx803 runtime, compiler, math libraries and PyTorch), ComfyUI with training, Ollama with llama.cpp |
+| `setup.sh`, `start-*.sh`, `container-args.sh` | the setup check, the builds and the launchers |
 | `patches/` | every source patch the images apply, each with a header that says why |
-| `runtime/`, `training/` | Python workarounds installed into the base image; the training tools in the ComfyUI image |
-| `tools/` | correctness suite, the ComfyUI attention node, host setup, hang capture and repro tools |
+| `runtime/`, `training/` | Python fixes installed into the base image; the training tools in the ComfyUI image |
+| `tools/` | correctness checks, benchmarks, the ComfyUI attention node, host setup and hang capture ([`tools/README.md`](tools/README.md)) |
 
-## Origin
+## The earlier stack
 
-This project started as a fork of
-[Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803), which built the
-original ROCm 6.4.4 setup and its first fixes and has since moved on to ROCm 10.
-It is now a standalone repository that maintains the ROCm 6.4.4 stack only; the
-git history keeps all of the original commits. Work on another ROCm version
-would go on its own branch.
+The ROCm 6.4.4 stack (PyTorch 2.8, MIGraphX and ONNX Runtime for gfx803) lives on the
+[`rocm-6.4.4` branch](https://github.com/spy1134/rocm-gfx803/tree/rocm-6.4.4).
 
-## Credit
+## Origin and credit
 
-- [Schaka](https://github.com/Schaka) built the original ROCm 6.4.4 setup this
-  project grew from: the base image with MIGraphX and ONNX Runtime for gfx803,
-  the first rocBLAS and MIOpen fixes and the first SGEMM shim, the correctness
-  suite, the vector-L1 staleness probes, the host setup notes and the
-  investigations in [`docs/KERNEL_BUGS.md`](docs/KERNEL_BUGS.md).
-- [robertrosenbusch/gfx803_rocm](https://github.com/robertrosenbusch/gfx803_rocm)
-  and [woodrex83/ROCm-For-RX580](https://github.com/woodrex83/ROCm-For-RX580)
-  showed that ROCm 6.x with libraries rebuilt for gfx803 works, and which
-  settings Polaris needs; gfx803_rocm is also the source of the torch 2.6
-  hardware validation and the kernel-version warning.
-- The root-cause analysis in [ROCm/clr#269](https://github.com/ROCm/clr/issues/269)
-  and the patched runtime in
-  [lucbruni-amd/TheRock](https://github.com/lucbruni-amd/TheRock/tree/lb/gfx803-polaris-support)
-  explain why ROCm 7 drops Polaris at the runtime level, which is why this
-  stack stays on 6.4.4.
-- Built on [ComfyUI](https://github.com/comfyanonymous/ComfyUI),
-  [sd-scripts](https://github.com/kohya-ss/sd-scripts),
-  [Ollama](https://github.com/ollama/ollama),
-  [llama.cpp](https://github.com/ggml-org/llama.cpp),
-  [PyTorch](https://github.com/pytorch/pytorch) and AMD's
-  [ROCm](https://github.com/ROCm) libraries.
+This project grew out of [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803). Schaka built the original ROCm
+6.4.4 setup for Polaris, found and fixed its first rocBLAS and MIOpen bugs, and wrote the first SGEMM shim, the
+correctness suite, the stale-cache probes, the host setup notes and the investigations archived in
+[`docs/history/`](docs/history/README.md), including the method that found the GEMM bugs. Much of this repository
+rests on that work. Thank you, Schaka.
+
+- [robertrosenbusch/gfx803_rocm](https://github.com/robertrosenbusch/gfx803_rocm) and
+  [woodrex83/ROCm-For-RX580](https://github.com/woodrex83/ROCm-For-RX580) showed that ROCm 6.x with libraries rebuilt
+  for gfx803 works and which settings Polaris needs; gfx803_rocm is also the source of the kernel-version warning.
+- The root-cause analysis in [ROCm/clr#269](https://github.com/ROCm/clr/issues/269) and the patched runtime in
+  [lucbruni-amd/TheRock](https://github.com/lucbruni-amd/TheRock/tree/lb/gfx803-polaris-support) explained why newer
+  ROCm drops Polaris at the runtime level.
+- Built on AMD's [ROCm](https://github.com/ROCm) and [TheRock](https://github.com/ROCm/TheRock),
+  [LLVM](https://github.com/llvm/llvm-project), [PyTorch](https://github.com/pytorch/pytorch),
+  [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://github.com/ollama/ollama),
+  [ComfyUI](https://github.com/comfyanonymous/ComfyUI) and [sd-scripts](https://github.com/kohya-ss/sd-scripts).
+
+## License
+
+This repository's own work is under the MIT license ([`LICENSE`](LICENSE)). The patches modify upstream projects,
+and the patched files stay under their upstream projects' licenses. Some files carry code written by Schaka for the
+original rocm-gfx803; that code is his and is not covered by this MIT grant until he agrees. [`NOTICE`](NOTICE)
+lists those files.
