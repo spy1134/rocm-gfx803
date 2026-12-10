@@ -1,11 +1,8 @@
 # B9 survey, group S (server + sched patches), b12734 -> b12973 (Ollama v0.40.21)
 
-Base for the port: 0305ad66d ("001 ollama compat" on b12973). Branch b9-sched in work/wt-sched.
-NOTE for the lead: branches `new`, b9-fa, b9-mm and b9-sched all pointed at c59de6da5 (the 28-commit
-cherry apply-test chain on b12973), not at b12973 + compat. b9-sched was reset to 0305ad66d; `new`
-was left alone (shared). Any "applies on new" check run against `new` as it stands tests the wrong base.
+Base for the port: 0305ad66d ("001 ollama compat" on b12973), branch b9-sched.
 
-Line numbers below are in the ported tree (wt-sched) unless marked "pristine".
+Line numbers below are in the ported tree unless marked "pristine".
 
 ## 090 mmproj-fit-target-device (llama-cpp-server)
 - Purpose: add the mmproj memory to the fit target of the device the projector runs on (index into the
@@ -127,35 +124,35 @@ Line numbers below are in the ported tree (wt-sched) unless marked "pristine".
   get_scales next to it). Resolved by keeping get_scales and adding dry_run.
 - Verdict RE-PORT (signature merge only). The INKLING2_LOOP bail-out of b12973's sched_copy_experts is
   kept before the ids read; the filtered path reads ids from the split's first node as before.
-- Card check: MMID tbo, KLD bit-identical to 154, 36-263 token prompt reads.
+- Checked on the card: MMID tbo, KLD bit-identical to 154, 36-263 token prompt reads ([b9.md](b9.md)).
 
 ## Extras
-- tbo-m1-cases.patch: applies to b12973 with offsets. Changes: (a) TBO_MASKED_ROWS now also masks rows
+- M1's measuring-only test-backend-ops cases (not published): apply to b12973 with offsets. Changes: (a) TBO_MASKED_ROWS now also masks rows
   of init_tensor_kq_mask_sparse (b12973 added sparse masks, n_kv_max > 0; the env would otherwise not
   reach those cases) via a shared helper; (b) the B3 skipped-id cases also run with a per-expert weight
   scale (scale_gran 1: Gemma 4's down experts carry one), since b12973's MUL_MAT_ID takes scales;
   (c) the head-512 odd-GQA exclusion comment no longer cites a b12734 line (b12973 still aborts there:
   fattn-tile.cuh:1290, pristine). test_flash_attn_ext / _mask_bcast / test_mul_mat_id constructors
   keep the argument order the cases use; backend_lacks_skipped_ids still gates the -1 cases.
-- tbo-p100w-cases.patch: applies with offsets, no change needed.
+- P100's measuring-only test cases (not published): apply with offsets, no change needed.
 - Perplexity edit: `common_tokenize(ctx, params.prompt, true);` still matches twice
   (tools/perplexity/perplexity.cpp:310 perplexity_v2, :473 perplexity); 4th argument is still
   parse_special (common/common.h:1214). 918fe468d only adds --chunks to kl_divergence, which reads
   tokens from the logits file and does not tokenize.
 - Ollama gpu-refresh-timeout.patch: applies; target discover/runner.go:316-364 unchanged (fixed 3 s
-  refresh deadline, "unable to refresh free memory, using old values"). Keep: the cause (ROCm library
-  start ~3 s on gfx803) is unchanged, it costs nothing on fast GPUs; its symptom was not reproduced at
-  B2, so it stays NOT YET RE-VERIFIED.
+  refresh deadline, "unable to refresh free memory, using old values"). Its stale-refresh condition was
+  not reproduced on Ollama 0.40.19 or later (B2), so the patch was dropped from the tree after this
+  phase.
 - Ollama tool-parameters-empty-schema.patch: does not apply (api/types.go: a5864fcb3 replaced the plain
   struct marshal with MarshalJSON via marshalWithExtra, to keep unmodeled schema keys). The bug looks
   still present by reading: that MarshalJSON writes Type "" and Properties null for a missing
   "parameters", and nothing in openai/ or server/ fills them in. Not in the b12734 images. Re-port =
-  set the defaults inside the new MarshalJSON; not done here (outside group S).
+  set the defaults inside the new MarshalJSON; done outside this group, as
+  `patches/ollama/ollama/tool-parameters-empty-schema.patch`.
 - Ollama llm/llama_server.go (0.40.21): passes no MoE-cache or fit flags; llama-server inherits the
   whole environment (SetupLlamaServerCommandEnv copies os.Environ, extraEnvs override). So
   LLAMA_ARG_MOE_CACHE_LIST, LLAMA_ARG_MOE_CACHE_CPU_SHARE and GGML_SCHED_PREFETCH_SLOTS reach the
-  server untouched; only LLAMA_ARG_FIT_TARGET is touched (mmproj pad, see 090). No conflict. Note:
-  start-ollama.sh still exports LLAMA_ARG_MOE_HOT (the b11232 name): B8 must switch it to
+  server untouched; only LLAMA_ARG_FIT_TARGET is touched (mmproj pad, see 090). No conflict. start-ollama.sh exported LLAMA_ARG_MOE_HOT (the b11232 name) at this point; B8 switched it to
   LLAMA_ARG_MOE_CACHE_LIST + LLAMA_ARG_MOE_CACHE_CPU_SHARE=1.
 
 ## For group M (MMID kernels)

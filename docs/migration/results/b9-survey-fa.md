@@ -1,9 +1,7 @@
 # B9 survey, group F (flash attention + DPP butterfly): b12734 -> b12973
 
-Base: b12973 (59b716523) + 001 (0305ad66d). Branch b9-fa in work/wt-fa is built from 0305ad66d with only this
-group's patches, in numeric order. (`new` = c59de6da5 already carries the dry run's clean picks of every group,
-including 101/102/129-131/136/144/145/153, so it cannot serve as the base for these files.)
-Line numbers below are b12973 pristine (work/pristine) unless marked wt-fa.
+Base: b12973 (59b716523) + 001 (0305ad66d). Branch b9-fa is built from 0305ad66d with only this group's patches,
+in numeric order. Line numbers below are b12973 pristine unless marked b9-fa.
 
 ## Verdicts
 
@@ -56,8 +54,7 @@ qwen4exp.cpp build_attn_qsa (src/models/qwen4exp.cpp:957-1015): QSA layers call
 kq_scale, il)`. `sel` (build_qsa_sel, :870-953) is an f16 mask over the whole cache, n_kv x n_tokens, ne[2] == 1,
 ne[3] = streams, 0 on the selected cells and -inf elsewhere; n_kv_max = n_sel = kpool*min(n_pool, top_k/kpool) +
 kpool - 1 (:804; ~2k with the model's top_k 2048). Head size 256, 16 query / 2 K/V heads (GQA 8). So: no kv_rows,
-no bias, no sinks. The brief's premise that Qwen4 uses kv_rows is not what b12973's graph does; its sparsity is a
-mask plus the n_kv_max hint. (Its dense attention layers go through build_attn, where kv_rows exists only if the
+no bias, no sinks. Qwen4 does not use kv_rows in b12973's graph; its sparsity is a mask plus the n_kv_max hint. (Its dense attention layers go through build_attn, where kv_rows exists only if the
 backend accepts FLASH_ATTN_KV_ROWS, which gfx803 does not.) With a quantized cache the q/k/v are rotated by
 llama_mul_mat_hadamard before FA (:968-975), which FA does not see.
 
@@ -219,7 +216,7 @@ Decode at head 128/256 with a q8_0 cache: 102 vs the sparse tile has the same qu
 - aa631e031 / 2a335259c (bias API, indexed bias): see above.
 
 ## Compile
-b9-dev:r5, flags per the brief, gfx803, ninja -j4 nice 15: fattn.cu, quantize.cu, topk-moe.cu, norm.cu, softmax.cu,
+In the B9 development container on the r5 toolchain, gfx803 flags (spill-area-revert, -fno-slp-vectorize): fattn.cu, quantize.cu, topk-moe.cu, norm.cu, softmax.cu,
 fattn-vec f16-f16 and q8_0-q8_0, fattn-tile f16-f16 all 12 head-size instances (40 64 72 80 96 112 128 192/128
 256 320/256 512 576/512): EXIT 0. Warnings: softmax.cu 12 link-time "loop not unrolled" = identical in a pristine
 b12973 compile of the same file (upstream's). No warnings in any touched file. Not built: the rest of ggml-hip

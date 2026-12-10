@@ -1,20 +1,16 @@
 # Phase OV result: chat-length MoE prompts past the 6.4.4 stack (patch 155)
 
-## Status
+## Result
 
 2026-12-07: patch 155 is correct and measured on the ROCm 10.2 R5 base, with libraries mounted into
-`b8pr5-ollama:b12734-r5` and in the image `ov-ollama:b12734-r5` (`e010ba3d4aa3`, `migration/ov/Dockerfile.ov`). Prompts of 32 to
+`b8pr5-ollama:b12734-r5` and in the image `ov-ollama:b12734-r5` (`e010ba3d4aa3`). Prompts of 32 to
 263 tokens read 6-24% faster on Qwen3.6 35B-A3B and Gemma 4 26B-A4B (experts in host memory, fixed MoE list cache);
 everything else is unchanged and bit-identical. The unpatched R5 image reads these prompts at the 6.4.4 stack's
 speed, so the gain is over both stacks. The image reads them at the mounted libraries' speed, and 155 adds no peak
 VRAM at any ubatch measured (section "VRAM").
 
-`$OV` = `$REPO/workspace/scratch/rocm10/ov/` (`src/` = development tree, branch
-`ovdev` on B8p's `ee711e374`; `check/` = correctness, `out/` = speed, `STATUS.md` = log).
-
-`$P1` = `$REPO/workspace/scratch/rocm10/p1/` (the image's second speed pass and the VRAM
-runs: `run1.sh` through `migration/ov/ab.sh` with its `CNAME`, `SRVARGS` and `PEAKLOG` settings; `vr.py` reads the
-buffer sizes from the server logs).
+Built from a development tree on B8p's `ee711e374`. The driver scripts, the copy-issue probe and raw logs are not
+published; buffer sizes in "VRAM" are read from the server logs.
 
 ## Where a chat-length prompt's time goes
 
@@ -33,9 +29,9 @@ callback reads the router's ids and copies only the selected experts, on the com
 
 Two facts set what can overlap:
 
-- The images set `ROC_CPU_WAIT_FOR_SIGNAL=1` (the sdma0 ring timeout, `docs/FINDINGS.md`). With it, CLR waits on the
+- The images set `ROC_CPU_WAIT_FOR_SIGNAL=1` (the sdma0 ring timeout, [FINDINGS.md](../../FINDINGS.md)). With it, CLR waits on the
   host for each SDMA copy before it submits the next (`rocvirtual.cpp`, `HwQueueTracker::WaitingSignal`: any engine
-  other than compute always waits for its previous operation). `$OV/probe/issue.hip`: a 600 KiB `hipMemcpyAsync`
+  other than compute always waits for its previous operation). A probe: a 600 KiB `hipMemcpyAsync`
   returns after 49.5 us, the time of the copy itself. A batch of copies holds the issuing thread until the last one
   has started.
 - The runtime also waits at every engine change. In expert order, SDMA uploads and the blit kernels of the bank copies
@@ -51,10 +47,10 @@ Two facts set what can overlap:
 | (b2) Same, the next tensor's copy issued right after the current split is launched | Adopted: -10..13% at 36-113 tokens. The up copy overlaps the gate MUL_MAT_ID, the down copy the up one. |
 | Threshold for whole vs filtered with (b2) | Crossover measured at ~7 selections per expert (35B) and ~10 (Gemma); threshold set to 8 x n_expert. |
 
-Not pursued (estimated larger, numerics change, see "Owed"): run the misses of a 2-100 token batch on the CPU with the
+Not pursued (estimated larger, numerics change, see "Open"): run the misses of a 2-100 token batch on the CPU with the
 cached experts on the card, as the one-token path does.
 
-## Correctness (`$OV/check/summary.txt`)
+## Correctness
 
 - test-backend-ops MUL_MAT_ID 1077/1077 (image libraries and patched libraries).
 - KL divergence vs the CPU backend, every statistic line bit-identical patched vs unpatched: Gemma default batch
@@ -63,7 +59,7 @@ cached experts on the card, as the one-token path does.
   launches there) and 463 on the compute stream.
 - Greedy texts: 6 x 256 tokens and 12 chat prompts x 3 rounds x 2 passes per model, all identical.
 
-## Speed (`$OV/out/fin-*`, `$OV/out/bench/fin-*`; 2 passes alternating, load <= 4, headless)
+## Speed (2 passes alternating, load <= 4, headless)
 
 Prompt time, ms, llama-server `prompt_ms`, median of 3 rounds, mean of the two passes, unpatched -> 155:
 
@@ -84,14 +80,14 @@ and 37.0 -> 36.9 and 37.0 tok/s; Gemma 31.9 -> 31.9.
 
 Below 32 tokens the experts run on the CPU (op offload starts at 32), so the patch does not touch them.
 
-The image `ov-ollama:b12734-r5` (`e010ba3d4aa3`, `migration/ov/imgcheck.sh`): KL divergence statistics
+The image `ov-ollama:b12734-r5` (`e010ba3d4aa3`): KL divergence statistics
 bit-identical to the mounted libraries in all four runs, MUL_MAT_ID 1077/1077, chat texts identical. Prompt times
 equal the mounted libraries: Gemma 4 within 0.5% (one pass); Qwen3.6 35B, three runs of the image and three of the
-mounted libraries alternating (`$P1/out/sp-q-*`, load <= 4), mean of the per-run medians
+mounted libraries alternating (load <= 4), mean of the per-run medians
 within -0.5..+0.2% at 36-263 tokens (57 tokens +1.4%, inside both sides' run-to-run spread of 20 ms); e.g. 263
 tokens 1,346 against 1,351 ms, 41 tokens 732 against 730 ms.
 
-### VRAM (`$P1/out/vr-*`, `$P1/vr.py`; fit target 787 MiB, headless, one chat round per run)
+### VRAM (fit target 787 MiB, headless, one chat round per run)
 
 | Run | MoE cache MiB | ROCm0 compute buffer MiB | VRAM after load | Peak VRAM |
 | --- | --- | --- | --- | --- |
@@ -104,19 +100,21 @@ With the default ubatch nothing changes. Below the threshold the slots are new V
 cache gives up the room (-12% / -19%); the peak falls (-351 / -158 MiB) because cache and compute buffer together
 come out 349 / 164 MiB below the unpatched sum (the fit plans more for this case than gets allocated; not traced
 further). The prompts still read faster than unpatched with the smaller cache (one round; 35B 41 tokens 817 -> 720
-ms, 263 tokens 3,483 -> 3,082 ms; Gemma 4 42 tokens 785 -> 738 ms, 263 tokens 3,518 -> 3,208 ms). For B8's
-margins: 155 adds no peak VRAM in any configuration measured; the unpatched peaks sit 120-180 MiB above the fit's
-target (7,405 MiB), which the planned +256 MiB headroom (768 MiB for MoE tags) covers as before.
+ms, 263 tokens 3,483 -> 3,082 ms; Gemma 4 42 tokens 785 -> 738 ms, 263 tokens 3,518 -> 3,208 ms). For the
+packaged margins: 155 adds no peak VRAM in any configuration measured; the unpatched peaks sit 120-180 MiB above the fit's
+target (7,405 MiB), which the +256 MiB headroom (768 MiB for MoE tags) covers as before.
 
-## Owed
+## Open
 
 - Hybrid path for 2-100 token batches (cached experts on the card, misses on the CPU, no expert PCIe copies at all;
-  estimated -25..30% at 16-48 tokens). Blockers: the cache's slot and CPU maps are built only for one-token batches;
+  estimated -25..30% at 16-48 tokens). Blockers: the cache's slot and CPU maps are built only for batches of up to
+  four tokens (one token here; patch 159 extended them to 2-4, [m2.md](m2.md));
   MUL_MAT_ID with -1 ids at 5+ tokens goes to MMQ, whose ids helper leaves rows unwritten (B3); the CPU half would be
   offloaded at >= 32 tokens unless pinned. Results would not be bit-identical to B8p.
 - CLR: under `ROC_CPU_WAIT_FOR_SIGNAL=1` a copy waits on the host even for a previous copy on the same SDMA engine,
-  which the engine orders by itself. Skipping that wait would let a layer's copies queue ahead (needs its own check
-  against the sdma0 timeout that made the setting necessary).
-- VRAM at a desktop session (measured headless only; the fit target follows the desktop's VRAM, so the same
-  relation is expected).
-- Generation with the smaller MoE cache that a ubatch below the threshold leaves (not a shipped configuration).
+  which the engine orders by itself. Skipping that wait would let a layer's copies queue ahead; it would need its own
+  check against the sdma0 timeout that made the setting necessary.
+- VRAM with a desktop was measured here headless only (the fit target follows the desktop's VRAM, so the same
+  relation is expected); M2's desktop stand-in run covers the packaged configuration ([m2.md](m2.md)).
+- Generation with the smaller MoE cache that a ubatch below the threshold leaves is not measured (not a packaged
+  configuration).

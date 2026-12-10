@@ -1,23 +1,23 @@
 # Phase B8p result: MoE expert prefetch slots on b12734 (patch 154)
 
-## Status
+## Result
 
 2026-12-05: patch 154 is correct on both bases and measured. On the 6.4.4 base it brings the prompt reads to the old
-stack's level (below). On the 10.2 base the gain is small (35B +9%) or absent (Gemma) because ROCR 10.2 has no SDMA
-engine for gfx8 (section "Why the copies do not overlap on 10.2"); the fix belongs in ROCR (owed, toolchain batch).
+stack's level (below). On the 10.2 r4 base the gain is small (35B +9%) or absent (Gemma) because ROCR 10.2 has no
+SDMA engine for gfx8 (section "Why the copies do not overlap on 10.2"). The fix is a ROCR patch,
+`patches/rocr/rocr-gfx8-sdma-blit-10.2.patch` ([sdma.md](sdma.md)); with it the 10.2 base reads prompts at the 6.4.4
+level.
 
-`$B8` = `$REPO/workspace/scratch/rocm10/b8p/` (`src/` = development tree, branch
-`b8pdev` on B7's `8bd70ae08`; `out/` = 6.4.4-base image card steps, `out-r4/` = 10.2 r4 image; `STATUS.md` = log).
+Built from a development tree on B7's `8bd70ae08`. The driver scripts and raw logs are not published.
 
 ## Why
 
 b12734 copies the experts of host-resident MoE layers for prompt batches in the copy callback, on the compute stream,
-after a device synchronize and a read-back of the router's ids: every byte is exposed. The shipped b11232 stack hid
-these copies with patches 108, 126 and 143. The B8p prompt profile (`migration/b8p/prof-prompt.sh`,
-`workspace/scratch/rocm10/prompt/out`, first round) shows the size of it on the shipped image, 2k / 8k prompts,
-tok/s:
+after a device synchronize and a read-back of the router's ids: every byte is exposed. The 6.4.4 (b11232) stack hid
+these copies with patches 108, 126 and 143. A prompt profile (first round) shows the size of it on the 6.4.4 image,
+2k / 8k prompts, tok/s:
 
-| Model | shipped, prefetch 3 slots | shipped, 2 slots | shipped, prefetch off | B7 (b12734) |
+| Model | 6.4.4, prefetch 3 slots | 6.4.4, 2 slots | 6.4.4, prefetch off | B7 (b12734) |
 | --- | --- | --- | --- | --- |
 | Gemma 4 26B-A4B | 438.5 / 400.3 | 396.4 / 407.7 | 337.6 / 316.4 | 342.9 / 355.5 |
 | Qwen3.6 35B-A3B | 609.2 / 564.6 | 576.5 / 537.9 | 454.3 / 432.1 | 482.4 / 448.6 |
@@ -41,8 +41,7 @@ the b11232 patches it carries:
 
 ## Correctness (card)
 
-Image b8p-ollama:b12734 (fa660cba6c90), `migration/b8p/check.sh`, log `$B8/out/summary.txt`, KLD files
-`$B8/out/kld-*-b8p-*.txt`. 0 steps failed, no prefetch-disabled warnings.
+Image b8p-ollama:b12734 (fa660cba6c90). 0 steps failed, no prefetch-disabled warnings.
 
 | Check | prefetch 3 slots | 2 slots | off | B7 |
 | --- | --- | --- | --- | --- |
@@ -57,11 +56,11 @@ MiB (off) to 2828 (2 slots) and 2556 MiB (3 slots) on Gemma, 4721 / 4301 / 4091 
 
 ## Speed (card)
 
-`migration/b8p/speed.sh`: llama-server end to end through bench3 with the B6/B7 gate's arguments (Ollama 0.40.19's
+llama-server end to end through [`llmbench.py`](../../../tools/llm-bench/llmbench.py) with the B6/B7 gate's arguments (Ollama 0.40.19's
 for the tags: Gemma 4 64k context, -b/-ub 1024; Qwen3.6 35B 32k, -b/-ub 2048; q8_0 cache; list cache with all
-misses on the CPU; fit margin of start-ollama.sh + 256 MiB), the image's own binaries, no desktop session, load
+misses on the CPU; fit margin of start-ollama.sh + 256 MiB), the image's own binaries, no desktop, load
 <= 1.6 at every step end. 6.4.4 base: image b8p-ollama:b12734 fa660cba6c90, two rounds; 10.2 r4 base:
-b8pr4-ollama:b12734-r4 e2db1401b856, one round. Files `$B8/out/bench/sp-*.json`, `$B8/out-r4/bench/sp-*.json`.
+b8pr4-ollama:b12734-r4 e2db1401b856, one round.
 "gen" = mean generation tok/s of the six greedy prompts (26-58 token prompts, up to 256 tokens), per round; p2k /
 p8k = prompt read tok/s of the 2,013 / 8,012-token (Gemma) and 2,052 / 8,141-token (35B) prompts, mean of all runs.
 
@@ -80,7 +79,7 @@ p8k = prompt read tok/s of the 2,013 / 8,012-token (Gemma) and 2,052 / 8,141-tok
 | 10.2 r4 base | Qwen3.6 35B-A3B | 2 slots | 492.8 | 483.5 | 36.13 | 7,602 |
 | 10.2 r4 base | Qwen3.6 35B-A3B | 3 slots | 492.8 | 484.0 | 36.10 | 7,602 |
 
-Old shipped stack (BASELINE.md, through Ollama): p2k Gemma 450.6, 35B 596.9; gen 31.3 / 36.2.
+6.4.4 stack ([BASELINE.md](../BASELINE.md), through Ollama): p2k Gemma 450.6, 35B 596.9; gen 31.3 / 36.2.
 
 - 6.4.4 base: three slots read 2k prompts 20% (Gemma) and 23% (35B) faster than prefetch off, 8k prompts 18% / 24%:
   Gemma at 101% of the old stack, the 35B at 98%. Two slots give 1-7% less than three.
@@ -102,10 +101,10 @@ HSA_ENABLE_SDMA=1 the call returns no blit and ROCR falls back to its blit kerne
 device-to-host copy runs as shader waves on a compute queue. Such a copy competes with the computation for the CUs
 instead of running beside it on the DMA engine.
 
-Evidence (scratch `workspace/scratch/rocm10/b8p10/`; tools `migration/b8p/bwprobe.hip`, `probe.sh`, `trace3.sh`,
-`pseg3.py`):
+Evidence (copy probe [`bwprobe.hip`](../../../tools/copy-overlap/bwprobe.hip); the queue-type, trace and
+segmentation scripts are not published):
 
-- KFD queue types of the probe process (`probe.sh` with QTYPES=1): 6.4.4 image one SDMA queue + three compute
+- KFD queue types of the probe process: 6.4.4 image one SDMA queue + three compute
   queues; 10.2 image four compute queues, no SDMA queue.
 - `bwprobe` (pinned host buffer, 1 GiB, two non-blocking streams), GiB/s and overlap of a 1 GiB copy (3.5 MiB pieces)
   with a 400 ms kernel on the other stream:
@@ -120,7 +119,7 @@ Evidence (scratch `workspace/scratch/rocm10/b8p10/`; tools `migration/b8p/bwprob
   On 10.2 the copy issued on the second stream finishes only after the kernel on the first (0.487 s for 0.400 +
   0.108 s alone): the blit kernel's waves wait for CU slots. The D2H figure is also the 8 GB/s read-back seen on 10.2
   before.
-- Gemma 4 2,000-token prompt (`trace3.sh`, rocprofv3, second request; H2D bytes from the legacy rocprof trace of the
+- Gemma 4 2,000-token prompt (rocprofv3, second request; H2D bytes from the legacy rocprof trace of the
   6.4.4 image, the same copy plan on both):
 
   | Image | prefetch | p2k tok/s | compute-queue kernels s | H2D bytes | H2D time s | GiB/s | H2D exposed s | engine |
@@ -141,7 +140,7 @@ Evidence (scratch `workspace/scratch/rocm10/b8p10/`; tools `migration/b8p/bwprob
   it is paid in CU time. Not traced further.
 
 Fix: a ROCR 10.2 patch that gives gfx7/8 an SDMA blit again (32-bit ring index that wraps, 32-bit write pointer and
-doorbell writes, `count = size` in the copy and fill packets, no HDP flush packets, as 6.4.4's `BlitSdmaV2V3`), in
-the next toolchain batch. Running new SDMA queue code on the card is a risky step (ROCR marks gfx8 user SDMA queues
-unstable; 6.4.4 runs them with HSA_ENABLE_SDMA=1 in every image): headless only, `bwprobe` first, then
-`trace3.sh` and the speed set.
+doorbell writes, `count = size` in the copy and fill packets, no HDP flush packets, as 6.4.4's `BlitSdmaV2V3`):
+`patches/rocr/rocr-gfx8-sdma-blit-10.2.patch`, measured in [sdma.md](sdma.md). ROCR marks gfx8 user SDMA queues
+unstable; 6.4.4 ran them with HSA_ENABLE_SDMA=1 in every image, and the patch was first run headless with `bwprobe`
+before any model.

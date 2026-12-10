@@ -1,7 +1,7 @@
 # Group M survey: MMQ / dp4a / MMVQ / cuBLAS / MoE fusions, b12734 -> b12973 (Ollama v0.40.21)
 
-Base: 0305ad66d (= b12973 + Ollama's 001 compat patch). Branch b9-mm in work/wt-mm, one commit per patch.
-Old patches: rocm-gfx803-llama-b12973/patches/ollama/llama-cpp/ (b12734 versions, read only).
+Base: 0305ad66d (= b12973 + Ollama's 001 compat patch). Branch b9-mm, one commit per patch.
+Old patches: the b12734 versions.
 Line numbers are b12973 with every group-M patch applied (file:line in ggml/src/ggml-cuda/) unless marked.
 Nothing ran on a GPU. "Compiled" = built for gfx803 with the r5 toolchain in b9-dev:r5; everything about runtime
 behaviour is reasoned from source.
@@ -12,7 +12,7 @@ Each old patch alone on pristine 0305ad66d (`git apply --reject`, rejected / tot
 100 0/4, 103 3/6, 104 0/23, 105 0/5, 106 4/7, 107 0/2, 111 2/5, 113 2/2 (target moved to fusion.cu),
 114 5/12, 115 7/9, 116 6/7, 117 1/2, 118 0/3, 119 0/2, 122 3/5, 127 0/1, 132 0/1, 135 0/1,
 137 2/2 (needs 106/127), 141 0/2, 148 needs 118's new file.
-Ported set: out/mm/*.patch (20 files) apply with `git apply` in numeric order on 0305ad66d; the result is
+Ported set: the 20 patch files apply with `git apply` in numeric order on 0305ad66d; the result is
 byte-identical to b9-mm HEAD (diff md5 cd23e77e... both ways).
 
 Verdicts: CARRY 12 (100 104 105 107 118 119 127 132 135 137 141 148), RE-PORT 8 (103 106 111 113 115 116
@@ -118,8 +118,8 @@ Verdicts: CARRY 12 (100 104 105 107 118 119 127 132 135 137 141 148), RE-PORT 8 
   kept beside ours in norm.cuh.
 * Risk: upstream's shared-expert MMVQ fusion reorders the graph (std::rotate in alloc deps); the tail match needs
   the shexp output then ADD/ADD/RMS_NORM/MUL in order. Reasoned to still hold (shexp rotate moves the shexp
-  product next to the routed one, before the reduction), NOT confirmed: the card gate must count the fused call
-  (B6: 38.4 per token on 35B).
+  product next to the routed one, before the reduction); the card trace refutes it: 0 fused calls per 35B token
+  (B6: 38.4), the shared-expert nodes sit between the reduction and the tail ([b9.md](b9.md)).
 * Card gate: -ub 1 KLD 0; rocprof count of moe_tail_rms_norm_mul_q8_1_f32.
 
 **117-gdn-prefill-column-kernel** | PERF | RE-PORT
@@ -173,7 +173,7 @@ Verdicts: CARRY 12 (100 104 105 107 118 119 127 132 135 137 141 148), RE-PORT 8 
   kernel so a per-token early return is safe). Upstream still indexes expert -1; ggml.h still documents "-1 skips
   the slot and zeroes the row". Shared-expert row exempt (upstream's fused shexp is the last grid row).
 * Dependency: -1 ids on the device come from 140 (other group); B3 showed they occur only in 1-token batches.
-* Card gate: MUL_MAT_ID with -1 ids (risky set, s141r.sh) 1178/1178.
+* Card: MUL_MAT_ID with -1 ids (risky set) 1178/1178.
 
 **148-moe-expert-f32-gemm-q5_0-q8_0** | PERF | CARRY. mmid-f32.cuh:149+; block_q5_0/q8_0 unchanged; Gemma 4 down
   experts' per-expert scales are applied after the GEMM by the dispatcher.
@@ -183,12 +183,12 @@ Verdicts: CARRY 12 (100 104 105 107 118 119 127 132 135 137 141 148), RE-PORT 8 
 * MUL_MAT Q4_K: decode -> mmvq (103/104/111/122); prompt < 128 tok -> MMQ J=16 (100); >= 128 -> 106/127/137.
 * MUL_MAT_ID Q4_K/Q6_K experts: decode mmvq(_moe) (141 if -1 ids), prompt >= 512 tok -> 118, else MMQ (100).
 * GDN prefill -> 117 (MMA path declines on gfx803); decode conv step -> 115 only without speculative decoding.
-* MoE tail -> 116/119 if the graph order matches (unconfirmed).
+* MoE tail -> 116/119 if the graph order matches (on the card 116 does not fire on the 35B: [b9.md](b9.md)).
 * LIGHTNING_INDEXER: untouched by this group (Qwen4's QSA scores with plain ops; the CUDA indexer takes 32/64
   heads).
 
 ## 4. Compile
 
-b9-dev:r5, build dir work/build-mm, flags per brief (gfx803, spill-area-revert, -fno-slp-vectorize).
-Full ggml-hip + test-backend-ops at HEAD 9a39b4481: NINJA_RC=0 (work/build-mm.final.log); only warnings = 13 "loop not unrolled" from softmax.cu and ssm-scan.cu (files no group-M patch touches). Key objects (ggml-cuda fusion mmvq norm ssm-conv gated_delta_net mmq moe-weighted-reduction convert concat mmvf):
+Built in the B9 development container on the r5 toolchain, flags gfx803, spill-area-revert, -fno-slp-vectorize.
+Full ggml-hip + test-backend-ops at HEAD 9a39b4481: ninja exit 0; only warnings = 13 "loop not unrolled" from softmax.cu and ssm-scan.cu (files no group-M patch touches). Key objects (ggml-cuda fusion mmvq norm ssm-conv gated_delta_net mmq moe-weighted-reduction convert concat mmvf):
 built, 0 warnings.
