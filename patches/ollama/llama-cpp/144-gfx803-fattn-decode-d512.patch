@@ -44,8 +44,8 @@ sharing each K/V row among more heads at every length:
 so head size 512 always runs 2 heads per block; head sizes 64-256 keep
 patch 102's choice.
 
-Result on an RX 590 on b11232, Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M, experts in
-system RAM, llama-server, q8_0 KV cache, greedy:
+Result on an RX 590 on b11232, Gemma 4 26B-A4B-it heretic-ara i1-Q4_K_M,
+experts in system RAM, llama-server, q8_0 KV cache, greedy:
 
     eight ~2,000-token prompts, 300 tokens   18.53 -> 21.44 tok/s
     7,800-token prompt, 150 tokens           14.82 -> 20.80 tok/s
@@ -65,14 +65,15 @@ Measured on b11232:
   sliding window, 0.322 / 0.324 (82.3% / 82.4%). Two CPU code paths (with
   and without weight repacking) differ by 0.36 on this model.
 
-VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
-b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
-136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
-4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
-the shapes these kernels serve (rocprof shows every instance running).
-Unpatched b12734 is measured against the same set in the same session;
-its tile kernel lacks patches 101 and 128, so the "before" figures of the
-prompt kernels are slower than the tile kernel those patches give.
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), the
+phase B5 image (docs/migration/results/b5.md), which carries patches 102,
+129, 130, 131, 136, 144 and 145: test-backend-ops test -b ROCm0 passes
+21004/21004 (all 4370 FLASH_ATTN_EXT cases among them) and 2051 added
+FLASH_ATTN_EXT cases at the shapes these kernels serve (rocprof shows every
+instance running). Unpatched b12734 is measured against the same set in the
+same session; its tile kernel lacks patches 101 and 128, so the "before"
+figures of the prompt kernels are slower than the tile kernel those patches
+give.
 
 On b12734 a one-token batch at head size 512 reaches the tile kernel only
 where the K/V length is a multiple of 256 and the mask has no head
@@ -92,7 +93,15 @@ b12973
 ------
 Carries unchanged; the kernel's b12973 interface and its bias check come
 from patch 102.
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct by test-backend-ops (FLASH_ATTN_EXT
+with the gfx803 cases and every 7th query row fully masked, 6517 of 6517) and
+by KL divergence with a q8_0 cache against the CPU at one-token batches (Gemma
+4 26B-A4B, whose full-attention layers have head size 512: 0.029214); the
+shipped image runs Gemma 4 with a q8_0 cache in every speed row
+(docs/migration/results/m2.md). Its use was not confirmed by a trace: the
+kernel traces of that run used an f16 cache.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 --- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh

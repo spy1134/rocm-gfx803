@@ -43,9 +43,9 @@ given size, q8_0 KV cache, flash attention, tok/s):
     unchanged within noise (its prompt time is in the expert GEMM, 118)
 
 Re-verified on an RX 590 with llama.cpp b12734, development builds of the
-B4 set without and with this patch (libggml-hip.so md5 73e5eb7369e2 /
-20cf490cd4a5) in image b2-ollama:b12734 (32e23e2b7e94), no desktop
-session, host load below 4. llama-bench as above, tok/s:
+phase B4 patch set without and with this patch in the phase B2 image
+(docs/migration/results/b2.md), no desktop session, host load below 4.
+llama-bench as above, tok/s:
 
                           752 tokens         1000 tokens    2048 tokens
     Qwen3.5 4B Q5_K_M  363.5 -> 383.6     346.9 -> 355.9  327.7 -> 330.4
@@ -66,13 +66,16 @@ mean of two alternating rounds (q5_K and q6_K: the same ratios within 0.03):
 Logits of 752- and 1000-token batches (llama-perplexity -c = -b = -ub, four
 chunks, Qwen3.5 4B) are byte-identical with and without the patch. MUL_MAT
 2804/2804 against the CPU backend and the full test-backend-ops run
-21004/21004 on image b4-ollama:b12734 (a7ad8e9d2ffd).
+21004/21004 on the phase B4 image (docs/migration/results/b4.md).
 
 b12973
 ------
 The diff carries over unchanged on top of 106 and 127.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu

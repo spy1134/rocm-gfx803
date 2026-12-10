@@ -1,7 +1,7 @@
-llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
-113; needs 111): the decode step of a Gated DeltaNet convolution, with its state read
-from and written to the cache, runs as one kernel.
-Generic (all GPUs): not gfx803-specific code; measured on gfx803.
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after 113;
+needs 111): the decode step of a Gated DeltaNet convolution, with its state
+read from and written to the cache, runs as one kernel. Generic (all GPUs):
+not gfx803-specific code; measured on gfx803.
 
 WHY
 ---
@@ -74,7 +74,10 @@ match is in fusion.cu, called from the evaluation loop before
 ggml_cuda_try_fuse.
 
 The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 --- a/ggml/src/ggml-cuda/common.cuh

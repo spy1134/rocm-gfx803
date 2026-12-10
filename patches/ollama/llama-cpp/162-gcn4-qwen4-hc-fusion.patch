@@ -54,16 +54,16 @@ token; they run unfused.
 
 MEASURED
 --------
-Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
-B9's patch set + 160), libraries mounted into b9-ollama:b12973-r5, then in
-p2-ollama:b12973-r5 (migration/p2/Dockerfile.p2; the same results).
+Measured on real hardware with llama.cpp b12973 (RX 590, the ROCm 10.2 base
+image of phase R5, the patch set of phase B9 + 160), libraries mounted into
+the Ollama image of phase B9, then in an Ollama image built with this patch
+(the same results); results in docs/migration/results/p2.md.
 Qwen4-35B-A3B (OpenUncensored Q4_K_M), llama-server with -fit, a 1536 MiB fit
 target, 16k context, f16 cache, no desktop; two rounds at a load average <= 4.
 
 - test-backend-ops MUL_MAT and DSV4_HC_* 5911/5911 with the fusions on and
-  with GGML_CUDA_GCN4_HC_FUSION=0, including
-  migration/p2/tbo-p2-cases.patch's whole mix/combine chain at one and two
-  tokens.
+  with GGML_CUDA_GCN4_HC_FUSION=0, including added test-backend-ops cases for Qwen4's whole hc
+  mix/combine chain at one and two tokens (not published).
 - Same bits as 160 alone: KL-divergence lines against the CPU backend
   identical at -ub 1 (0.013535; -ub 2 0.013724 against the unpatched
   0.013950); the greedy 300-token answer and all six chat answers identical

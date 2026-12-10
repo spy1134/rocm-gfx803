@@ -72,43 +72,42 @@ so it stops at the widest remaining one. gfx900 and gfx906 still use the
 GCN table.
 
 Measured on an RX 590 with llama.cpp b12734, development build of this patch
-on the B2 set (libggml-hip.so md5 ffb022c6ffad) in image b2-ollama:b12734
-(32e23e2b7e94), without -> with the patch: test-backend-ops perf MUL_MAT
-q4_K 4096 x 14336 at 512 columns 355.4 -> 22.9 ms (0.17 -> 2.62 TFLOPS), at
-128 columns 87.2 -> 6.3 ms. llama-bench, flash attention, q8_0 KV cache, no
-desktop session: Qwen3.8 27B UD-Q4_K_M, -fitt 1024 (part of the model on the
-CPU), 512-token batches, pp512 13.9 -> 41.4 tok/s (3.0x), pp2048 13.5 ->
-38.4 (2.8x); with every patch of the B4 set 56.1 / 50.4. Qwen3.6 35B-A3B
-Q4_K_M with every expert in system RAM (-ncmoe 99), whose expert matmuls run
-MMQ when 118 is absent: pp2048 in one batch 29.7 -> 207.7 tok/s (the first
-figure at host load 4-10). In the full set, where 106 and 118 take those
-matmuls, the patch adds nothing measurable on Qwen3.6 35B-A3B (269.5 ->
-269.6) or Qwen3.5 4B Q5_K_M (pp512 413.6 -> 417.2). MUL_MAT 2804/2804 and
-MUL_MAT_ID 1160/1160 against the CPU backend with every patch of the set (80
-and 83 added cases), and the full test-backend-ops run 21004/21004 on image
-b4-ollama:b12734 (a7ad8e9d2ffd).
+on the patch set of phase B2 (docs/migration/results/b2.md, b4.md), without ->
+with the patch: test-backend-ops perf MUL_MAT q4_K 4096 x 14336 at 512 columns
+355.4 -> 22.9 ms (0.17 -> 2.62 TFLOPS), at 128 columns 87.2 -> 6.3 ms.
+llama-bench, flash attention, q8_0 KV cache, no desktop session: Qwen3.8 27B
+UD-Q4_K_M, -fitt 1024 (part of the model on the CPU), 512-token batches, pp512
+13.9 -> 41.4 tok/s (3.0x), pp2048 13.5 -> 38.4 (2.8x); with every patch of
+phase B4 56.1 / 50.4. Qwen3.6 35B-A3B Q4_K_M with every expert in system RAM
+(-ncmoe 99), whose expert matmuls run MMQ when 118 is absent: pp2048 in one
+batch 29.7 -> 207.7 tok/s (the first figure at host load 4-10). In the full
+set, where 106 and 118 take those matmuls, the patch adds nothing measurable
+on Qwen3.6 35B-A3B (269.5 -> 269.6) or Qwen3.5 4B Q5_K_M (pp512 413.6 ->
+417.2). MUL_MAT 2804/2804 and MUL_MAT_ID 1160/1160 against the CPU backend
+with every patch of the set (80 and 83 added cases), and the full
+test-backend-ops run 21004/21004 on the phase B4 image.
 
-Q5_K and Q6_K on ROCm 10.2 (R5 base, LLVM 24 with the gfx803 compiler
-patches), every patch of the set up to 155: one test-backend-ops binary
-runs two libggml-hip.so that differ only in these rows, inside
-ov-ollama:b12734-r5, two rounds alternating, no desktop session. Time per
-call with the narrower table against the wider one: Q5_K at 64 columns
-0.59-0.69 (512 x 2048: 185.5 -> 113.7 us), at 127 columns 0.65-0.84
-(4096 x 14336: 10,865 -> 7,833 us), at 48 columns 0.79-0.99, on a
-262144 x 2816 weight at 512 columns 0.84; Q6_K at 48-127 columns
-0.81-0.99 (512 x 2048 at 64 columns 129.8 -> 105.1 us); 16 and 32 columns,
-128 columns and more on 106's GEMM, Q6_K output-sized weights and
-MUL_MAT_ID (256 experts, 8 used, 8-512 tokens) 0.98-1.02. Shapes: the
-Q6_K weights of Gemma 4 26B-A4B and Qwen3.6 35B-A3B (attn_v, attn_qkv,
-ffn_down_shexp, output, ffn_down_exps), 8192 x 2048 up to 2048 columns,
-4096 x 14336; Q5_K on the same shapes. MUL_MAT q5_K/q6_K against the CPU
-backend 163/163 and 100/100 on these shapes, MUL_MAT_ID 1077/1077. KL
+Q5_K and Q6_K on ROCm 10.2 (the base image of phase R5, LLVM 24 with the
+gfx803 compiler patches), every patch of the set up to 155: one
+test-backend-ops binary runs two libggml-hip.so that differ only in these
+rows, inside the Ollama image of phase OV (docs/migration/results/p100.md,
+ov.md), two rounds alternating, no desktop session. Time per call with the
+narrower table against the wider one: Q5_K at 64 columns 0.59-0.69 (512 x
+2048: 185.5 -> 113.7 us), at 127 columns 0.65-0.84 (4096 x 14336: 10,865 ->
+7,833 us), at 48 columns 0.79-0.99, on a 262144 x 2816 weight at 512 columns
+0.84; Q6_K at 48-127 columns 0.81-0.99 (512 x 2048 at 64 columns 129.8 ->
+105.1 us); 16 and 32 columns, 128 columns and more on 106's GEMM, Q6_K
+output-sized weights and MUL_MAT_ID (256 experts, 8 used, 8-512 tokens)
+0.98-1.02. Shapes: the Q6_K weights of Gemma 4 26B-A4B and Qwen3.6 35B-A3B
+(attn_v, attn_qkv, ffn_down_shexp, output, ffn_down_exps), 8192 x 2048 up to
+2048 columns, 4096 x 14336; Q5_K on the same shapes. MUL_MAT q5_K/q6_K against
+the CPU backend 163/163 and 100/100 on these shapes, MUL_MAT_ID 1077/1077. KL
 divergence against the CPU with 48- and 64-token batches (the widths in
 question), wider -> narrower table: Qwen3.6 35B-A3B 0.004970 -> 0.005082
-(+-0.000169), Gemma 4 0.034196 -> 0.028040 (+-0.0066 / 0.0042, its
-outlier tokens); full batches unchanged to the digit. Chat-length prompts
-(26-263 tokens) read equally fast with either table (within the
-run-to-run drift of 1-3%), same texts.
+(+-0.000169), Gemma 4 0.034196 -> 0.028040 (+-0.0066 / 0.0042, its outlier
+tokens); full batches unchanged to the digit. Chat-length prompts (26-263
+tokens) read equally fast with either table (within the run-to-run drift of
+1-3%), same texts.
 
 To reproduce, build llama.cpp b12973 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run, with and without the patch:
@@ -131,7 +130,10 @@ J=64 on gfx803, whose kernels spill heavily under the ROCm 10.2 compiler.
 Qwen4 35B-A3B (mostly Q4_K weights) therefore runs its prompt MMQ at J=16
 with this patch.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmq-config-gcn4.cuh b/ggml/src/ggml-cuda/mmq-config-gcn4.cuh
 new file mode 100644

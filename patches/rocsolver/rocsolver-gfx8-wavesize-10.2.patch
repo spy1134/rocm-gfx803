@@ -30,7 +30,8 @@ WHAT
 ----
 WarpSize is 64 under __GFX8__ or __GFX9__.
 
-Verified on an RX 590 (gfx803), image rocm-gfx803:rocm10.2-a4 (cfe615bbad16),
+Verified on an RX 590 (gfx803), in an earlier build of the base image (phase
+A4, docs/migration/results/a4.md),
 with rocsolver_[sd]gecon against LAPACK's gecon on the same LU factors
 (tools/gate/blas/solver.py gecon, n = 16, 32, 33, 64, 100, 257, 1000):
 

@@ -1,12 +1,13 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): dynamic LDS is
 16-byte aligned where LDS accesses must be aligned
 
-VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in rocm-gfx803:rocm10.2-a3
-(sha256:516ac68a22bbdc304e7d6e304a55768df3342d32c8efc3e3755b02ce0b91dce5):
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in an earlier build of
+the base image (phase A3, docs/migration/results/a3.md):
 tools/gate/compiler/dynlds.hip, built with the image's hipcc: out[0] is right
 for fp16 and fp32, with the scratch store inline and in a non-inlined
 function. Built with the stock 10.2 compiler, the fp16 kernel with the
-function returns 5.96e-05. Not run on 10.2 yet: torch.mode.
+function returns 5.96e-05. torch.mode in the PyTorch image built with this
+compiler: 39 of 39 cases right (docs/migration/results/a6.md).
 
 Generic (subtargets without unaligned DS access: gfx8 and older; gfx803 is
 where it was found and tested). The same code is in llvm-project main.

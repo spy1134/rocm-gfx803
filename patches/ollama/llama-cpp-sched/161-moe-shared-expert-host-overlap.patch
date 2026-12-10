@@ -39,10 +39,11 @@ moe_overlap); with a MoE cache nothing changes for them.
 
 MEASURED
 --------
-Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
-B9's patch set), the patched libllama mounted into b9-ollama:b12973-r5, then
-in p2-ollama:b12973-r5 (migration/p2/Dockerfile.p2; the same KL-divergence
-lines and greedy texts). Qwen4-35B-A3B (OpenUncensored Q4_K_M), Qwen3.6
+Measured on real hardware with llama.cpp b12973 (RX 590, the ROCm 10.2 base
+image of phase R5, the patch set of phase B9), the patched libllama mounted
+into the Ollama image of phase B9, then in an Ollama image built with this
+patch (the same KL-divergence lines and greedy texts); results in
+docs/migration/results/p2.md. Qwen4-35B-A3B (OpenUncensored Q4_K_M), Qwen3.6
 35B-A3B heretic and Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, llama-server, no
 desktop; two rounds at a load average <= 4. Generation figures, tok/s,
 unpatched -> patched: a 300-token answer, the median of 6 chat answers, 64
@@ -70,7 +71,7 @@ tokens after a 2,976- and an 8,031-token prompt.
   MiB: the compute buffer of the reordered graph), so a few experts move
   from the card to the CPU and the greedy texts change.
 - Qwen3.6 35B-A3B and Gemma 4 with -fit and no MoE cache (the same overlap
-  through their existing moe_overlap), base -> all P2 patches (neither model
+  through their existing moe_overlap), base -> 160, 161 and 162 (neither model
   runs 160's or 162's kernels): 35B 30.37 -> 32.62 (+7.4%), after 3k 27.31
   -> 29.13 (+6.7%); Gemma 4 23.34 -> 25.34 (+8.6%), after 3k 20.05 -> 21.40
   (+6.7%). Prompt reading unchanged. With a MoE cache (Ollama's tags with an

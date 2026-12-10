@@ -39,17 +39,16 @@ least the vocabulary size, reads the whole matrix as before.
 
 VERIFIED
 --------
-Verified on an RX 590 (libllama.so built from b12973 with this set,
-mounted into the B9 image): llama-server, Qwen3.5 9B, 32k q8_0 cache,
-greedy, 300 generated tokens, MTP with one draft token, two rounds:
-34.17 / 34.08 -> 35.80 / 35.57 tok/s, 131 of 168 drafts accepted before
-and after, identical text; with patch 156 43.00 / 43.04 -> 45.49 /
-45.56, with two draft tokens 43.01 / 43.35 -> 46.75 / 46.84 (172 of 253
-accepted before and after). The verify pass is untouched, so the output
-can only follow the target model.
-Qwen 4 35B-A3B Q4_K_M with its MTP file, one draft token, with patch 156
-both ways: 25.63 / 25.71 -> 26.04 / 26.06 tok/s, 134 of 165 drafts
-accepted before and after, identical text.
+Verified on an RX 590 (libllama.so built from b12973 with this set, mounted
+into the Ollama image of phase B9; results in docs/migration/results/p3.md):
+llama-server, Qwen3.5 9B, 32k q8_0 cache, greedy, 300 generated tokens, MTP
+with one draft token, two rounds: 34.17 / 34.08 -> 35.80 / 35.57 tok/s, 131 of
+168 drafts accepted before and after, identical text; with patch 156 43.00 /
+43.04 -> 45.49 / 45.56, with two draft tokens 43.01 / 43.35 -> 46.75 / 46.84
+(172 of 253 accepted before and after). The verify pass is untouched, so the
+output can only follow the target model. Qwen 4 35B-A3B Q4_K_M with its MTP
+file, one draft token, with patch 156 both ways: 25.63 / 25.71 -> 26.04 /
+26.06 tok/s, 134 of 165 drafts accepted before and after, identical text.
 
 b12973
 ------

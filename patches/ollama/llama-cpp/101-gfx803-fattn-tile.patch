@@ -37,23 +37,24 @@ AMD table: the occupancy is the only field that differs, and only
 __launch_bounds__ in device code reads it.
 
 Verified on an RX 590 with llama.cpp b12734, development build with every
-patch of this set (libggml-hip.so md5 20cf490cd4a5) in image
-b2-ollama:b12734 (32e23e2b7e94): the op times above repeat with that
-library (4 K/V heads, GQA 4, head size 128: 2.31 / 4.18 / 7.99 / 61.3 ms at
-16 / 32 / 64 / 512 queries, against 3.16 / 5.63 / 10.64 / 80.6 without
-101 and 128), test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT passes
-4370/4370 against the CPU backend with 101 and 128, and the full
-test-backend-ops run passes 21004/21004 on image b4-ollama:b12734
-(a7ad8e9d2ffd).
+patch of this set in the phase B2 image (docs/migration/results/b2.md): the op
+times above repeat with that library (4 K/V heads, GQA 4, head size 128: 2.31
+/ 4.18 / 7.99 / 61.3 ms at 16 / 32 / 64 / 512 queries, against 3.16 / 5.63 /
+10.64 / 80.6 without 101 and 128), test-backend-ops test -b ROCm0 -o
+FLASH_ATTN_EXT passes 4370/4370 against the CPU backend with 101 and 128, and
+the full test-backend-ops run passes 21004/21004 on the phase B4 image
+(docs/migration/results/b4.md).
 
 b12973
 ------
-b12973's AMD tile table is the one b12734 had, so the gcn4 table still
-differs from it only in the occupancy of the (128, 128, 32) and (128, 128,
-64) tiles. The GCN sparse gather that b12973 adds to the tile kernel
-launches the same kernel template and takes its thread counts and batch
-sizes from the AMD table on the host, which the gcn4 table keeps.
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+b12973's AMD tile table is the one b12734 had, so the gcn4 table still differs
+from it only in the occupancy of the (128, 128, 32) and (128, 128, 64) tiles.
+The GCN sparse gather that b12973 adds to the tile kernel launches the same
+kernel template and takes its thread counts and batch sizes from the AMD table
+on the host, which the gcn4 table keeps. Re-verified on an RX 590 with b12973
+(2026-12-08, docs/migration/results/b9.md): correct (test-backend-ops, KL
+divergence against the CPU) and in use; end-to-end speed at the b12734 level,
+its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh

@@ -76,7 +76,8 @@ Measured on an RX 590 on b11232, test-backend-ops perf, f16 K/V, ms per call:
 Head sizes 96 and above do not fit: Q alone takes 128 x (D+4) x 4 bytes of
 shared memory, and with the K/V tiles that passes the 64 KiB of a CU.
 
-Result on an RX 590 on b11232, 1920x1080 image prompt (2061 tokens), prompt time:
+Result on an RX 590 on b11232, 1920x1080 image prompt (2061 tokens), prompt
+time:
 
     Qwen3.5 9B + projector, llama-server        18.6 -> 14.2 s
     Qwen3.6 35B-A3B (experts in system RAM), through Ollama   14.0 -> 9.6 s
@@ -85,15 +86,15 @@ Text prompts and generation are unchanged (Qwen3.5 9B, 1117-token prompt:
 5.16 / 5.18 s; their attention has head size 256). Greedy image descriptions
 can change wording: the encoder's attention now accumulates in fp32.
 
-Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
-passes all 3982 cases against the CPU backend; on the 219 the new kernel
-serves, the error against the CPU is 4.4x lower on geometric mean. 1212
-added cases (head sizes 40-80, GQA 1-8, 2 sequences, 47-512 queries
+Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o
+FLASH_ATTN_EXT passes all 3982 cases against the CPU backend; on the 219 the
+new kernel serves, the error against the CPU is 4.4x lower on geometric mean.
+1212 added cases (head sizes 40-80, GQA 1-8, 2 sequences, 47-512 queries
 around the 128-row block edges, 113 / 512 / 1000 keys, with and without a
-mask, plus 4096 x 4096 and q8_0 K/V) pass except one with a fully masked
-query row whose keys are split over several blocks: the CPU writes 0 there
-and flash_attn_combine_results 0/0. The tile kernel does the same on such
-rows; llama.cpp gives them only to padding rows of a batch, whose output it
+mask, plus 4096 x 4096 and q8_0 K/V) pass except one with a fully masked query
+row whose keys are split over several blocks: the CPU writes 0 there and
+flash_attn_combine_results 0/0. The tile kernel does the same on such rows;
+llama.cpp gives them only to padding rows of a batch, whose output it
 discards. To reproduce, build llama.cpp b12734 with GGML_HIP=ON and
 AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
@@ -101,14 +102,15 @@ AMDGPU_TARGETS=gfx803, then run with and without the patch:
     llama-server -m <Qwen3.5 9B> --mmproj <its projector> -ngl 99 -fa on
         (send one 1920x1080 image; the log prints the prompt time)
 
-VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
-b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
-136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
-4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
-the shapes these kernels serve (rocprof shows every instance running).
-Unpatched b12734 is measured against the same set in the same session;
-its tile kernel lacks patches 101 and 128, so the "before" figures of the
-prompt kernels are slower than the tile kernel those patches give.
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), the
+phase B5 image (docs/migration/results/b5.md), which carries patches 102,
+129, 130, 131, 136, 144 and 145: test-backend-ops test -b ROCm0 passes
+21004/21004 (all 4370 FLASH_ATTN_EXT cases among them) and 2051 added
+FLASH_ATTN_EXT cases at the shapes these kernels serve (rocprof shows every
+instance running). Unpatched b12734 is measured against the same set in the
+same session; its tile kernel lacks patches 101 and 128, so the "before"
+figures of the prompt kernels are slower than the tile kernel those patches
+give.
 
 On b12734, test-backend-ops perf, f16 K/V, ms per call, unpatched -> patched:
 
@@ -137,7 +139,12 @@ it declines kv_rows. The kernel reads every mask column, so the n_kv_max
 hint that sparse attention sets (Qwen4's QSA layers) needs nothing here;
 b12973's GCN sparse gather in the tile kernel runs where these kernels
 decline.
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+On an RX 590 with b12973 this patch is covered as part of the whole set, not
+on its own: by the full test-backend-ops suite against the CPU (22431 of
+22431), by KL divergence against the CPU and by the end-to-end parity runs of
+the shipped image (docs/migration/results/b9.md, m2.md). Its own gain was not
+re-measured on b12973.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 new file mode 100644

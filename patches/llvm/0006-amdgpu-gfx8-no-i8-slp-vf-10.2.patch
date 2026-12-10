@@ -1,10 +1,14 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): the SLP vectorizer
 does not group i8 values on gfx8
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in an image built with this patch. The
-measurements below come from the four I8I Tensile fallback code objects of
-rocBLAS 10.2, compiled by an LLVM build of this tree with the patch and
-loaded in place of those of rocm-gfx803:rocm10.2-a6 (3ce0e8f6b7b5).
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), in base images built with this
+patch and 0001-0010 (phases R4 and R5, docs/migration/results/r4.md and the
+R5 row of docs/migration/ROADMAP.md): tools/gate/pytorch/int_mm.py 18 of 18
+shapes exact, torch._int_mm 2048^3 4.27 ms per call, and every gate group
+(runtime, compiler, BLAS, MIOpen, PyTorch) returns its reference result. The
+kernel figures in WHY and VERIFICATION below come from the four I8I Tensile
+fallback code objects of rocBLAS 10.2, compiled by an LLVM build of this tree
+and loaded in place of those of an earlier build of the base image (phase A6).
 
 Upstream: llvm/llvm-project 3df36a2b1872 "[AMDGPU] Enable vectorization of i8
 values" (#134934, June 2025) made GCNTTIImpl::getMaximumVF return 4 for i8 on
@@ -53,9 +57,9 @@ generated Tensile source and loaded in place of the image's:
 Results exact against the int64 CPU product (256x256 block). NN kernel VGPRs:
 196 -> 118 (two waves per SIMD, as on 6.4.4). LLVM tests: SLPVectorizer/AMDGPU,
 CostModel/AMDGPU, LoopVectorize/AMDGPU, PhaseOrdering/AMDGPU 103/103 with the
-regenerated checks. Not run: tools/gate/pytorch/int_mm.py's 18 shapes on an
-image built with the patch, other i8 code on gfx8 (ONNX Runtime and MIGraphX
-int8; llama.cpp is not built with this compiler).
+regenerated checks. Not run: other i8 code on gfx8 (the images carry no ONNX
+Runtime or MIGraphX; llama.cpp's device code is built with
+-fno-slp-vectorize, see Dockerfile-Ollama).
 
 diff --git a/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp b/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp
 --- a/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp

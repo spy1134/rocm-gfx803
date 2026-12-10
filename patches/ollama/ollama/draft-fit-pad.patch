@@ -42,12 +42,13 @@ pass.
 
 VERIFIED ON REAL HARDWARE
 -------------------------
-RX 590, image rocm-gfx803-ollama c1323a06852e, Gemma 4 26B A4B heretic-ara
-Q4_K_M with the Q8_0 assistant, request option draft_num_predict 1, q8_0 KV
-cache, expert list cache, fit target 768 MiB; short answers, then a 2k and an
-8k prompt. Peak VRAM headless 7,445 MiB (64k context, batch 1024) and 7,150
-MiB (32k, batch 512); with 950 MiB held by another process 7,446 and 7,147
-MiB of 8,192, no allocation failure. With the 950 MiB held, the runs
+RX 590, the shipped image rocm-gfx803-ollama:latest (phase M2, results and the
+desktop stand-in run in docs/migration/results/m2.md), Gemma 4 26B A4B
+heretic-ara Q4_K_M with the Q8_0 assistant, request option draft_num_predict
+1, q8_0 KV cache, expert list cache, fit target 768 MiB; short answers, then a
+2k and an 8k prompt. Peak VRAM headless 7,445 MiB (64k context, batch 1024)
+and 7,150 MiB (32k, batch 512); with 950 MiB held by another process 7,446 and
+7,147 MiB of 8,192, no allocation failure. With the 950 MiB held, the runs
 without the draft model leave 589 (64k) and 728 MiB (32k) free at peak, the
 runs with it 746 and 1,045 MiB: the pad reserves 160-320 MiB more than the
 draft model uses.

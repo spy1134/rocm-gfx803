@@ -79,11 +79,11 @@ head sizes 40-96 (2.5e-5 - 3.1e-5) and lower for 112, 128 and 256 (2.5e-5 -
 
 Verified on an RX 590: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
 passes against the CPU backend (3982/3982, 1913 of them with ncols2 == 1).
-On b12734 with every patch of this set (libggml-hip.so md5 20cf490cd4a5),
+On b12734 with every patch of this set,
 the op times above repeat (head size 72 at 1024 x 1024 12.5 ms, head size
 128 8.0 ms and 126 ms at 4096 x 4096, head size 256 51.7 ms and 834 ms),
 FLASH_ATTN_EXT passes 4370/4370 and the full test-backend-ops run 21004/21004
-on image b4-ollama:b12734 (a7ad8e9d2ffd). The image prompts and the
+on the phase B4 image (docs/migration/results/b4.md). The image prompts and the
 Qwen2.5-Coder 7B depth figures above are b11232's and were not repeated.
 To reproduce the slowdown, run test-backend-ops perf -o FLASH_ATTN_EXT with
 a case of head size 72, 16 heads, one query head per K/V head, 4096 queries
@@ -99,7 +99,12 @@ tiles. The width caps sit in the 64- and 32-column branches of
 launch_fattn_tile_switch_ncols1, so they also narrow the tiles of b12973's
 indexed-bias path (ncols2 == 1, 8 to 32 columns there); the sparse launch
 has ncols2 > 1 and is unaffected.
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+On an RX 590 with b12973 this patch is covered as part of the whole set, not
+on its own: by the full test-backend-ops suite against the CPU (22431 of
+22431), by KL divergence against the CPU and by the end-to-end parity runs of
+the shipped image (docs/migration/results/b9.md, m2.md). Its own gain was not
+re-measured on b12973.
 
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh

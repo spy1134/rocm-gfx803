@@ -1,55 +1,34 @@
-// Correctness-first replacement SGEMM for gfx803.
+// The original replacement SGEMM for gfx803: one plain 16x16 tile, fp32 only.
+// The image builds it next to the batched shim (patches/sgemm-shim-batched/)
+// for A/B comparisons; nothing loads it by default.
 //
 // WHY
 // ---
-// Every rocBLAS/Tensile SGEMM solution tested on gfx803 (RX 470, ROCm 6.4.4)
-// silently miscomputes intermittently -- not just WGM8 kernels (a separate bug,
-// fixed by ../tensile-gfx803-wgm-vgpr-clobber-10.2.patch), but ALL 55
-// candidate solutions returned by rocblas_gemm_ex_get_solutions for a real
-// CLAP-conv-derived shape (M=40,K=72,N=800), at rates from ~1% to ~100% of
-// output elements per call, first call always correct, every one after that
-// intermittently wrong. Confirmed pervasive, not shape-specific: aligned
-// shapes (128x128x1024), tiny shapes (8x8x8), and large shapes (512^3) all
-// showed the same pattern. Confirmed not a regression: rocBLAS built from the
-// rocm-5.7.0 tag (the last officially gfx803-supported release, using ITS OWN
-// bundled compiler) reproduces the same defect, only worse (~100% of elements
-// wrong per bad call instead of ~2-15%). Confirmed not GSU/split-K specific:
-// forcing GlobalSplitU=1 across every r9nano (gfx803) logic file, rebuilt and
-// verified via direct msgpack inspection, made no difference. Confirmed not a
-// hardware/thermal issue: a hand-written kernel doing heavy LDS tile staging
-// and sustained FMA accumulation (far more demanding than any of the above)
-// ran clean for 300 iterations, as did a hand-written global-atomic /
-// cross-workgroup-flag stress kernel (2000 iterations) -- both primitives
-// Tensile's own kernels rely on. Every individual primitive is reliable in
-// isolation; every Tensile-generated GEMM kernel is not.
+// On the stock runtime every rocBLAS/Tensile SGEMM solution tested on gfx803
+// (RX 470, ROCm 6.4.4) returned wrong results intermittently: all 55
+// solutions rocblas_gemm_ex_get_solutions returns for 40x72x800, and aligned
+// (128x128x1024), tiny (8x8x8) and large (512^3) shapes, at ~1% to ~100% of
+// output elements per call, the first call always right. rocBLAS built from
+// rocm-5.7.0, the last release that supported gfx803, did the same; forcing
+// GlobalSplitU=1 in every gfx803 logic file changed nothing. The cause is the
+// per-CU vector L1 cache, which the stock runtime does not drop between
+// kernel dispatches on gfx7/8, so a kernel can read the old contents of
+// memory that was just rewritten; patches/clr/clr-gfx8-tc-invalidate-10.2.patch
+// fixes it in libamdhip64, and with that fix rocBLAS's own path is right on
+// ROCm 10.2 (docs/migration/results/a4.md, section 3). This kernel uses no
+// split-K and no scratch memory and was right on the stock runtime too.
 //
-// Full investigation, including the harness bugs found and corrected along
-// the way (a silent status-check bug that produced false "clean" results,
-// and a 20-rep sample size that let a truly ~15%-broken kernel look clean by
-// chance), is preserved in the session transcript this patch was extracted
-// from; see the project's memory notes for pointers.
+// On ROCm 10.2 it is slower than rocBLAS's fp32 path (0.67-0.96 against
+// 1.27-1.73 TFLOPS on SD1.5/SDXL's linear shapes, a4.md section 8), and much
+// slower than the batched shim's kernels.
 //
 // WHAT
 // ----
-// A plain, unrolled-free, correctness-over-speed tiled SGEMM: 16x16 LDS
-// tiles, one accumulator register per thread, no prefetching, no vectorized
-// loads, no split-K. Deliberately simple -- there is nothing left for a
-// miscompile to hide in. Verified clean (0 corrupted iterations) across
-// dozens of shapes: the exact broken 40x72x800 case, aligned shapes,
-// misaligned shapes, tiny shapes, and 512^3, each for 100-500 repeated
-// randomized-input runs.
-//
-// This is NOT performance-tuned and is not meant to be: gfx803 has been
-// abandoned upstream since ROCm 6.0, so shipping a slower-but-correct kernel
-// is a straightforward tradeoff, matching the WGM patch's own philosophy.
-// See sgemm-shim.cpp for how this gets wired into rocBLAS's dispatch, and
-// note the scope there: as of this patch, it intercepts ALL standard-algo
-// f32 rocblas_sgemm/rocblas_gemm_ex calls, not just the specific shapes
-// proven broken above -- there is no evidence yet that ANY fp32 GEMM shape
-// on this card is reliable through Tensile, so there is no known-good subset
-// to preserve Tensile's speed for. Narrowing that scope (only intercepting
-// shapes actually proven bad, via an exhaustive per-shape solution scan)
-// is future work.
+// A plain tiled SGEMM: 16x16 LDS tiles, one accumulator register per thread,
+// no prefetching, no vectorized loads, no split-K. Checked clean (0 corrupted
+// iterations) on 40x72x800, aligned, misaligned and tiny shapes and 512^3,
+// each for 100-500 runs with random inputs. See sgemm_shim.cpp for how it is
+// wired into rocBLAS's dispatch.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstddef>

@@ -1,11 +1,10 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): a callable function
 that writes M0 gives the caller's M0 back on GFX6-GFX8
 
-VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-12-01, in rocm-gfx803:rocm10.2-r1
-(sha256:c84c9ef0659ac8380d340de2919bac451cb79be5e94c314fc7698ddf91989e9e)
-and its toolchain stage rocm-gfx803:rocm10.2-r1-toolchain (1b1be1ab3386):
-tools/gate/compiler/m0call.hip, built with the image's hipcc, 0 of 64 lanes
-wrong. Built with the stock 10.2 compiler (rocm-gfx803:rocm10.2-a2) all 64
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-12-01, in an earlier build
+of the base image and its toolchain stage (phase R1,
+docs/migration/results/r1.md): tools/gate/compiler/m0call.hip, built with the
+image's hipcc, 0 of 64 lanes wrong. Built with the stock 10.2 compiler all 64
 lanes are wrong: the LDS load after the call returns 0. With 0001-0004 alone
 the kernel and the callee are instruction for instruction the stock ones.
 The other gfx8 reproducers of tools/gate/compiler and the PyTorch, rocBLAS,

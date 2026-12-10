@@ -83,21 +83,22 @@ AMDGPU_TARGETS=gfx803, then run with and without the patch:
 
 Applies on its own; it does not touch the files of 100- and 101-.
 
-The guard for fully masked rows is verified in image m1-ollama:b12734
-(1a93724a006e, every patch of the B2-B5 set): test-backend-ops with every 7th
-query row of each mask fully masked passes all 6421 FLASH_ATTN_EXT cases,
-among them the one-token q8_0 cases this kernel takes. The register use of
-every instance is unchanged by it (65-191 VGPRs, no spills; D=256 at
-ncols2 = 8 is the one above 128).
+The guard for fully masked rows is verified in the image of phase M1
+(docs/migration/results/m1.md, every patch of phases B2 to B5):
+test-backend-ops with every 7th query row of each mask fully masked passes all
+6421 FLASH_ATTN_EXT cases, among them the one-token q8_0 cases this kernel
+takes. The register use of every instance is unchanged by it (65-191 VGPRs, no
+spills; D=256 at ncols2 = 8 is the one above 128).
 
-VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
-b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
-136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
-4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
-the shapes these kernels serve (rocprof shows every instance running).
-Unpatched b12734 is measured against the same set in the same session;
-its tile kernel lacks patches 101 and 128, so the "before" figures of the
-prompt kernels are slower than the tile kernel those patches give.
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), the
+phase B5 image (docs/migration/results/b5.md), which carries patches 102,
+129, 130, 131, 136, 144 and 145: test-backend-ops test -b ROCm0 passes
+21004/21004 (all 4370 FLASH_ATTN_EXT cases among them) and 2051 added
+FLASH_ATTN_EXT cases at the shapes these kernels serve (rocprof shows every
+instance running). Unpatched b12734 is measured against the same set in the
+same session; its tile kernel lacks patches 101 and 128, so the "before"
+figures of the prompt kernels are slower than the tile kernel those patches
+give.
 
 On b12734, test-backend-ops perf, one query token, q8_0 K/V, us per layer,
 unpatched -> patched:
@@ -133,7 +134,15 @@ flash attention on NVIDIA only. The kernel reads every key under the mask,
 so the n_kv_max hint of sparse attention (op param 4) needs nothing here.
 b12973's own kernels return zero for a fully masked row (fattn_normalize);
 this kernel's guard gives the same result.
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct by test-backend-ops (FLASH_ATTN_EXT
+with the gfx803 cases and every 7th query row fully masked, 6517 of 6517) and
+by KL divergence with a q8_0 cache against the CPU at one-token batches
+(Qwen3.6 35B-A3B 0.005219, Gemma 4 26B-A4B 0.029214, Qwen3.5 9B 0.003818); the
+shipped image runs a q8_0 cache in every speed row
+(docs/migration/results/m2.md). Its use was not confirmed by a trace: the
+kernel traces of that run used an f16 cache.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 new file mode 100644

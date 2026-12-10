@@ -2,8 +2,16 @@ AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841, with 0001-0008): on
 gfx8 the cost model prices 16-bit truncations and bitcasts as the hardware
 runs them
 
-NOT YET RE-VERIFIED ON REAL HARDWARE: the figures below are compile-level; no
-kernel built with this patch has run on a card.
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), for correctness: the base images
+built with this patch (phases R3 to R5, docs/migration/results/r3.md, r4.md
+and the R5 row of docs/migration/ROADMAP.md) pass every runtime, compiler,
+BLAS, MIOpen and PyTorch gate group with its reference result, including the
+PyTorch OpInfo sweeps in fp32 and fp16. The speed figures below are
+compile-level. Not timed on the card: the costs this patch brings to some
+16-bit PyTorch kernels of the base image (r3.md), the largest being the bf16
+AbsMax/AbsMin reduce kernels at 48 -> 52 VGPRs and the Half prod reduction at
+48 -> 50, each of which crosses gfx8's occupancy step from 5 to 4 waves per
+SIMD.
 
 Scope: subtargets without VOP3P instructions (gfx8 and older). From gfx9 on,
 packed 16-bit arithmetic makes vectors of 16-bit lanes worth building, and

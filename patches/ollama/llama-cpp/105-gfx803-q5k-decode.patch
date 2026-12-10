@@ -33,18 +33,22 @@ In ggml/src/ggml-cuda/vecdotq.cuh:
    with (vh << 3) for the second one's high bits.
 3. The block and activation pointers are __restrict__.
 
-Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94), with
-104: MUL_MAT q5_K 4096x14336, 1/2/4/8 columns, 240/297/488/940 ->
-229/288/485/881 us per run (two rounds each); full test-backend-ops
-21,004 of 21,004; llama-perplexity KL divergence against the CPU the same
-digits with and without.
+Re-verified on an RX 590 with llama.cpp b12734, the phase B2 image
+(docs/migration/results/b2.md), with 104: MUL_MAT q5_K 4096x14336, 1/2/4/8
+columns, 240/297/488/940 -> 229/288/485/881 us per run (two rounds each); full
+test-backend-ops 21,004 of 21,004; llama-perplexity KL divergence against the
+CPU the same digits with and without.
 
 b12973
 ------
 The diff carries over unchanged; vec_dot_q5_K_q8_1 and its callers are
 the same in b12973. Compiled for gfx803 with the ROCm 10.2 compiler.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+On an RX 590 with b12973 this patch is covered as part of the whole set, not
+on its own: by the full test-backend-ops suite against the CPU (22431 of
+22431), by KL divergence against the CPU and by the end-to-end parity runs of
+the shipped image (docs/migration/results/b9.md, m2.md). Its own gain was not
+re-measured on b12973.
 
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
 --- a/ggml/src/ggml-cuda/vecdotq.cuh

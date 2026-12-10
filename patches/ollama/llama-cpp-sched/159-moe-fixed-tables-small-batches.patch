@@ -35,8 +35,9 @@ fixed_max_tokens (4) tokens. The lookup (ggml_get_rows of the table by the
 selected ids) and the GPU-plus-CPU sum were already written for any token
 count.
 
-VERIFIED ON REAL HARDWARE (RX 590, image rocm-gfx803-ollama:latest
-6d31c7c04399 with this patch's libllama mounted, headless, Gemma 4 26B-A4B
+VERIFIED ON REAL HARDWARE (RX 590, the Ollama image of phase B8, the build
+before the shipped one, with this patch's libllama mounted; the shipped
+image's figures are in docs/migration/results/m2.md; headless, Gemma 4 26B-A4B
 heretic-ara Q4_K_M, 64k, q8_0 cache, -b/-ub 1024, list cache, Ollama's
 llama-server arguments; tok/s greedy short set | gen after a 2k prompt |
 gen after an 8k prompt):

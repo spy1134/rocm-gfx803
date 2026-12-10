@@ -14,12 +14,12 @@ CS_PARTIAL_FLUSH) and then invalidates the vector L1 and the scalar cache
 A HIP graph instantiated for such a device replays through CLR's per-command
 path, so its kernel nodes get the slot of site 1 like any other dispatch.
 
-All three sites and the graph routing are gated on `dev().isa().versionMajor() <= 8` and on the new
-`CLR_GFX8_TC_INVALIDATE` flag (default on), so one binary measures both ways.
-Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
+All three sites and the graph routing are gated on `dev().isa().versionMajor()
+<= 8` and on the new `CLR_GFX8_TC_INVALIDATE` flag (default on), so one binary
+measures both ways. Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803, MEC firmware 730), 2026-11-30, in
-rocm-gfx803:rocm10.2-a2 (sha256:1f5a0c11221d907b22fee1e364f3de8dda2cbc356f92f011c5887851160047e2),
+an earlier build of the base image (phase A2, docs/migration/results/a2.md),
 one binary with the flag toggled (tools/gate/runtime, tools/tc-staleness):
   * loadpaths.hip, 1,000 trials per cell: 0 stale in every cell; with
     CLR_GFX8_TC_INVALIDATE=0 buffer loads with descriptor bit 27 clear 999,
@@ -28,14 +28,16 @@ one binary with the flag toggled (tools/gate/runtime, tools/tc-staleness):
     300 iterations): 0 of 5,529,600 elements wrong; with the flag off all wrong.
   * tcgraph.hip, 1,000 steps: direct launches and graph replays 0 stale; with
     the flag off 999 and 1,000. Without the graph routing (the same patch minus
-    the hip_graph.cpp hunk, image 0777475d09af) replays read stale data in 999 of
+    the hip_graph.cpp hunk, built into its own image) replays read stale data in 999 of
     1,000 steps with the flag on, and 0 with DEBUG_HIP_GRAPH_CLASSIC_PATH=1.
   * tccross.hip, 500 trials per size: a kernel reader on another stream after
     an event, 4 KiB, 0 stale (494 with the flag off); host copies of 4 KiB to
     1 MiB, same stream and across streams, 0 with the flag on and off.
-Not covered by a reproducer here: rocBLAS (probe_rocblas.py case 225), batched
-eigh and linalg_check.py need the gfx803 math libraries and PyTorch of later
-phases; the slot's speed cost was not measured on 10.2.
+With the gfx803 math libraries built on top (docs/migration/results/a4.md):
+probe_rocblas.py passes 511 of 511 cases; with CLR_GFX8_TC_INVALIDATE=0 it
+stops at its first wrong case (61, sscal n=3). The batched eigh loops give 0
+bad calls with the fix and 300 of 300 bad (NaN) without it. The slot's speed
+cost was not measured on 10.2.
 
 WHY
 ---

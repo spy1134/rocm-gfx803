@@ -1,14 +1,14 @@
 // LD_PRELOAD shim: intercepts rocBLAS's fp32 GEMM entry points and runs the
 // standard-algo fp32 path on gfx803_sgemm.h's kernel instead of rocBLAS/Tensile's
-// own kernels, which return wrong results on gfx803 (see gfx803_sgemm.h).
+// own kernels, which run fp32 2.4-2.9x slower on gfx803 (see gfx803_sgemm.h).
 //
 // Intercepted:
 //   rocblas_sgemm
 //   rocblas_gemm_ex                     (all-f32 or all-f16, standard algo, C == D)
 //   rocblas_sgemm_strided_batched       (torch.bmm / baddbmm -> attention)
 //   rocblas_gemm_strided_batched_ex     (all-f32 or all-f16, standard algo, C == D)
-// The strided-batched pair matters as much as the plain pair: attention runs
-// through it, and its backward pass is wrong on rocBLAS's own kernels.
+// The strided-batched pair matters as much as the plain pair: attention and
+// its backward pass run through it.
 //
 // The two _ex entry points also take fp16 GEMMs (f16 A, B, C and D, fp32
 // compute), on the same kernels with fp16 storage, in every layout. rocBLAS
@@ -35,17 +35,20 @@
 // scale C by beta without reading A or B. Conjugate-transpose is
 // treated as transpose, which is identical for real data.
 //
-// The interception is blanket, not limited to shapes proven bad. Selecting
-// Tensile solutions explicitly (rocblas_gemm_algo_solution_index) tests clean
-// for min(M,K,N) >= 256, but the default dispatch every real caller uses
-// (algo=standard, solution_index=0) still corrupts large shapes such as
-// 768x768x3072 by up to 1.4 in magnitude, so explicit-selection results say
-// nothing about which shapes are safe.
+// The interception is blanket: the shim's kernels are faster than rocBLAS's on
+// the shapes measured (docs/migration/results/a4.md), and on a runtime without
+// the cache fix (patches/clr/clr-gfx8-tc-invalidate-10.2.patch) they are also
+// the only right ones. On such a runtime, selecting Tensile solutions
+// explicitly (rocblas_gemm_algo_solution_index) tested clean for min(M,K,N) >=
+// 256 while the default dispatch every real caller uses (algo=standard,
+// solution_index=0) still corrupted shapes such as 768x768x3072 by up to 1.4
+// in magnitude, so explicit-selection results say nothing about which shapes
+// are safe there.
 //
 // Runtime switches:
 //   GFX803_SGEMM_SHIM_DISABLE=1     -- pass every call straight to rocBLAS
 //   GFX803_SGEMM_SHIM_NO_BATCHED=1  -- pass only the strided-batched calls to
-//                                      rocBLAS (wrong on gfx803; for bisecting)
+//                                      rocBLAS (for bisecting)
 //   GFX803_SGEMM_SHIM_NO_FP16=1     -- pass the fp16 calls to rocBLAS
 //   GFX803_SGEMM_SHIM_VERBOSE=N     -- log the first N calls (taken over or
 //                                      passed through, and why) to stderr
@@ -161,8 +164,9 @@ static bool env_shim_disabled() {
 }
 
 // Sends only the strided-batched calls back to rocBLAS, so the batched
-// kernel can be bisected against the plain GEMM intercepts. Stock rocBLAS
-// computes these wrong on gfx803: use it to locate hangs, never to train.
+// kernel can be bisected against the plain GEMM intercepts. On a runtime
+// without the cache fix rocBLAS computes these wrong on gfx803: there, use
+// it to locate hangs, never to train.
 static bool env_batched_disabled() {
     const char* v = getenv("GFX803_SGEMM_SHIM_NO_BATCHED");
     return v && v[0] == '1';
@@ -209,8 +213,7 @@ static void log_call(const char* fn, const char* decision,
 
 // A failed launch is reported, not retried on rocBLAS: the shim launches C in
 // column and batch chunks, so earlier chunks may already hold the result, and
-// rerunning the whole GEMM would apply them twice when beta != 0, on Tensile
-// kernels that compute wrong results on gfx803 to begin with.
+// rerunning the whole GEMM would apply them twice when beta != 0.
 static rocblas_status launch_failed(const char* fn, hipError_t err) {
     fprintf(stderr, "gfx803_sgemm_shim: %s kernel launch failed (%s)\n", fn, hipGetErrorString(err));
     return rocblas_status_internal_error;

@@ -4,9 +4,10 @@ uses, so that host-to-device and device-to-host copies run on the DMA engine
 instead of as shader waves.
 
 VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-12-05: libhsa-runtime64
-built with all four patches/rocr/ patches (build-rocr.sh, md5 d4afd8a4),
-mounted over the library of rocm-gfx803:rocm10.2-r4 (dcd32a57944a) and of
-the llama.cpp image built on it, HSA_ENABLE_SDMA=1, host kernel 6.18.57
+built with all four patches/rocr/ patches (build-rocr.sh), mounted over the
+library of an earlier build of the base image (phase R4,
+docs/migration/results/r4.md; results in docs/migration/results/sdma.md) and
+of the llama.cpp image built on it, HSA_ENABLE_SDMA=1, host kernel 6.18.57
 LTS, each step in a fresh container, kernel log free of amdgpu and KFD
 messages after every step:
   * an SDMA queue (KFD queue type 1) appears next to the compute queues as
@@ -20,11 +21,12 @@ messages after every step:
     threads with a stream each (two SDMA queues); 20,000 round trips on one
     queue that took its write offset around the 1 MiB ring twice: 0 wrong
     bytes; hipMemset / hipMemsetD32 fills at the same sizes right;
-  * the A1 queue gate (rocminfo, HSA and HIP vector adds of 10,000
-    dispatches, every queue size from 64 to 131,072 packets) and the A2
-    runtime probes (cache crossings, load paths, hostcall, copy churn
-    through pinned, registered and pageable memory, 16 threads on one
-    stream, kernels under queue eviction: 3.92 M launches across 4,773
+  * the queue checks of tools/gate/bringup (rocminfo, HSA and HIP vector
+    adds of 10,000 dispatches, every queue size from 64 to 131,072 packets)
+    and the probes of tools/gate/runtime (cache crossings, load paths,
+    hostcall, copy churn through pinned, registered and pageable memory,
+    16 threads on one stream, kernels under queue eviction: 3.92 M launches
+    across 4,773
     evictions) pass as with the stock library;
   * bandwidth and overlap (HIP, pinned buffer, two non-blocking streams):
     H2D 12.47 GiB/s at 64 MiB, 10.42 at 256 KiB, D2H 13.32, a 1 GiB copy

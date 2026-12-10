@@ -82,14 +82,15 @@ Measured on b11232, in the image built with this patch:
   for all eight, generation 40.21 / 40.13 tok/s, prompts 314-320 tok/s in
   both. No GPU fault.
 
-VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
-b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
-136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
-4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
-the shapes these kernels serve (rocprof shows every instance running).
-Unpatched b12734 is measured against the same set in the same session;
-its tile kernel lacks patches 101 and 128, so the "before" figures of the
-prompt kernels are slower than the tile kernel those patches give.
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), the
+phase B5 image (docs/migration/results/b5.md), which carries patches 102,
+129, 130, 131, 136, 144 and 145: test-backend-ops test -b ROCm0 passes
+21004/21004 (all 4370 FLASH_ATTN_EXT cases among them) and 2051 added
+FLASH_ATTN_EXT cases at the shapes these kernels serve (rocprof shows every
+instance running). Unpatched b12734 is measured against the same set in the
+same session; its tile kernel lacks patches 101 and 128, so the "before"
+figures of the prompt kernels are slower than the tile kernel those patches
+give.
 
 On b12734, test-backend-ops perf, 2 K/V heads x 8 query heads, q8_0, 512
 queries, ms per layer, unpatched -> patched:
@@ -99,15 +100,18 @@ queries, ms per layer, unpatched -> patched:
 
 Gemma 4 26B-A4B through llama-server with Ollama 0.40.19's arguments for the
 64k tag, no desktop session, prompt tok/s at ~2,000 / ~8,000 tokens: 25.1 /
-23.3 unpatched -> 28.5 / 28.5 with every B5 patch. Prompt reading on b12734 is
-still bound by the quantized matrix multiplication that patch 100 speeds up.
+23.3 unpatched -> 28.5 / 28.5 with every phase B5 patch. Prompt reading on
+b12734 is still bound by the quantized matrix multiplication that patch 100
+speeds up.
 
 b12973
 ------
-The host check also declines an attention bias (src[6]/src[7], new in
-b12973). b12973's GCN sparse gather at head size 512 needs a GQA ratio of 16
-or more, so Gemma 4 (GQA 8) never reaches it.
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+The host check also declines an attention bias (src[6]/src[7], new in b12973).
+b12973's GCN sparse gather at head size 512 needs a GQA ratio of 16 or more,
+so Gemma 4 (GQA 8) never reaches it. Re-verified on an RX 590 with b12973
+(2026-12-08, docs/migration/results/b9.md): correct (test-backend-ops, KL
+divergence against the CPU) and in use; end-to-end speed at the b12734 level,
+its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh b/ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh
 new file mode 100644

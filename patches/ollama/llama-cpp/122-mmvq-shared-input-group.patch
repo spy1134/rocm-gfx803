@@ -85,7 +85,10 @@ same variant as b12973's mul_mat_vec_q (warp_reduce_sum with only lane 0
 used), which gives the same sum.
 
 The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
 --- a/ggml/src/ggml-cuda/fusion.cu

@@ -37,7 +37,8 @@ loop does. Shapes with H*W a multiple of 4 compile to the same code as
 before.
 
 Verified on an RX 590 (gfx803), MIOpen built from this tree with the image's
-compiler and bind-mounted into rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
+compiler and bind-mounted into an earlier build of the base
+image (phase A4, docs/migration/results/a4.md):
 
   tools/gate/miopen/bn_fwd_train (forward training against float64; 11 shapes)
     without this patch : 6 wrong, every shape with H*W >= 4096 and
@@ -56,7 +57,8 @@ compiler and bind-mounted into rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
     without this patch : 5 fail (-s 0 at 65x65, 2x3x129x129, 65x66, 65x67)
     with this patch    : 30 of 30 pass
 
-In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch:
+In the base image built with this patch (phase A5,
+docs/migration/results/a5.md):
 bn_fwd_train 11 of 11, bn_bwd_sweep 90 of 90, bn_drv.sh 30 of 30.
 
 diff --git a/src/kernels/MIOpenBatchNormBwdSpatial.cpp b/src/kernels/MIOpenBatchNormBwdSpatial.cpp

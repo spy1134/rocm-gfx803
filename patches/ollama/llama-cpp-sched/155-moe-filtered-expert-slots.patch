@@ -79,16 +79,16 @@ peak does not rise (figures below).
 Switch: GGML_SCHED_FILTERED_SLOTS=0 keeps the filtered copy on the compute
 stream and the threshold at 4 (the copy order stays).
 
-Measured on real hardware with llama.cpp b12734 (RX 590, ROCm 10.2 R5
-base, B8p's patch set up to 154), first with the patched libllama and libggml-base mounted into
-b8pr5-ollama:b12734-r5, then in the image built by
-migration/ov/Dockerfile.ov (ov-ollama:b12734-r5: the same KL divergence
-digits, test-backend-ops result and greedy texts; Qwen3.6 35B prompt
-times within 0.5% of the mounted libraries, three runs each, alternating);
-Gemma 4 26B-A4B-it
-heretic-ara i1-Q4_K_M and Qwen3.6 35B-A3B heretic, llama-server with the
-arguments Ollama passes for their tags, MoE list cache with all misses on
-the CPU, no desktop):
+Measured on real hardware with llama.cpp b12734 (RX 590,
+the ROCm 10.2 base image of phase R5, every patch of this set up to 154;
+results in docs/migration/results/ov.md), first with the patched libllama and
+libggml-base mounted into the phase B8p image built on that base, then in an
+Ollama image built with this patch (the same KL divergence digits,
+test-backend-ops result and greedy texts; Qwen3.6 35B prompt times within
+0.5% of the mounted libraries, three runs each, alternating); Gemma 4
+26B-A4B-it heretic-ara i1-Q4_K_M and Qwen3.6 35B-A3B heretic, llama-server
+with the arguments Ollama passes for their tags, MoE list cache with all
+misses on the CPU, no desktop):
 - test-backend-ops MUL_MAT_ID 1077/1077. KL divergence against the CPU
   backend's logits, every statistic line bit-identical to the image without
   this patch: default batch (whole tensors) Gemma 4 0.035550, Qwen3.6 35B
@@ -117,7 +117,8 @@ the CPU, no desktop):
   unchanged (Qwen3.6 35B 35.4 and 37.0 -> 36.9 and 37.0 tok/s, Gemma 4
   31.9 -> 31.9).
   The unpatched image reads these prompts at the 6.4.4 stack's speed
-  (b8p-ollama:b12734 on the same host, within -6 .. +2%).
+  (the phase B8p image on the ROCm 6.4.4 base, docs/migration/results/b8p.md,
+  on the same host, within -6 .. +2%).
 - VRAM with a ubatch below the threshold (Qwen3.6 35B -ub 64, Gemma 4
   -ub 48; fit target 787 MiB, no desktop), unpatched -> patched: MoE cache
   5,102 -> 4,474 and 4,373 -> 3,556 MiB, compute buffer with the slots
@@ -140,7 +141,10 @@ different experts from one device copy; for them the scheduler uploads the
 whole tensor into the slot on the copy stream instead, which serves every
 pass.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp

@@ -73,7 +73,8 @@ GGML_CUDA_GCN4_MMVQ_PAIRS=0 keeps the old dot products, for comparison.
 VERIFIED
 --------
 Verified on an RX 590 with libggml-hip.so built from b12973 with this set
-(mounted into the B9 image):
+(mounted into the Ollama image of phase B9; results in
+docs/migration/results/p3.md):
 - test-backend-ops: MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099; with
   GGML_CUDA_GCN4_MMVQ_PAIRS=0, MUL_MAT q4_K 144/144.
 - Qwen3.5 9B (Q4_K_M: q4_K and q6_K), llama-perplexity against the CPU

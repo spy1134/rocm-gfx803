@@ -54,8 +54,8 @@ without the patch 0.005427 +- 0.000205, 96.53% (within one standard
 error); default batch 0.005155.
 
 NOT YET RE-VERIFIED ON REAL HARDWARE for speed (the head-128 bounds were
-measured with patch 133's reductions in the head-128 tiles, which the
-reworked 133 keeps; a crossover run with the final library is owed).
+measured with patch 133's reductions in the head-128 tiles, which the reworked
+133 keeps; the crossover has not been measured again with the final library).
 
 b12973
 ------

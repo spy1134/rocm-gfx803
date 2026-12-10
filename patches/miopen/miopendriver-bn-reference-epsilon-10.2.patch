@@ -24,7 +24,8 @@ statistics, where it is not used. MIOpen's library is not changed.
 
 Verified on an RX 590 (gfx803) with tools/gate/miopen/bn_drv.sh (the 30
 commands of tools/correctness-suite/miopen/bn_bwd_driver_cmds.txt), against
-MIOpen built from this tree in rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
+MIOpen built from this tree in an earlier build of the base
+image (phase A4, docs/migration/results/a4.md):
 
   without this patch : all 15 -s 0 commands fail, including H*W of 32x32,
                        64x64 and 128x128 (dx 4.6e-4 to 5.6e-4); the 15 -s 1
@@ -35,7 +36,8 @@ MIOpen built from this tree in rocm-gfx803:rocm10.2-a4 (cfe615bbad16):
 The gtest files are not built by this repository; their two call sites were
 changed by hand and not compiled.
 
-In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+In the base image built with this patch (phase A5,
+docs/migration/results/a5.md),
 bn_drv.sh passes 30 of 30.
 
 diff --git a/driver/bn_driver.hpp b/driver/bn_driver.hpp

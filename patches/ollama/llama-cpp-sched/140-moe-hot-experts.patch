@@ -68,8 +68,8 @@ The CPU and the GPU quantize an expert's input differently (q8_K, q8_1),
 so a cached expert's output differs slightly from the CPU's, as it does for
 experts in resident layers.
 
-Measured on real hardware with llama.cpp b12734 (RX 590, image
-b3-ollama:b12734 f193b22cb8e8, no desktop session):
+Measured on real hardware with llama.cpp b12734 (RX 590, the phase B3 image, docs/migration/results/b3.md, no desktop
+session):
 - llama-perplexity at -ub 1 (every token a one-token decode) against CPU
   logits, list cache sized by the fit: Gemma 4 26B-A4B mean KLD 0.010896 ±
   0.001111 (b11232 with its hot experts: 0.010364 ± 0.001011; b12734 with
@@ -100,13 +100,13 @@ host tensor would be uploaded by the copy callback for every layer of
 every token, with a split boundary in front of each layer's lookup; on
 the device the one-token lookup reads it in the same split as the cached
 experts. The CPU map stays on the host, where the CPU reads it. The
-measurements above are of image b3-ollama:b12734, which kept the slot map
-on the host.
+measurements above are of the phase B3 image, which kept the slot map on
+the host.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08), slot map on
-the device: the list cache is the gate's speed configuration, and Gemma 4
-(which reads the new scale banks) and Qwen3.6 35B give KL divergence and
-speed at the b12734 level.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md), slot map on the device: the list cache is the
+gate's speed configuration, and Gemma 4 (which reads the new scale banks) and
+Qwen3.6 35B give KL divergence and speed at the b12734 level.
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 --- a/common/arg.cpp

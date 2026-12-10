@@ -46,18 +46,18 @@ different order than mul_mat_vec_f's, so the results change in the last bits.
 
 MEASURED
 --------
-Measured on real hardware with llama.cpp b12973 (RX 590, ROCm 10.2 R5 base,
-B9's patch set), first with the patched libggml-hip mounted into
-b9-ollama:b12973-r5, then in the image built by migration/p2/Dockerfile.p2
-(p2-ollama:b12973-r5: the same test-backend-ops result, KL-divergence lines
-and greedy texts). Qwen4-35B-A3B (OpenUncensored Q4_K_M, the base model's
+Measured on real hardware with llama.cpp b12973 (RX 590, the ROCm 10.2 base
+image of phase R5, the patch set of phase B9), first with the patched
+libggml-hip mounted into the Ollama image of phase B9, then in an Ollama
+image built with this patch (the same test-backend-ops result,
+KL-divergence lines and greedy texts); results in
+docs/migration/results/p2.md. Qwen4-35B-A3B (OpenUncensored Q4_K_M, the base model's
 tensor shapes), llama-server with -fit, a 1536 MiB fit target, 16k context,
 f16 cache, no desktop; two rounds at a load average <= 4.
 
 - test-backend-ops MUL_MAT and DSV4_HC_* 5911/5911, with the kernel on and
-  with GGML_CUDA_GCN4_BF16_MMVF=0; the BF16 cases of
-  migration/p2/tbo-p2-cases.patch (Qwen4's hc shapes at one and two columns,
-  the whole mix/combine chain) included.
+  with GGML_CUDA_GCN4_BF16_MMVF=0; added test-backend-ops cases for Qwen4's hc shapes in BF16 (one and two
+  columns, the whole mix/combine chain; not published) included.
 - KL divergence against the CPU backend's logits (512-token chunks): -ub 1
   0.013662 -> 0.013535 (same top token 96.57 -> 96.77%); -ub 2 with 162
   0.013950 -> 0.013724.

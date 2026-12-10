@@ -29,13 +29,19 @@ after the call. GGML_SCHED_HOST_READ_EVENT=0 synchronizes as before.
 Nothing is computed differently: the same copies and kernels run in the
 same order on the device stream.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+Measured on b12734 (RX 590, the phase B3 image,
+docs/migration/results/b3.md; patch 140's list cache with CPU share 1,
+llama-server, six greedy prompts, one run each): generation 24.42 against
+24.33 tok/s without the event (Gemma 4 26B-A4B), 26.79 against 26.75
+(Qwen3.6 35B-A3B), the same text with and without. The gain measured on
+b11232 (+5-8%) does not show there.
 
-Measured on b12734 (RX 590, image b3-ollama:b12734 f193b22cb8e8, patch 140's
-list cache with CPU share 1, llama-server, six greedy prompts, one run each):
-generation 24.42 against 24.33 tok/s without the event (Gemma 4 26B-A4B),
-26.79 against 26.75 (Qwen3.6 35B-A3B), the same text with and without. The
-gain measured on b11232 (+5-8%) does not show here.
+The patch stays in the set because patches 151, 154 and 155 build on its
+event machinery. On an RX 590 with b12973 it is covered as part of the
+whole set: by the full test-backend-ops suite against the CPU, by KL
+divergence against the CPU and by the end-to-end parity runs of the shipped
+image (docs/migration/results/b9.md, m2.md). Its own gain was not measured
+on b12973.
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp

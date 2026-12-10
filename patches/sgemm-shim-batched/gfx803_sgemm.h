@@ -4,32 +4,35 @@
 //
 // WHY
 // ---
-// rocBLAS's Tensile fp32 GEMMs return wrong results on gfx803 with
-// rocblas_status_success. The first call on a fresh handle is right; later
-// calls are intermittently wrong, in anywhere from ~1% to ~100% of output
-// elements, for every shape class tried (8x8x8, 40x72x800, 128x128x1024,
-// 512^3, 768x768x3072) and for all 55 solutions rocblas_gemm_ex_get_solutions
-// returns. rocBLAS built from rocm-5.7.0, the last release that supported
-// gfx803, does the same. The cause is rocBLAS's device memory pool: it reuses
-// memory as GlobalSplitU (split-K) scratch without re-zeroing it, and gfx803's
-// split-K reduction accumulates into that scratch with a software
-// compare-and-swap loop (GCN3 has no float atomic add) that assumes it starts
-// at zero. Running Tensile's kernels on a private handle with a self-zeroed
-// workspace is correct too, but measured slower than this kernel at every
-// size up to 2048^3, because of the per-call zeroing.
+// These kernels are faster than rocBLAS's own on gfx803. With ROCm 10.2's
+// rocBLAS built for gfx803, fp32 GEMMs in the TN layout that nn.Linear issues
+// run 2.4-2.9x slower through Tensile than here (1.3-1.7 against 3.2-4.7
+// TFLOPS on SD1.5/SDXL's linear shapes) and fp16 ones 1.7-2.3x slower; both
+// give right results. Measured through PyTorch on an RX 590
+// (docs/migration/results/a4.md, section 8).
 //
-// Without this kernel, SD1.5 LoRA training on gfx803 trains on wrong numbers:
-// attention backward (torch.bmm/baddbmm, rocblas_*gemm_strided_batched*) at
-// 8x64x64, d=160 is wrong on 4 or 5 of 5 runs, and training loss sits near
-// 3-4 instead of 0.1-0.2. To reproduce, compare that attention's forward and
-// backward on the GPU against a float64 CPU reference over several runs with
-// fresh inputs, with GFX803_SGEMM_SHIM_DISABLE=1 and without.
+// Tensile's results were wrong on gfx803 on the stock runtime (measured on
+// ROCm 6.4.4; rocBLAS built from rocm-5.7.0, the last release that supported
+// gfx803, did the same): the first call on a fresh handle right, later calls
+// intermittently wrong in ~1% to ~100% of output elements, for every shape
+// class tried (8x8x8, 40x72x800, 128x128x1024, 512^3, 768x768x3072) and all 55
+// solutions rocblas_gemm_ex_get_solutions returns, with
+// rocblas_status_success. The cause is the per-CU vector L1 cache, which the
+// stock runtime does not drop between kernel dispatches on gfx7/8: a kernel
+// that reads memory rocBLAS's pool, a copy or a split-K GEMM's partners have
+// just rewritten can be served the old contents from stale lines.
+// patches/clr/clr-gfx8-tc-invalidate-10.2.patch fixes that in libamdhip64, and
+// with it rocBLAS's own Tensile path is right on every shape tried (the same
+// 138 calls as these kernels, a4.md section 3). These kernels use no split-K
+// and no scratch memory, so they were right on the stock runtime as well:
+// without them and without the cache fix, SD1.5 LoRA training on gfx803
+// trained on wrong numbers (attention backward, torch.bmm/baddbmm at 8x64x64,
+// d=160, wrong on 4 or 5 of 5 runs; loss near 3-4 instead of 0.1-0.2).
 //
 // WHAT
 // ----
 // Two tile routines, both 16x16-thread workgroups with A and B staged through
-// LDS one 16-deep K slice at a time, and no split-K and no scratch memory, so
-// the failure above has nothing to act on:
+// LDS one 16-deep K slice at a time, and no split-K and no scratch memory:
 //   gfx803_sgemm_tile:      a 16x16 tile of C, one output per thread.
 //   gfx803_sgemm_tile_p<P>: a (16P)x(16P) tile of C, a PxP block of outputs
 //                           per thread; P = 2 and P = 4 are used.

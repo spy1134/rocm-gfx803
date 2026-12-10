@@ -1,47 +1,23 @@
 // LD_PRELOAD shim: intercepts rocblas_sgemm / rocblas_gemm_ex and routes the
-// standard-algo fp32 path to gfx803_sgemm.h instead of rocBLAS/Tensile's own
-// kernels, which are unreliable on gfx803 for every shape tested so far --
-// see gfx803_sgemm.h's header comment for the full investigation.
+// standard-algo fp32 path to gfx803_sgemm.h's kernel instead of rocBLAS/Tensile's
+// own kernels (see gfx803_sgemm.h for why, and for its speed against rocBLAS).
 //
-// SCOPE: as of this patch, this intercepts ALL standard-algo f32
-// rocblas_sgemm/rocblas_gemm_ex calls, not just specific proven-broken
-// shapes -- there is no known-good subset to preserve Tensile's speed for
-// yet. Everything else (other dtypes, batched calls, explicit
-// solution_index requests, non-standard algo) falls through untouched to
-// the real rocBLAS symbol via dlsym(RTLD_NEXT, ...), so this only affects
-// the path it has actually replaced and verified.
+// SCOPE: it intercepts all standard-algo f32 rocblas_sgemm/rocblas_gemm_ex
+// calls, not only some shapes. Everything else (other dtypes, batched calls,
+// explicit solution_index requests, non-standard algo) falls through
+// untouched to the real rocBLAS symbol via dlsym(RTLD_NEXT, ...).
 //
-// NOTE 1: tools/repros/rocblas_sweep.cpp's overnight matrix scan (see docs/history/KERNEL_BUGS-6.4.4.md)
-// found that every explicitly-selected Tensile solution (via
-// rocblas_gemm_algo_solution_index) came back clean for shapes with
-// min(M,K,N) >= 256. This looked like grounds to narrow the shim's scope to
-// only small shapes -- but direct testing disproved it: the *default*
-// dispatch path (algo=standard, solution_index=0, i.e. what every real
-// caller actually uses) still corrupts large shapes like 768x768x3072
-// (up to 1.4 magnitude error) even though all 55 solutions test clean when
-// selected explicitly. rocBLAS's automatic solution-selection heuristic for
-// the default path evidently doesn't just pick one of the enumerated
-// solutions -- do not narrow this shim's scope based on the explicit
-// solution-index sweep data. Keep it blanket until the default-path
-// dispatch itself is understood.
+// On a runtime without the cache fix, selecting Tensile solutions explicitly
+// (rocblas_gemm_algo_solution_index) tested clean for min(M,K,N) >= 256 while
+// the default dispatch every real caller uses (algo=standard,
+// solution_index=0) still corrupted shapes such as 768x768x3072 by up to 1.4
+// in magnitude: explicit-selection results say nothing about which shapes are
+// safe there (tools/repros/rocblas_sweep.cpp, docs/history/KERNEL_BUGS-6.4.4.md).
 //
-// NOTE 2: the actual root cause (see docs/history/KERNEL_BUGS-6.4.4.md) is now understood:
-// rocBLAS's internal device memory pool reuses memory across GEMM calls as
-// GlobalSplitU (split-K) scratch space WITHOUT re-zeroing it, and gfx803's
-// GSU-reduction kernels accumulate into that space via a software
-// compare-and-swap loop (Polaris/GCN3 has no native float atomic-add) that
-// assumes it starts zeroed. A "proper" fix -- giving this shim its own
-// private rocblas_handle with a self-managed, self-zeroed workspace, using
-// AMD's real auto-tuned Tensile kernel instead of this hand-written one --
-// was built and verified correct, but BENCHMARKED SLOWER than this simple
-// kernel in every case tested (4x slower for tiny shapes due to fixed
-// per-call overhead, 20-46% slower for large shapes due to the
-// zeroing cost itself, up to 2048^3). This card appears to be memory-
-// bandwidth-bound for GEMM regardless of kernel sophistication, and/or
-// gfx803's Tensile "tuning" was never actually validated on real gfx803
-// hardware (unsupported since ROCm 6.0). Kept this simple kernel as the
-// shipped fix for that reason -- see git history / docs/history/KERNEL_BUGS-6.4.4.md for the
-// benchmark data and the abandoned private-handle approach.
+// Running Tensile's kernels on a private rocblas_handle with a self-zeroed
+// workspace was correct on that runtime but slower than this kernel at every
+// size up to 2048^3 (4x for tiny shapes, 20-46% for large ones), which is why
+// this kernel was used instead.
 #define ROCBLAS_BETA_FEATURES_API
 #include <rocblas/rocblas.h>
 #include <hip/hip_runtime.h>

@@ -2,18 +2,17 @@ ROCR-Runtime (rocm-systems tag therock-10.2, commit 43fa692e): map the AQL
 ring of a GFX7/GFX8 queue twice, back to back, as KFD expects, so that queues
 larger than 64 packets can be created on gfx803.
 
-VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in
-rocm-gfx803:rocm10.2-a1 (image id ca2ce858f9a0, all three patches,
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in an earlier build of
+the base image (phase A1, docs/migration/results/a1.md, all three patches,
 host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
 a fresh container, kernel log free of amdgpu and KFD messages after every
-step:
-hsa_queue_create succeeds for every size from 64 to 131072 packets (the
-agent's limit); rings of 64, 128 and 1024 packets filled exactly to
-capacity before one doorbell, twice round, complete; CLR logs
-"Created SWq=... size 16384" for the HIP queue. With the doorbell patch
-alone, hsa_queue_create succeeded at 64 packets and failed at every size
-from 128 to 16384 with HSA_STATUS_ERROR_OUT_OF_RESOURCES. The device-memory ring refusal has not
-run (no large BAR here; CLR asks for one only on gfx94x/gfx125x).
+step: hsa_queue_create succeeds for every size from 64 to 131072 packets (the
+agent's limit); rings of 64, 128 and 1024 packets filled exactly to capacity
+before one doorbell, twice round, complete; CLR logs "Created SWq=... size
+16384" for the HIP queue. With the doorbell patch alone, hsa_queue_create
+succeeded at 64 packets and failed at every size from 128 to 16384 with
+HSA_STATUS_ERROR_OUT_OF_RESOURCES. The device-memory ring refusal has not run
+(no large BAR here; CLR asks for one only on gfx94x/gfx125x).
 
 WHY
 ---

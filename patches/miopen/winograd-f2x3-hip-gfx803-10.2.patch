@@ -41,7 +41,8 @@ MIOPEN_DEBUG_CONV_HIP_WINOGRAD_F2X3=0 turns it off;
 MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvHipWinogradF2x3 forces it.
 
 Measured on an RX 590 (gfx803), MIOpen built from this tree with the image's
-compiler and bind-mounted into rocm-gfx803:rocm10.2-a4 (cfe615bbad16), with
+compiler and bind-mounted into an earlier build of the base
+image (phase A4, docs/migration/results/a4.md), with
 tools/gate/miopen/conv_drv.sh: the 17 3x3 convolutions of conv_check16.py
 (SD 1.5 UNet shapes, batch 1 and 2) through MIOpenDriver's Find, each verified
 against MIOpenDriver's CPU reference; kernel time summed over the 17 shapes,
@@ -63,7 +64,8 @@ A user find-db written by a MIOpen without this solver keeps returning its old
 choice for every convolution it has a record for; MIOpen 3.6 names its user
 database after its version, so a database of another version is not read.
 
-In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+In the base image built with this patch (phase A5,
+docs/migration/results/a5.md),
 with the solver forced (conv_drv.sh fp32|fp16 "1 2" ConvHipWinogradF2x3):
 34 of 34 runs verify in each type, fp32 error 2.2e-8 to 2.5e-7, fp16 1.3e-4
 to 3.9e-4; through Find, 51 of 51 in each type.

@@ -44,10 +44,10 @@ from 32 where it would serve four or eight. Conditions as in patch 129: no
 ALiBi, no logit softcap, no sinks, equal K and V head sizes, 16-byte aligned
 Q rows, any K/V type the tile kernel takes.
 
-Measured on an RX 590 on b11232, test-backend-ops perf, f16 K/V, mask, 4 K/V heads,
-GQA 1/2/4/7/8, 4-2048 queries, 512-16384 keys (300 shapes): geometric mean
-0.36x the time of the tile kernel; from 64 query rows GQA 1 and 7 run 6-15x
-faster, GQA 2, 4 and 8 1.4-2.2x. At model shapes, ms per call:
+Measured on an RX 590 on b11232, test-backend-ops perf, f16 K/V, mask, 4 K/V
+heads, GQA 1/2/4/7/8, 4-2048 queries, 512-16384 keys (300 shapes): geometric
+mean 0.36x the time of the tile kernel; from 64 query rows GQA 1 and 7 run
+6-15x faster, GQA 2, 4 and 8 1.4-2.2x. At model shapes, ms per call:
 
                                    keys   queries   before   after    TFLOPS
     Qwen3.6 35B-A3B, Coder-Next      512    512       2.74     1.42  1.6 -> 3.0
@@ -77,29 +77,30 @@ up to 4.8e-5 for the tile kernel (geometric mean 0.008x). Against the CPU
 with f16 K and V it is 1.07x the tile kernel's on geometric mean, because
 that reference accumulates the output in fp16 and rounds Q to fp16.
 
-Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
-passes all 3982 cases against the CPU backend, plus 423 added cases at head
-size 256 (GQA 1, 2, 3, 4, 8, two sequences, 16-512 queries around the 32-
-and 48-row block edges, 113 / 512 / 1000 keys, with and without a mask, q8_0
-K/V at 4096 and 8192 keys, 16 heads at 1024 queries), 90 with f32 K/V, and
-patches 129's and 130's 2150 (one of those, head size 128 with a fully masked
-row and split K/V, fails with and without this patch). To reproduce, build
-llama.cpp b12734 with GGML_HIP=ON and AMDGPU_TARGETS=gfx803, then run with
-and without the patch:
+Verified on an RX 590 on b11232: test-backend-ops test -b ROCm0 -o
+FLASH_ATTN_EXT passes all 3982 cases against the CPU backend, plus 423 added
+cases at head size 256 (GQA 1, 2, 3, 4, 8, two sequences, 16-512 queries
+around the 32- and 48-row block edges, 113 / 512 / 1000 keys, with and without
+a mask, q8_0 K/V at 4096 and 8192 keys, 16 heads at 1024 queries), 90 with f32
+K/V, and patches 129's and 130's 2150 (one of those, head size 128 with a
+fully masked row and split K/V, fails with and without this patch). To
+reproduce, build llama.cpp b12734 with GGML_HIP=ON and AMDGPU_TARGETS=gfx803,
+then run with and without the patch:
 
     test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT
     llama-server -m <Qwen3.5 9B> -c 16384 -ngl 99 -fa on -ctk q8_0 -ctv q8_0
         (send a 13,000-token prompt; the response's timings give the
         prompt time)
 
-VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), image
-b5-ollama:b12734 (8a16e160d402), which carries patches 102, 129, 130, 131,
-136, 144 and 145: test-backend-ops test -b ROCm0 passes 21004/21004 (all
-4370 FLASH_ATTN_EXT cases among them) and 2051 added FLASH_ATTN_EXT cases at
-the shapes these kernels serve (rocprof shows every instance running).
-Unpatched b12734 is measured against the same set in the same session;
-its tile kernel lacks patches 101 and 128, so the "before" figures of the
-prompt kernels are slower than the tile kernel those patches give.
+VERIFIED ON REAL HARDWARE (RX 590) on llama.cpp b12734 (Ollama 0.40.19), the
+phase B5 image (docs/migration/results/b5.md), which carries patches 102,
+129, 130, 131, 136, 144 and 145: test-backend-ops test -b ROCm0 passes
+21004/21004 (all 4370 FLASH_ATTN_EXT cases among them) and 2051 added
+FLASH_ATTN_EXT cases at the shapes these kernels serve (rocprof shows every
+instance running). Unpatched b12734 is measured against the same set in the
+same session; its tile kernel lacks patches 101 and 128, so the "before"
+figures of the prompt kernels are slower than the tile kernel those patches
+give.
 
 On b12734, test-backend-ops perf, mask, ms per call, unpatched -> patched
 (131's lone effect):
@@ -124,13 +125,14 @@ Patch 129's host check declines an attention bias (src[6]/src[7], new in
 b12973) and kv_rows for this kernel too. The kernel reads every mask column,
 so the n_kv_max hint that sparse attention sets (Qwen4's QSA layers) needs
 nothing here; b12973's GCN sparse gather in the tile kernel runs where these
-kernels decline. Qwen4's QSA layers (head size 256, 16 query and 2 K/V
-heads, a mask that keeps about 2,048 of the cached keys) reach this kernel
-for prompt batches. It reads all cached keys, where b12973's tile kernel
-gathers only the kept ones once the cache holds 4,096 keys and the selection
-is under an eighth of it; at long contexts the gather may be faster. Not
-measured.
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+kernels decline. Qwen4's QSA layers (head size 256, 16 query and 2 K/V heads,
+a mask that keeps about 2,048 of the cached keys) reach this kernel for prompt
+batches. It reads all cached keys, where b12973's tile kernel gathers only the
+kept ones once the cache holds 4,096 keys and the selection is under an eighth
+of it; at long contexts the gather may be faster. Not measured. Re-verified on
+an RX 590 with b12973 (2026-12-08, docs/migration/results/b9.md): correct
+(test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed
+at the b12734 level, its own gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh b/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh
 --- a/ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh

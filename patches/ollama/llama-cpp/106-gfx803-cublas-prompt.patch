@@ -68,13 +68,13 @@ WHAT
    ggml_cuda_mul_mat_cublas before mmq is considered.
 
 Re-verified on an RX 590 with llama.cpp b12734, development build of this
-patch on top of the B2 set (libggml-hip.so md5 7a55fb0d6805) in image
-b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT 2804/2804 against
-the CPU backend, with 80 added cases at 127-2048 columns for ten quantized
-types (and 8192-row outputs). llama-bench, flash attention on, q8_0 KV
-cache, without -> with the patch: Qwen3.6 35B-A3B Q4_K_M, every expert in
-system RAM (-ncmoe 99), pp512 46.1 -> 156.5 tok/s (its dense projections;
-the expert matmuls are 118's).
+patch on top of the phase B2 patch set in the phase B2 image
+(docs/migration/results/b2.md): test-backend-ops MUL_MAT 2804/2804 against the
+CPU backend, with 80 added cases at 127-2048 columns for ten quantized types
+(and 8192-row outputs). llama-bench, flash attention on, q8_0 KV cache,
+without -> with the patch: Qwen3.6 35B-A3B Q4_K_M, every expert in system RAM
+(-ncmoe 99), pp512 46.1 -> 156.5 tok/s (its dense projections; the expert
+matmuls are 118's).
 
 b12973
 ------
@@ -92,7 +92,10 @@ src1, which b12973 now passes to the matmul paths, is converted to fp32
 before the padded copy. Qwen4 35B-A3B's dense Q4_K projections take
 item 4 in prompt batches of 128 tokens and more.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
 --- a/ggml/src/ggml-cuda/convert.cu

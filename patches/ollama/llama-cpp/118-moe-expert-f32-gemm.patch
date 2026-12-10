@@ -98,16 +98,16 @@ patch and 0.01070 +- 0.00051 with mmq, PPL 13.350 and 13.384 (CPU
 13.355), same top token 95.64% and 95.29%.
 
 Re-verified on an RX 590 with llama.cpp b12734, development build on top of
-the B2 set, 106, 127 and 137 (libggml-hip.so md5 f469599cfad4) in image
-b2-ollama:b12734 (32e23e2b7e94): test-backend-ops MUL_MAT_ID 1160/1160
-against the CPU backend, with 83 added cases (Qwen3.6 35B-A3B's and Gemma 4
-26B-A4B's expert shapes at 300-2048 tokens, last tiles of 1-64 tokens,
-broadcast activations) for Q4_K, Q6_K, Q5_0 and Q8_0. llama-bench, Qwen3.6
-35B-A3B Q4_K_M, -ncmoe 99, without -> with the patch: pp2048 in one
-2048-token batch 53.0 -> 259.8 tok/s, pp512 156.5 -> 169.2. Against CPU
-logits with every B4 patch (llama-perplexity, 2 chunks of 2048 tokens,
-512-token batches): mean KLD 0.005015, same top token 96.58% (without the
-B4 patches: 0.004888, 96.48%).
+the phase B2 patch set, 106, 127 and 137 in the phase B2 image
+(docs/migration/results/b2.md): test-backend-ops MUL_MAT_ID 1160/1160 against
+the CPU backend, with 83 added cases (Qwen3.6 35B-A3B's and Gemma 4 26B-A4B's
+expert shapes at 300-2048 tokens, last tiles of 1-64 tokens, broadcast
+activations) for Q4_K, Q6_K, Q5_0 and Q8_0. llama-bench, Qwen3.6 35B-A3B
+Q4_K_M, -ncmoe 99, without -> with the patch: pp2048 in one 2048-token batch
+53.0 -> 259.8 tok/s, pp512 156.5 -> 169.2. Against CPU logits with every phase
+B4 patch (llama-perplexity, 2 chunks of 2048 tokens, 512-token batches): mean
+KLD 0.005015, same top token 96.58% (without the phase B4 patches: 0.004888,
+96.48%).
 
 b12973
 ------
@@ -124,7 +124,10 @@ upstream's path. Qwen4 35B-A3B's Q4_K and Q6_K experts take this path in
 prompt batches large enough for 16 tokens per expert on average (256
 experts, 8 used: 512 tokens and more).
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
 new file mode 100644

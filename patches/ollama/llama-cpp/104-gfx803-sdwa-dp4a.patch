@@ -64,7 +64,7 @@ q8_0 helpers shared by mmq and mmvq take a plain template flag, which
 mmq-vec-dot.cuh sets. Other architectures compile exactly what they did
 before.
 
-Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94), against
+Re-verified on an RX 590 with llama.cpp b12734, the phase B2 image (docs/migration/results/b2.md), against
 the same build without this set: mul_mat_vec_q kernels above 128 VGPRs
 65 -> 12 (the 12: NVFP4 and IQ4_XS at 3-8 columns, which keep the byte-wise
 product, and q2_K at 5 columns at 143), spilling 2 -> 0; full
@@ -90,7 +90,11 @@ the SDWA forms on gfx803; the call sites this patch switches to the plain
 form are unchanged upstream. Compiled for gfx803 with the ROCm 10.2
 compiler.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE with b12973.
+On an RX 590 with b12973 this patch is covered as part of the whole set, not
+on its own: by the full test-backend-ops suite against the CPU (22431 of
+22431), by KL divergence against the CPU and by the end-to-end parity runs of
+the shipped image (docs/migration/results/b9.md, m2.md). Its own gain was not
+re-measured on b12973.
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 --- a/ggml/src/ggml-cuda/common.cuh

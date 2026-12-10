@@ -2,14 +2,15 @@ ROCm-Device-Libs (ockl), ROCm 10.2 (llvm-project therock-10.2): on gfx8,
 device-side updates of an HSA signal never change its value, so device printf,
 assert() messages and every other hostcall service hang forever.
 
-VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in rocm-gfx803:rocm10.2-a2
-(sha256:1f5a0c11221d907b22fee1e364f3de8dda2cbc356f92f011c5887851160047e2):
-tools/gate/runtime/hostcall.hip, built with the image's hipcc, printf from one lane
-and from 64 lanes, three launches each: every line printed and every
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-11-30, in an earlier build of
+the base image (phase A2, docs/migration/results/a2.md):
+tools/gate/runtime/hostcall.hip, built with the image's hipcc, printf from one
+lane and from 64 lanes, three launches each: every line printed and every
 hipDeviceSynchronize returned. Its code object has the returning
-flat_atomic_add_x2 ... glc in every hostcall path; built against the stock ockl
-it has the no-return form. Not run on the card: assert(), and runtime-compiled
-kernels (hiprtc), which link comgr's embedded ockl (see below).
+flat_atomic_add_x2 ... glc in every hostcall path; built against the stock
+ockl it has the no-return form. Not run on the card: assert(), and
+runtime-compiled kernels (hiprtc), which link comgr's embedded ockl (see
+below).
 
 WHY
 ---

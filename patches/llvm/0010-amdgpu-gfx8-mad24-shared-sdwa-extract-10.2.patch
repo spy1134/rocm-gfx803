@@ -75,7 +75,7 @@ v_mul_i32_i24_sdwa and two adds, this patch one v_bfe_i32 and two
 v_mad_i32_i24, and the option set to 0 the stock code again.
 
 VERIFICATION
-Compile level, gfx803, this patch on the R3 tree (0001-0009): llc builds; the
+Compile level, gfx803, this patch on top of 0001-0009: llc builds; the
 new test passes on all three RUN lines; CodeGen/AMDGPU lit has no failure that
 the tree without this patch does not have (with the two regenerated idot
 tests); the probe gives v_bfe_i32 + 2

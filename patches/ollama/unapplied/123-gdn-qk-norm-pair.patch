@@ -31,18 +31,17 @@ WHAT
 ----
 ggml_cuda_try_deferred_fusion also calls ggml_cuda_try_rms_norm_scale_pair.
 ggml_cuda_match_rms_norm_scale_pair matches, at an RMS_NORM, two RMS_NORM ->
-SCALE pairs that ggml_cuda_can_fuse would each take for the fused
-rms_norm * scale kernel, separated only by views, whose inputs are one
-token of f32 rows with contiguous elements, the same shape, strides and eps,
-and whose outputs are contiguous. Neither output may overlap the other pair's input or the other
-output, since the second pair now runs while the first pair's input is
-still being read. ggml_cuda_op_rms_norm_scale_pair launches
-rms_norm_scale_pair_f32 with blockIdx.z over both tensors (2 x samples);
-each block selects its tensor, output and scale and runs the body of
-rms_norm_f32<block_size, false, false, true> on its row, with the block size
-that rms_norm_f32_cuda picks for the row length. Everything else runs as
-before, and GGML_CUDA_DISABLE_FUSION=1 turns this off with the other
-fusions.
+SCALE pairs that ggml_cuda_can_fuse would each take for the fused rms_norm *
+scale kernel, separated only by views, whose inputs are one token of f32 rows
+with contiguous elements, the same shape, strides and eps, and whose outputs
+are contiguous. Neither output may overlap the other pair's input or the other
+output, since the second pair now runs while the first pair's input is still
+being read. ggml_cuda_op_rms_norm_scale_pair launches rms_norm_scale_pair_f32
+with blockIdx.z over both tensors (2 x samples); each block selects its
+tensor, output and scale and runs the body of rms_norm_f32<block_size, false,
+false, true> on its row, with the block size that rms_norm_f32_cuda picks for
+the row length. Everything else runs as before, and GGML_CUDA_DISABLE_FUSION=1
+turns this off with the other fusions.
 
 Numerics are unchanged: every block runs the single-pair kernel's
 expressions in the same thread order with the same block reduction

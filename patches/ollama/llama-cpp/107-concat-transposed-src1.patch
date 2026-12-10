@@ -38,10 +38,10 @@ when src1's ne[1] is its contiguous index and dst is contiguous along dim
 0; the first ne00 columns of each dst row come from src0 in the same
 launch. Every other case keeps the existing kernels.
 
-Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734
-(32e23e2b7e94): test-backend-ops CONCAT passes, including upstream's
-transposed cases (v=16 and the DeltaNet conv-input shapes); rocprof of one
-2048-token Qwen3.6 35B-A3B chunk (llama-perplexity, default batch): the
+Re-verified on an RX 590 with llama.cpp b12734, the phase B2 image
+(docs/migration/results/b2.md): test-backend-ops CONCAT passes, including
+upstream's transposed cases (v=16 and the DeltaNet conv-input shapes); rocprof
+of one 2048-token Qwen3.6 35B-A3B chunk (llama-perplexity, default batch): the
 transposed concat 2.14 ms -> 0.29 ms per call (150 calls, 321 -> 43 ms),
 perplexity 5.2665 both ways.
 
@@ -50,7 +50,10 @@ b12973
 The diff carries over unchanged; concat.cu's dim-0 path is the same in
 b12973.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
 --- a/ggml/src/ggml-cuda/concat.cu

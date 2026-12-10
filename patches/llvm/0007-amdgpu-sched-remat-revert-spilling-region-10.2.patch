@@ -2,10 +2,15 @@ AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): the
 rematerialization stage of the GCN scheduler reverts a region whose new
 schedule spills
 
-NOT YET RE-VERIFIED ON REAL HARDWARE for correctness: no test of results has
-run on code from a compiler with this patch. The speed figures below come
-from a libLLVM built with 0001-0006 and this patch, placed into
-rocm-gfx803:rocm10.2-r1-toolchain.
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), for correctness: every base image
+built with this patch (phases R3 to R5, docs/migration/results/r3.md, r4.md
+and the R5 row of docs/migration/ROADMAP.md) passes the runtime, compiler,
+BLAS, MIOpen and PyTorch gate groups with their reference results, and every
+llama.cpp build compiled by it passes test-backend-ops against the CPU
+(22431 of 22431 on b12973, docs/migration/results/b9.md) with KL divergence
+at the level of the ROCm 6.4.4 stack. The speed figures below come from a
+libLLVM built with 0001-0006 and this patch, placed into the toolchain stage
+of an earlier build (phase R1, docs/migration/results/r1.md).
 
 Upstream: llvm/llvm-project 5eaa4e7e0d68 "[AMDGPU][Scheduler] Restore local
 spill rejection in occupancy mode" (#233979, October 2026), carried here

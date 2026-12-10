@@ -73,15 +73,14 @@ forward through the tokens; both GPU kernels sit about 0.01 KLD from the
 CPU, and this one stays within that spread.
 
 Re-verified on an RX 590 with llama.cpp b12734, development build on top of
-the B2 set, 106, 127, 137, 118 and 148 (libggml-hip.so md5 9e1378312c00) in
-image b2-ollama:b12734 (32e23e2b7e94). b12734's own kernel gives each column
-16 lanes (4 columns per wave), not a whole wave, and is already about four
-times faster than the kernel this patch was measured against, so the gain
-is smaller: llama-bench, Qwen3.6 35B-A3B Q4_K_M, -ncmoe 99, pp2048 in one
-2048-token batch 259.8 -> 268.6 tok/s (+3.4%), pp512 169.2 -> 173.4.
-test-backend-ops GATED_DELTA_NET 94/94 against the CPU backend (b12734's
-cases include head size 128 at 64-512 tokens, two sequences, GQA, KDA and
-snapshot slots).
+the phase B2 patch set, 106, 127, 137, 118 and 148 in the phase B2 image
+(docs/migration/results/b2.md). b12734's own kernel gives each column 16 lanes
+(4 columns per wave), not a whole wave, and is already about four times faster
+than the kernel this patch was measured against, so the gain is smaller:
+llama-bench, Qwen3.6 35B-A3B Q4_K_M, -ncmoe 99, pp2048 in one 2048-token batch
+259.8 -> 268.6 tok/s (+3.4%), pp512 169.2 -> 173.4. test-backend-ops
+GATED_DELTA_NET 94/94 against the CPU backend (b12734's cases include head
+size 128 at 64-512 tokens, two sequences, GQA, KDA and snapshot slots).
 
 b12973
 ------
@@ -94,7 +93,10 @@ to launch_gated_delta_net and this kernel. The fused cache store writes
 straight into the cache slot (state_slot_stride), which the column
 kernel already handles as an output stride.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu

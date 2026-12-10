@@ -21,13 +21,14 @@ compile time.
 Verified on an RX 590 (gfx803) with tools/correctness-suite/reduce_sweep
 (Sum and Prod over the middle axis of a 3-D tensor, reduced length 1 to 1000,
 against a float64 host reference), MIOpen built from this tree with the
-image's compiler and bind-mounted into rocm-gfx803:rocm10.2-a4
-(cfe615bbad16):
+image's compiler and bind-mounted into an earlier build of the base
+image (phase A4, docs/migration/results/a4.md):
 
   without this patch : all 8 Prod cases return 0 (cosine 0); Sum right
   with this patch    : 16 of 16 right
 
-In the image rocm-gfx803:rocm10.2-a5 (5820c54dfc92) built with this patch,
+In the base image built with this patch (phase A5,
+docs/migration/results/a5.md),
 reduce_sweep is right on 16 of 16.
 
 diff --git a/src/kernels/MIOpenReduceCalculation.cpp b/src/kernels/MIOpenReduceCalculation.cpp

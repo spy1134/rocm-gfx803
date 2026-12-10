@@ -35,12 +35,12 @@ To reproduce, run the llama-perplexity identity check of patch 133 with
 and without this patch, and rocprof --hip-trace --stats around llama-bench
 -p 0 -n 32 (GGML_CUDA_DISABLE_GRAPHS=1) for the per-call times.
 
-Re-verified on an RX 590 with llama.cpp b12734, image b2-ollama:b12734 (32e23e2b7e94):
-llama-perplexity at one-token batches (Qwen3.6 35B-A3B, 2 x 2048 tokens)
-gives the same per-chunk perplexity, KL divergence and top-token agreement
-as the build without it; test-backend-ops 21,004 of 21,004; MUL_MAT f32
-4096x14336 at one column 1064 -> 1015 us per run (two rounds). The
-router's per-call time under rocprof was not repeated.
+Re-verified on an RX 590 with llama.cpp b12734, the phase B2 image
+(docs/migration/results/b2.md): llama-perplexity at one-token batches (Qwen3.6
+35B-A3B, 2 x 2048 tokens) gives the same per-chunk perplexity, KL divergence
+and top-token agreement as the build without it; test-backend-ops 21,004 of
+21,004; MUL_MAT f32 4096x14336 at one column 1064 -> 1015 us per run (two
+rounds). The router's per-call time under rocprof was not repeated.
 
 b12973
 ------
@@ -48,7 +48,10 @@ The diff carries over unchanged. b12973's mul_mat_vec_f reads a BF16 src1
 only for BF16 and FP8 weights, so the fp32 loop this patch unrolls still
 reads f32 on both sides.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
 
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 --- a/ggml/src/ggml-cuda/mmvf.cu

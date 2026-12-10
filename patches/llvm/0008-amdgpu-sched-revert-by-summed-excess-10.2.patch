@@ -5,9 +5,16 @@ scheduling, the scheduler keeps the schedule that keeps fewer registers above
 the register file over the region, not the one with the lower peak. The
 option is off by default; the default code is upstream's.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE: the figures below are compile-level
-(instruction counts, scratch size, register pressure); no kernel built with
-this rule on has run on a card, for correctness or for speed.
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), for correctness: the Ollama image
+compiles llama.cpp's device code with the rule on (HIP_DEVICE_FLAGS in
+Dockerfile-Ollama), and every such build passes test-backend-ops against the
+CPU (21004 of 21004 on b12734, 22431 of 22431 on b12973) with KL divergence
+unchanged by the flag (docs/migration/results/a8.md, b9.md, m2.md). Its own
+speed effect could not be separated on the card: builds with and without the
+rule time the same within the noise (a8.md, attention cases within 4% in 43
+of 44), so the gain shown below is compile-level (instruction counts,
+scratch size, register pressure). Library code of the base image is built
+with the rule off and is upstream's code byte for byte.
 
 Generic: the decision is in the GCN scheduler and does not depend on the
 target. gfx803 shows the gain because llama.cpp's flash-attention tile
@@ -114,7 +121,7 @@ instructions against 14,793 and 27,033 with 6.4.4), whose input order spills
 as much as the schedule.
 Of llama.cpp's 9,598 HIP kernels, the first 2,933 were compared with the rule
 on: 15 change, 14 with fewer instructions (7,538 in all), one with 6 more;
-static scratch accesses 51,754 -> 46,919. The others are not compared yet.
+static scratch accesses 51,754 -> 46,919. The rest were not compared.
 gfx900 build of the same source: code unchanged.
 With the rule off, the five LLVM tests above give byte for byte the code of
 the compiler without this patch.

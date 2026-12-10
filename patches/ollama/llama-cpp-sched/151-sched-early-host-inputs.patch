@@ -62,19 +62,23 @@ Off switch
 GGML_SCHED_EARLY_HOST_INPUTS=0 computes every split as one graph and
 copies the inputs it writes when the next split starts.
 
-Verified on an RX 590 with llama.cpp b12734 (correctness only): llama-perplexity KL divergence
-with GGML_SCHED_EARLY_HOST_INPUTS=0 as the base and the default against
-it, Gemma 4 26B-A4B and Qwen3.6 35B-A3B with the list cache at a fixed
-budget (cached experts on the card, misses on the CPU), one-token decodes,
-and Qwen3.6 35B-A3B at 16-token batches. All three are bit-identical:
-mean KL divergence 0.000000, same top token 100%, equal perplexity (Gemma
-2.0857; 35B 3.9045, at 16-token batches 3.9141); the maximum of 0.000056
-is the rounding of the stored base log-probabilities. rocprof traces of
-llama-server show the device-to-host copies of the CPU experts' inputs
-right after the router (Gemma 4) or the selected-id lookup (35B), before
-the cached experts; without the patch they follow the whole split.
+Verified on an RX 590 with llama.cpp b12734 (correctness only):
+llama-perplexity KL divergence with GGML_SCHED_EARLY_HOST_INPUTS=0 as the base
+and the default against it, Gemma 4 26B-A4B and Qwen3.6 35B-A3B with the list
+cache at a fixed budget (cached experts on the card, misses on the CPU),
+one-token decodes, and Qwen3.6 35B-A3B at 16-token batches. All three are
+bit-identical: mean KL divergence 0.000000, same top token 100%, equal
+perplexity (Gemma 2.0857; 35B 3.9045, at 16-token batches 3.9141); the maximum
+of 0.000056 is the rounding of the stored base log-probabilities. rocprof
+traces of llama-server show the device-to-host copies of the CPU experts'
+inputs right after the router (Gemma 4) or the selected-id lookup (35B),
+before the cached experts; without the patch they follow the whole split.
 
-Re-verified on an RX 590 with b12973 (B9 card gate, 2026-12-08): correct (test-backend-ops, KL divergence against the CPU) and in use; end-to-end speed at the b12734 level, its own gain not re-measured alone.
+Re-verified on an RX 590 with b12973 (2026-12-08,
+docs/migration/results/b9.md): correct (test-backend-ops, KL divergence
+against the CPU) and in use; end-to-end speed at the b12734 level, its own
+gain not re-measured alone.
+
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
