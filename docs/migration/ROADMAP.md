@@ -142,9 +142,10 @@ baseline in this run and 1-2% above it in R5's llama-server run; every other fig
 - Decode attention at head size 256 with six query heads per KV head and 1k keys is 23% slower on 10.2 than on 6.4.4
   ([a8.md](results/a8.md)).
 - Patch 154 uploads 57% more bytes per prompt than b12734's own filtered copy (Gemma 2k: 20.86 against 13.29 GiB, [b8p.md](results/b8p.md)).
-- Patch 116 does not match on b12973 ([b9.md](results/b9.md)).
-- The Gemma 4 drafter: with patch 167 and the reworked pad it uses 434 MiB and is faster at every depth, headless and
-  beside a desktop; the tags still ship with `draft_num_predict 0` until the owner turns it on ([dft2.md](results/dft2.md)).
+- Patch 116 fires on 39 of 40 Qwen3.6 35B layers with the hot-expert list; patch 165 raises it from 31.7 to 38.7 of 40 without the list ([gfuse.md](results/gfuse.md)).
+- The Gemma 4 drafter: with patch 167 and the reworked pad it uses 434 MiB instead of 939. With patches 163-166 in the
+  same image it still loses 5-8% after a 2k prompt, because its two-token verify batch runs the unfused kernels; the
+  tags ship with `draft_num_predict 0` until 163 and 164 cover 2-4-token batches ([dft2.md](results/dft2.md)).
 - Qwen3.5 9B with MTP through Ollama: +32-43% generation, prompt reads -7%, 7,148 MiB peak; its Modelfile ships with
   the drafter off ([m2.md](results/m2.md)). The MTP head adds a ~400 MiB step at the first long prompt that the fit
   does not plan: beside a desktop above ~1,040 MiB it would run out of memory ([dft2.md](results/dft2.md)).
