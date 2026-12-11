@@ -240,8 +240,8 @@ configurations.
 | LLM-16 | Qwen4-35B-A3B on HIP | shipped configuration: 27.09 tok/s generation (31.54 with its MTP head), 2k read 400.6 tok/s; stock mainline HIP read at 32.8 and generated 18.31, the Vulkan build 171.7 and 20.35 | Open: CPU expert wait and gaps between kernels (~16 and ~7.5 ms of a 49 ms token, profiled before patches 160-162) |
 | LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s | Open: the DeltaNet replay graph, two-column 122, the MoE tail at two tokens |
 | LLM-18 | Patch 116 on llama.cpp b12973 | fires on 39 of 40 Qwen3.6 35B layers in the shipped list configuration; with experts in system RAM 31.7 of 40, 38.7 with patch 165 | Done; the last layer stays open |
-| LLM-19 | Gemma 4's dispatch count | patches 163-166: 1,308 -> 958 dispatches per token, generation +7-9% at every depth, same bits ([`gfuse.md`](migration/results/gfuse.md)) | Built on branch perf-gemma, not shipped; open: Hadamard and cache-write fusion |
-| LLM-20 | Gemma 4's MTP drafter beside a desktop | headless +7.8% short / +2.6% after 8k (64k); with 950 MiB held -7.6% after 2k | Shipped off; open: the draft pad reserves 157-317 MiB too much |
+| LLM-19 | Gemma 4's dispatch count | patches 163-166: 1,308 -> 958 dispatches per token, generation +7-9% at every depth, same bits ([`gfuse.md`](migration/results/gfuse.md)) | Shipped; open: Hadamard and cache-write fusion |
+| LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held | Shipped off; open: 163/164's fused kernels for the 2-4-token verify batch |
 | LLM-21 | Qwen3.5 9B's MTP head through Ollama | +32% short, +21-43% after long prompts, prompt reads -7% | Measured; shipped off |
 | LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement | Open: card experts plus CPU misses for small batches (est. -25-30% at 16-48 tokens) |
 | LLM-23 | Residual queue evictions | 9 of 132 benchmark requests with >= 0.5 s on 10.2; 6.4.4 stalls too | Open in ROCR/KFD; host sysctls mitigate (not shipped) |
@@ -269,7 +269,7 @@ configurations.
 | PT-3 | Triton for gfx803 | PyTorch 2.15; the images build no Triton | Open, not started |
 | LLM-3 | mmvq against mmq for 9-16 tokens | 9-33 columns of q4_K back at 6.4.4's speed (LLVM 0010); the mmvq/mmq choice not measured | Open |
 | LLM-1b | SDWA losses at 2 tokens | q4_K/q5_K/q6_K at 2 columns now on patch 156's paired dot; q2_K and q8_0 not re-measured | Folded into LLM-17 |
-| LLM-14 | Gemma 4 26B-A4B | 64k: 32.53 tok/s short set, 2k / 8k reads 460.9 / 412.5 (6.4.4: 31.32, 450.6, 398.5-414.0) | Open: LLM-19, LLM-20 |
+| LLM-14 | Gemma 4 26B-A4B | 64k: 34.52 tok/s short set, 2k / 8k reads 456.3 / 412.1 (6.4.4: 31.32, 450.6, 398.5-414.0) | Open: LLM-19, LLM-20 |
 | LLM-13 | llama.cpp's expert cache | adopted as the carrier of the hot list: the image fills the cache from the calibrated list | Done on 10.2 |
 | LLM-12 | Hottest experts in VRAM | patch 140 re-ported onto llama.cpp's cache; figures in LLM-14 and LLM-8 rows | Done |
 | LLM-15 | Qwen3.8 27B | not re-measured: the model file is no longer kept; Qwen3.5 9B is the dense model the gates measure | Closed |
@@ -547,7 +547,7 @@ hot-expert add into the same tail on 6.4.4, lives inside 116.
 
 ### LLM-19: Gemma 4's dispatch count
 
-On the shipped image Gemma 4 26B-A4B issues 1,308 dispatches per decode token
+On the M2 image Gemma 4 26B-A4B issued 1,308 dispatches per decode token
 in the 64k tag's configuration (43.6 per layer over 30 layers, counting about
 70 runtime copy kernels); the trace shows 17.9 ms of kernels and 7.9 ms of
 gaps per token. Most of the gaps sit between the small norm, add and multiply
@@ -566,34 +566,42 @@ layer. Patches 163-166 ([`gfuse.md`](migration/results/gfuse.md)):
 958 dispatches per token, 16.7 ms of kernels and 5.7 ms of gaps. Through
 Ollama, 64k tag, headless, two rounds: short set 32.23 -> 34.52 tok/s, after
 2k 35.52 -> 38.67, after 8k 34.44 -> 37.26; prompt reads level; greedy text
-and KL divergence against the CPU with the same digits as the shipped image.
+and KL divergence against the CPU with the same digits as the M2 image. The
+patches are in the shipped image.
 Qwen3.6 35B is unchanged. Left: the four Hadamard rotations of each layer's
 K/V and the two q8_0 cache writes folded into the kernels that feed them
 (about 0.9 ms and 0.45 ms per token with their gaps), and the router's
 mat-vec with its top-k (about 0.2 ms).
 
-### LLM-20: Gemma 4's MTP drafter beside a desktop
+### LLM-20: Gemma 4's MTP drafter
 
-Google's drafter (`gemma-4-26B-A4B-it-assistant`, one drafted token) needs
-patches 157 and 159 to pay: through Ollama with the 64k list, before them
-25.27 / 20.43 / 18.64 tok/s (short / after 2k / after 8k) against 31.91 /
-34.77 / 33.82 without the drafter, with them 34.65 / 35.22 / 35.53 (raw log
-not published). On the shipped image ([`m2.md`](migration/results/m2.md)):
+Google's drafter (`gemma-4-26B-A4B-it-assistant`, Q8_0, one drafted token)
+needs patches 157 and 159 to pay at all: through Ollama with the 64k list,
+before them 25.27 / 20.43 / 18.64 tok/s (short / after 2k / after 8k) against
+31.91 / 34.77 / 33.82 without the drafter.
 
-| Tag | Headless: short / after 2k / after 8k | 950 MiB held for a desktop |
-| --- | --- | --- |
-| 64k | +7.8% / 0% / +2.6% | +6.1% / -7.6% / -4.7% |
-| 32k | +10.7% / +6.7% / +6.4% | +7.7% / -2.3% / +1.1% |
+Its VRAM ([`dft2.md`](migration/results/dft2.md)): the draft context got the
+target's physical batch (1024 tokens at 64k) and, with it, a compute buffer
+that held fp16 copies of the head-512 layer's whole K/V. With a one-token
+draft batch (`draft-fit-pad.patch`) and patch 167 the drafter uses 434 MiB at
+64k instead of 939, and the fit pad is about 457 MiB instead of 1,098. On the
+image with those two changes alone, the drafter won or tied at every depth,
+headless and beside a 950 MiB desktop (short answers +11-14%).
 
-Acceptance is the same either way (60-95% per request). What changes is the
-expert list cache the fit leaves: at 64k 3,236 MiB headless without the
-drafter, 2,138 with it, 2,282 with a desktop, 1,187 with both. The drafter
-ships off (`draft_num_predict 0` in both Gemma Modelfiles), since the 64k tag
-serves long prompts. The fit pad for the drafter
-(`patches/ollama/ollama/draft-fit-pad.patch`) leaves 157-317 MiB more free at
-peak than the run without it (746 against 589, 1,045 against 728 MiB):
-trimming it to the measured need returns that much to the list cache, not the
-~800 MiB the drafter occupies. Re-measure with a desktop after the trim.
+On the shipped image, which also carries patches 163-166 (LLM-19), it no
+longer pays after a prompt. 64k tag, one round:
+
+| | short | after 2k | after 8k |
+| --- | --- | --- | --- |
+| headless, drafter off / on | 34.62 / 36.50 (+5.4%) | 38.76 / 36.85 (-4.9%) | 37.63 / 37.55 (-0.2%) |
+| 950 MiB held, off / on | 32.52 / 33.77 (+3.8%) | 36.84 / 33.85 (-8.1%) | 35.31 / 34.42 (-2.5%) |
+
+163 and 164 fuse the norms around each layer for a one-token batch; the
+drafter's verify batch has two tokens and runs the unfused kernels, so the
+path without the drafter gained 6-14% and the path with it did not. The
+drafter ships off (`draft_num_predict 0` in both Gemma Modelfiles). Open:
+extend 163's and 164's fused kernels to 2-4-token batches (the verify ubatch),
+then measure the drafter again at every depth, headless and with a desktop.
 
 ### LLM-21: Qwen3.5 9B's MTP head through Ollama
 
@@ -1680,14 +1688,14 @@ stays the lever; the cache carries it.
 ### LLM-14: Gemma 4's head-512 attention
 
 **On 10.2.** Gemma 4 26B-A4B heretic-ara Q4_K_M through Ollama on the shipped
-image, 64k context, headless: 32.53 tok/s short set, 2k / 8k reads 460.9 /
-412.5 tok/s (6.4.4: 31.32, 450.6, 398.5-414.0); 32k context 33.55, 417.0,
-380.0. Patches 144-146 and 148 are ported to b12973. Patch 149 was dropped:
+image, 64k context, headless: 34.52 tok/s short set, 2k / 8k reads 456.3 /
+412.1 tok/s (6.4.4: 31.32, 450.6, 398.5-414.0). Before patches 163-166: 32.53
+tok/s, 460.9 / 412.5; 32k context 33.55, 417.0, 380.0. Patches 144-146 and 148 are ported to b12973. Patch 149 was dropped:
 b12973's loader keeps a matmul scale with its weight. Patch 150 was dropped
 with the move to llama.cpp's MoE cache: b12973 applies the per-expert scales
 inside MUL_MAT_ID, and patch 140's port fills the cache's scale banks for the
-listed experts. What is left: the dispatch count (LLM-19, patches 163-166 built and
-measured, not yet shipped) and the drafter (LLM-20). The rest of this section was measured on the 6.4.4 stack.
+listed experts. What is left: the rest of the dispatch count (LLM-19; patches 163-166
+shipped) and the drafter (LLM-20). The rest of this section was measured on the 6.4.4 stack.
 
 **Why.** Gemma 4 26B-A4B (128 experts, 8 active, 30 layers) has five
 full-attention layers with head size 512 and 16 query heads over 2 K/V heads;
@@ -1806,8 +1814,9 @@ dispatch count (fusing the small kernels of each layer; LLM-19, 163-166).
 
 **Speculative decoding with Google's MTP drafter** (`gemma-4-26B-A4B-it-assistant`,
 Q4_K_M, 325 MB, `--spec-type draft-mtp --spec-draft-n-max 1`) did not pay
-for general use on the 6.4.4 stack; on 10.2, with patches 156-159, it does
-headless and is held back by the desktop case (LLM-20). A 2-token verify costs about 1.8 times one token, because
+for general use on the 6.4.4 stack; on 10.2, with patches 156-159 and 167, it
+paid at every depth until 163-166 made the one-token path faster than its
+two-token verify (LLM-20). A 2-token verify costs about 1.8 times one token, because
 the CPU experts read the experts of both tokens, so it breaks even at about
 80% of drafts accepted. Eleven assistant chats (explanation, how-to,
 summary, email edit, JSON extraction, tool call, two coding tasks,
@@ -2126,7 +2135,7 @@ several can share one session.
 | --- | --- | --- | --- |
 | Dense decode breakdown (Qwen3 8B 27.81 tok/s, LLM-5's table) | llama.cpp decode, LLM-5 | not re-measured; Qwen3 8B is not in the 10.2 set. The 10.2 dense figure is Qwen3.5 9B's 32.72 tok/s, without a breakdown | rocprof `--hip-trace` of the 9B at 0 and 5k depth |
 | MoE generation breakdown (25.58 tok/s, LLM-8's tables) | LLM-8 | not re-measured; the 35B generates 35.44 tok/s through Ollama on the shipped image, and patches 120-125 and 134 are not built | `GGML_SCHEDTIME` split timer and rocprof, the shipped image's arguments |
-| Gemma 4 token breakdown (48 ms at 64k, LLM-14) | LLM-14 | dispatches re-measured (1,308 per token on the shipped image, 958 with 163-166, LLM-19); the CPU/GPU split not re-measured | rocprof `--hip-trace` of the shipped image |
+| Gemma 4 token breakdown (48 ms at 64k, LLM-14) | LLM-14 | dispatches re-measured (1,308 per token on the M2 image, 958 with 163-166 on the shipped image, LLM-19); the CPU/GPU split not re-measured | rocprof `--hip-trace` of the shipped image |
 | SD 1.5 and SDXL kernel breakdowns (GEMMs 202 ms and 2.23 s per step) | Where the time goes, BLAS-7 | step totals level (SD 1.5 342.3 ms); per-kernel split not re-measured under LLVM 24 | `torch.profiler` |
 | SDXL step time | SDXL inference | 2.86-2.94 s per step on 10.2, timed while builds loaded the host; 2.8 on 6.4.4 | the gate's SDXL run (`tools/sdxl-check/sdxl.py`) on a quiet host |
 | SDXL end to end and VAE (83 and 99 s, 67 s of sampling) | SDXL inference, SD-12 | not re-measured (UNet step 3.36 -> 2.75 s on 6.4.4 since) | ComfyUI, 20 steps, both VAE precisions |

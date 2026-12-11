@@ -685,10 +685,11 @@ programs open.
 - **Headroom 768 MiB.** A MoE model on llama.cpp b12973 ends 550-750 MiB above the fit's plan: runtime, kernel scratch
   and pool allocations that the plan does not count ([`b3.md`](migration/results/b3.md)). The default leaves room for
   that and for the desktop to grow a little. `start-qwen4.sh` keeps 1024.
-- **The Gemma 4 drafter.** `draft-fit-pad` adds the drafter's weights plus 448 MiB plus 224 KiB per batch token to the
-  target. The Gemma 4 Modelfiles ship with `draft_num_predict 0` (drafter off): headless it wins at every length, but
-  with a desktop holding 950 MiB its pad halves the expert list cache, and it loses 2-8% after long prompts
-  ([`m2.md`](migration/results/m2.md)).
+- **The Gemma 4 drafter.** `draft-fit-pad` gives the drafter a one-token batch and adds about 457 MiB to the target
+  (its 434 MiB measured need with patch 167, plus a margin). The Gemma 4 Modelfiles ship with `draft_num_predict 0`
+  (drafter off): it makes short answers 4-5% faster, but loses 5% after a 2k prompt headless and 8% beside a 950 MiB
+  desktop, because the two-token verify batch does not take the one-token fused kernels of patches 163 and 164
+  ([`dft2.md`](migration/results/dft2.md)).
 - **Desktop VRAM.** A desktop on the card holds from a few hundred MiB to about 1 GB, depending on the compositor, the
   monitors and what is on screen. The fit counts it at the server's start, not later: a video or game opened after the
   model loaded comes out of the margin.
@@ -773,11 +774,12 @@ short prompts, a 2k and an 8k prompt) through Ollama or llama-server and writes 
 Headless (no desktop), means of two rounds, thinking off, greedy. "Short" is the mean generation speed over six short
 answers; "2k" and "8k" are the prompt read and the generation after it, in tok/s. Gemma 4 and Qwen3.6 35B-A3B run
 through Ollama with `start-ollama.sh` and their expert lists, the 9B through Ollama, all with a q8_0 KV cache;
-Qwen4-35B-A3B through `start-qwen4.sh` ([`m2.md`](migration/results/m2.md)).
+Qwen4-35B-A3B through `start-qwen4.sh` ([`m2.md`](migration/results/m2.md); the Gemma 4 row with patches 163-166,
+[`gfuse.md`](migration/results/gfuse.md)).
 
 | Model file, context | Short | 2k read | Gen after 2k | 8k read | Gen after 8k | Peak MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k | 32.53 | 460.9 | 35.72 | 412.5 | 34.88 | 7,607 |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k | 34.52 | 456.3 | 38.67 | 412.1 | 37.26 | 7,604 |
 | Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 35.44 | 604.1 | 38.24 | 575.1 | 37.93 | 7,596 |
 | Qwen3.5-9B-Heretic-Q4_K_M, 32k | 32.72 | 271.9 | 32.31 | 263.4 | 31.89 | 6,260 |
 | Qwen3.5-9B-Heretic-Q4_K_M, 32k, MTP (`draft_num_predict 1`) | 43.34 | 252.8 | 39.16 | 246.0 | 45.66 | 7,148 |
@@ -790,7 +792,7 @@ percent):
 
 | Model | 6.4.4: short / 2k read / 8k read | 10.2: short / 2k read / 8k read |
 | --- | --- | --- |
-| Gemma 4 26B-A4B, 64k | 31.32 / 450.6 / 398.5 | 32.53 / 460.9 / 412.5 |
+| Gemma 4 26B-A4B, 64k | 31.32 / 450.6 / 398.5 | 34.52 / 456.3 / 412.1 |
 | Qwen3.6 35B-A3B, 32k | 36.19 / 596.9 / 568.3 | 35.44 / 604.1 / 575.1 |
 | Qwen3.5 9B, 32k | 31.41 / 263.7 / 254.7 | 32.72 / 271.9 / 263.4 |
 

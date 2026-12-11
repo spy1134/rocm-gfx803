@@ -13,7 +13,7 @@ returns wrong results. Everything ships as Docker images built from this reposit
 
 | Workload | Image | Start with | Headline (RX 590 8 GB, no desktop on the card) |
 | --- | --- | --- | --- |
-| Local language models through Ollama, including mixture-of-experts (MoE) models whose experts stay in system RAM | `rocm-gfx803-ollama:latest` | `./start-ollama.sh` | Gemma 4 26B-A4B (64k context) 32.5 tok/s, reads a 2,000-token prompt at 461 tok/s; Qwen3.6 35B-A3B 35.4 tok/s, 604 tok/s |
+| Local language models through Ollama, including mixture-of-experts (MoE) models whose experts stay in system RAM | `rocm-gfx803-ollama:latest` | `./start-ollama.sh` | Gemma 4 26B-A4B (64k context) 34.6 tok/s, reads a 2,000-token prompt at 461 tok/s; Qwen3.6 35B-A3B 35.4 tok/s, 604 tok/s |
 | Qwen 4 35B-A3B through llama-server (Ollama cannot load it yet), with vision and its MTP drafter | `rocm-gfx803-ollama:latest` | `./start-qwen4.sh` | 31.5 tok/s, 2,000-token prompt at 364 tok/s (401 without the drafter) |
 | ComfyUI: Stable Diffusion 1.5 and SDXL, with a gfx803 attention node | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh` | SD 1.5 UNet step 342 ms (512 px, CFG); SDXL 1024 px about 2.9 s per step |
 | LoRA training for SD 1.5 (sd-scripts, `gfx803-train`) in 8 GB | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh bash` | 2.5-2.6 s per step (fp16, batch 1, gradient accumulation 4) |
@@ -65,7 +65,7 @@ greedy short-answer set.
 
 | Model and measurement | Upstream llama.cpp | Earlier stack (ROCm 6.4.4) | This stack (ROCm 10.2) |
 | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k: generation | 20.0 tok/s | 31.3 tok/s | **32.5 tok/s** |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k: generation | 20.0 tok/s | 31.3 tok/s | **34.6 tok/s** |
 | same, 2,000-token prompt read | 24.7 tok/s | 451 tok/s | **461 tok/s** |
 | Qwen3.6 35B-A3B heretic Q4_K_M, 32k: generation | 24.4 tok/s | 36.2 tok/s | **35.4 tok/s** |
 | same, 2,000-token prompt read | 30.0 tok/s | 597 tok/s | **604 tok/s** |
@@ -120,11 +120,12 @@ into 8 GB and troubleshooting.
   at start and leave a margin beyond it (768 MiB for Ollama, 1,024 MiB for Qwen 4). With 950 MiB held the way a
   desktop holds it, every shipped model still fits; the tightest is Qwen 4 with its drafter (351 MiB free at peak).
   Start the servers with your usual programs already open.
-- **A desktop on the same card** slows the MoE models a little (Gemma 4 32.5 -> 30.5 tok/s with 950 MiB held), and
+- **A desktop on the same card** slows the MoE models a little (Gemma 4 34.6 -> 32.5 tok/s with 950 MiB held), and
   very long single GPU jobs can starve the compositor; run long benchmarks or stress tests with no desktop session on
   the card.
-- **Gemma 4's drafter ships off.** Headless it makes short answers 8-11% faster, but with a desktop running it costs
-  2-8% after long prompts, because its VRAM comes out of the expert list.
+- **Gemma 4's drafter ships off.** It makes short answers 4-5% faster, but costs 5% after a 2,000-token prompt
+  headless and 8% with a desktop running: Gemma's fused one-token decode kernels (patches 163, 164) do not cover
+  the drafter's two-token verify batch ([`dft2.md`](docs/migration/results/dft2.md)).
 - **Not in the 10.2 images:** MIGraphX and ONNX Runtime (use the `rocm-6.4.4` branch), and HIP image/texture objects
   (ROCm 10.2's image library no longer supports gfx8).
 - **Rare 1-2 s pauses** can happen when the host compacts memory under pressure and the driver briefly evicts the GPU

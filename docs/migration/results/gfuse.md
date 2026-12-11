@@ -3,12 +3,23 @@
 ## Result
 
 Measured 2026-12-10 on the RX 590, headless. Branch perf-gemma (from main 9aa1ced). Image perf-ollama:gemma =
-8aa670e07031, built from commit 8375ff8 (the shipped image's patch set plus 163-166, markers checked in both trees;
+8aa670e07031, built from commit 8375ff8 (the M2 image's patch set plus 163-166, markers checked in both trees;
 later commits on the branch change only text: docs and patch headers).
+
+**Shipped** in `rocm-gfx803-ollama:latest` (bbd643ebf304, from main 922c8bf), together with patch 167 and the
+reworked drafter pad ([dft2.md](dft2.md)). On that image through Ollama, headless, one round: Gemma 4 64k 34.62 tok/s
+short set, 38.76 after a 2k prompt, 37.63 after 8k, reads 450.5 / 409.2 tok/s; Qwen3.6 35B 35.28 / 38.20 / 38.00,
+reads 598.9 / 571.8. Test-backend-ops (MUL_MAT 2845, MUL_MAT_ID 1099, FLASH_ATTN_EXT 4466 and 4858 two-token,
+RMS_NORM_MUL_ADD + MOE_REDUCE 158) and KL divergence (Qwen3.6 35B 0.005219) as below.
+
+Greedy text depends on the size of the expert list cache, and the fit sets that size from the VRAM free when the
+model loads. A few MiB more (3 more Gemma experts, 5 more for the 35B) changes answers from some point on, to
+coherent alternatives. With the fit target pinned so that the cache holds the same 839 / 2,297 listed experts, the
+shipped image gives this branch's texts, 11 of 11 for both models.
 
 At one token the RX 590 pays about 6 us of idle time between any two kernels (the command processor plus the
 vector-L1 invalidate every gfx8 dispatch needs), so a layer made of many small kernels loses much of its time
-between them. Gemma 4 26B-A4B issued 1,308 dispatches per generated token on the shipped image, 43.6 per layer.
+between them. Gemma 4 26B-A4B issued 1,308 dispatches per generated token on the M2 image, 43.6 per layer.
 Four patches cut that to 958 with the same output bits:
 
 | patch | what | switch | Gemma 4 dispatches/token |
@@ -20,8 +31,8 @@ Four patches cut that to 958 with the same output bits:
 
 Through Ollama on the image, Gemma 4 (64k tag) generates 7-9% faster at every depth (short set 32.23 -> 34.52 tok/s,
 after a 2k prompt 35.52 -> 38.67, after 8k 34.44 -> 37.26); prompt reads are unchanged. Qwen3.6 35B is unchanged
-(its tail already fused through 116 in the shipped configuration). Greedy output and KL divergence against the CPU
-carry the same digits as the shipped image.
+(its tail already fused through 116 in the M2 configuration). Greedy output and KL divergence against the CPU
+carry the same digits as the M2 image.
 
 ## How it was found
 
@@ -30,7 +41,7 @@ cache, `-b`/`-ub` 1024, the hot-expert list with CPU misses, fit target 790 MiB;
 the same list mode), one short chat prompt, 2 x 64 greedy tokens; a token is the interval between two LM-head
 mat-vecs, median of 127 tokens. The count includes the runtime's copy kernels (about 70 per token).
 
-Gemma 4, per layer, on the shipped image (kernel time in us):
+Gemma 4, per layer, on the M2 image (kernel time in us):
 
 - tail: ADD of the device and CPU expert halves (6), weighted sum (3), RMS norm * weight + MLP output (6.6), RMS norm
   * weight + residual (6.4), multiply by the layer scale (4), next layer's RMS norm * weight (5), q8_1 (3);
@@ -62,7 +73,7 @@ from the same tree as the image):
 
 | Gemma 4, 64k tag config | dispatches | kernels ms | gaps (<= 50 us) ms |
 |---|---|---|---|
-| shipped image | 1,308 | 17.94 | 7.85 |
+| M2 image | 1,308 | 17.94 | 7.85 |
 | + 163 | 1,134 | 17.29 | 6.67 |
 | + 163-165 | 1,018 | 16.62 | 6.04 |
 | + 163-166 | 958 | 16.65 | 5.68 |
@@ -74,11 +85,11 @@ off 1,018 (+60).
 Qwen3.6 35B: with the list 1,286 dispatches before and after (116 already fires); without the list 1,030 -> 1,009,
 and back to 1,030 with 165 switched off.
 
-Through Ollama, perf-ollama:gemma against the shipped image's patch set (rocm-gfx803-ollama:m2), headless, two
+Through Ollama, perf-ollama:gemma against the M2 image's patch set (rocm-gfx803-ollama:m2), headless, two
 rounds each, interleaved, each run started at a load average <= 4; tok/s, mean of the two rounds (rounds in brackets).
 Short set = mean generation speed over six greedy chat requests (26-58 token prompts); after 2k / 8k = generation
 after a 2,013- / 8,012-token prompt (Gemma), 2,052 / 8,141 (35B), two requests each. The Gemma tag runs with its
-drafter off (`draft_num_predict 0`, as shipped).
+drafter off (`draft_num_predict 0`, the Gemma Modelfiles' setting).
 
 | model, image | short set | after 2k | after 8k | 2k read | 8k read |
 |---|---|---|---|---|---|
@@ -95,7 +106,7 @@ because part of the GPU's time lies in the windows where it waits for the CPU's 
 
 ## Correctness
 
-- Greedy text: byte-identical to the shipped image's libraries (two 128-token chat requests, Gemma 4 and Qwen3.6
+- Greedy text: byte-identical to the M2 image's libraries (two 128-token chat requests, Gemma 4 and Qwen3.6
   35B, with the hot list), and the Ollama greedy set of the speed runs (all eleven requests, warm-up, chats and long
   prompts, identical in every round, both models).
 - test-backend-ops on ROCm0 against the CPU, the development build with 163-165 (166 changes only allocation order,
@@ -104,10 +115,10 @@ because part of the GPU's time lies in the windows where it waits for the CPU's 
   2816 and 2048 columns, with and without the split add, one and three tokens) 6/6 and 164 (ATTN_OUT_NORMS: zero,
   one and two extra rows, 2816 and 1024 columns) 7/7. The new cases are in
   `patches/ollama/unapplied/163-164-test-cases.patch` (the image was built without them).
-- KL divergence against CPU logits on the M2 gate's streams, image perf-ollama:gemma, the same digits as the shipped
+- KL divergence against CPU logits on the M2 gate's streams, image perf-ollama:gemma, the same digits as the M2
   image ([m2.md](m2.md)) in every field (perplexity, mean and maximum KLD, same-top share):
 
-  | stream | perf-ollama:gemma | shipped (M2) |
+  | stream | perf-ollama:gemma | M2 |
   |---|---|---|
   | Qwen3.6 35B, plain text, q8_0 cache, `-ub 1`, list | 0.005219 ± 0.000179, same top 96.530% | 0.005219 ± 0.000179, 96.530% |
   | Gemma 4, chat format, q8_0 cache, `-ub 1`, list | 0.029214 ± 0.003854, PPL 2.236312, same top 96.888% | 0.029214, 2.236312, 96.888% |

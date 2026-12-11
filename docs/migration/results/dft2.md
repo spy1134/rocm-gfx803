@@ -2,9 +2,13 @@
 
 ## Result
 
-Measured 2026-12-10 on the `perf-drafter` branch. Image `rocm-gfx803-ollama:dft2` = 2d2249e04f16: the shipped M2 image
-plus llama.cpp patch 167 and a reworked `draft-fit-pad.patch`. The measurements ran on an earlier build of the same
-sources (9c295e647d7d; its llama.cpp libraries are byte-identical to this image's).
+Measured 2026-12-10 on the `perf-drafter` branch. Image `rocm-gfx803-ollama:dft2` = 2d2249e04f16 (a test image, since
+deleted): the M2 image plus llama.cpp patch 167 and a reworked `draft-fit-pad.patch`. The measurements ran on an
+earlier build of the same sources (9c295e647d7d; its llama.cpp libraries are byte-identical to this image's).
+
+**Shipped:** patch 167 and the new pad are in `rocm-gfx803-ollama:latest` (bbd643ebf304, from main 922c8bf), together
+with Gemma 4's decode fusions 163-166 ([gfuse.md](gfuse.md)). The drafter still ships off (`draft_num_predict 0`): on
+that image it loses after a prompt (Current result below).
 
 - The drafter (the Q8_0 Gemma 4 assistant of the 26B A4B) used 939 MiB of VRAM at 64k context and 668 MiB at 32k; the
   fit pad reserved 1,098 and 986 MiB for it. It now uses 434 and 433 MiB, and the pad is 457 MiB.
@@ -21,8 +25,27 @@ sources (9c295e647d7d; its llama.cpp libraries are byte-identical to this image'
   context sizes, headless and beside 950 MiB of desktop VRAM. Short answers +11 to +14%, after an 8k prompt +4 to
   +10%, after a 2k prompt +7 to +10% headless and level beside the desktop (+0.1% at 64k, +0.7% at 32k). Prompt
   reads are unchanged. On M2, with the old pad, the drafter still lost after prompts beside the desktop.
-- Recommendation: turn the drafter on in the Gemma 4 `:64k` and `:32k` tags: `PARAMETER draft_num_predict 1`
-  instead of `0` (Speed below).
+- On the shipped image, which adds patches 163-166, the drafter no longer pays after a prompt: 163 and 164 fuse the
+  one-token decode path, the two-token verify batch does not take them, so generation without the drafter gained
+  more than with it. After a 2k prompt the drafter costs 5% headless and 8% beside the desktop (Current result).
+
+## Current result: the shipped image
+
+`rocm-gfx803-ollama:latest` (DFT2's changes plus patches 163-166) through Ollama, 64k tag, `draft_num_predict` 1 or 0
+per request, one round, load average at most 4, generation in tok/s as in Speed below:
+
+| desktop | drafter | short | after 2k | after 8k | read 2k | read 8k | free at peak |
+|---|---|---|---|---|---|---|---|
+| none | off | 34.62 | 38.76 | 37.63 | 450.5 | 409.2 | 584 MiB |
+| none | on | 36.50 (+5.4%) | 36.85 (-4.9%) | 37.55 (-0.2%) | 451.5 | 411.4 | 611 MiB |
+| 950 MiB | off | 32.52 | 36.84 | 35.31 | 461.0 | 413.8 | 588 MiB |
+| 950 MiB | on | 33.77 (+3.8%) | 33.85 (-8.1%) | 34.42 (-2.5%) | 462.0 | 414.4 | 611 MiB |
+
+The drafter-on rows are level with DFT2's (Speed below); the drafter-off rows gained 6-14%, because patches 163 and
+164 fuse the norms around each layer at one token, and a verify batch of two tokens runs the unfused kernels. The
+Gemma 4 tags therefore keep `draft_num_predict 0`. The fused kernels at two to four tokens would make the drafter
+pay again (open in `docs/OPTIMIZATION_TARGETS.md`, LLM-20). Qwen 4 through `start-qwen4.sh` with its MTP drafter
+beside the desktop on the same image: 29.51 / 30.76 / 28.65 tok/s, 303 MiB free at peak (DFT2 29.71 / 30.41 / 29.02).
 
 ## What the drafter uses
 
@@ -81,7 +104,8 @@ that path against the CPU: it is as close as the one-token path.
 Patch 167 also shrinks the target's own compute buffer slightly for `-ub 1` and `-ub 2` (its one- and two-token
 attention nodes no longer reserve fp16 K/V), so at the same fit target the fit gives the list cache 6-7 MiB more,
 a few more experts run on the card, and the KLD moves within its error. With the fit target raised by those 6 MiB the
-cache is back at 4,078 MiB and the `-ub 2` line repeats M2's to every printed digit.
+cache is back at 4,078 MiB and the `-ub 2` line repeats M2's to every printed digit. Greedy text follows the same
+rule: it depends on the list-cache size, which the fit sets from the VRAM free when the model loads.
 
 ## Speed
 
@@ -102,7 +126,7 @@ prompt; prompt reads in tok/s. Two rounds per row (round 1 / round 2).
 | none | :32k | on | 37.84 / 37.86 | 40.32 / 40.34 | 39.18 / 39.27 | 414 / 418 | 380 / 380 | 749 MiB |
 | none | :32k | off | 33.35 / 33.35 | 36.74 / 36.65 | 35.79 / 35.65 | 417 / 418 | 380 / 380 | 724 MiB |
 
-The rule for turning the drafter on was a win or a tie at all three depths, at both context sizes, headless and
+On DFT2 (without 163-166) the rule for turning the drafter on was a win or a tie at all three depths, at both context sizes, headless and
 beside the desktop, in both rounds. It holds: the closest pair is 64k beside the desktop after a 2k prompt (34.05 and
 34.23 with the drafter, 34.17 and 34.02 without), a tie, then 32k there (+0.5% in the worse pairing of rounds);
 every other pair is a win of 3.5% or more. Free VRAM at the
