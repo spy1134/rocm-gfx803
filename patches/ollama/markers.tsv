@@ -71,6 +71,8 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 156	hip	ggml/src/ggml-cuda/mmvq.cu	getenv("GGML_CUDA_GCN4_MMVQ_PAIRS")	1
 157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_DECODE_2TOK")	1
 157	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	launch_fattn<D, ncols1, ncols2, char, char>	1
+167	hip	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext_gcn4_decode_applies(device, dst)	1
+167	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(	1
 158	cpu	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
 158	hip	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
 159	cpu	src/llama-moe-cache.cpp	static constexpr int64_t fixed_max_tokens = 4;	1
