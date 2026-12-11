@@ -1,0 +1,117 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+102, 145 and 157): a flash-attention node that patch 102's gfx803 decode
+kernel serves reserves no fp16 copies of K and V in the compute buffer.
+gfx803-specific: the decode kernel runs only on GCN4.
+
+WHY
+---
+ggml_cuda_flash_attn_ext_get_alloc_size tells the allocator how much
+space a FLASH_ATTN_EXT node needs beyond its output. For the tile kernel
+that includes fp16 copies of the whole K and V views, because the tile
+kernel converts a quantized cache before it reads it. Head size 512 has
+no vec kernel instance, so one or two query tokens of a head-512 layer
+are classed as tile, and the size included those copies. At run time
+patch 102's decode kernel takes the same node and reads the q8_0 cache
+as stored: the copies are reserved and never written.
+
+A target model's compute buffer is sized by its prompt batch, which takes
+other kernels, so at the usual 512-2048 tokens nothing changes (at -ub 1
+or 2 its buffer shrinks by these copies too). A Gemma 4 assistant (the
+MTP drafter of the 26B A4B) decodes one token per step and attends to the target's head-512 layer
+over the whole context, so the copies are most of its compute buffer:
+256.2 MiB at a 64k context, 128.2 MiB at 32k (2 K/V heads x 512 x 2
+bytes x K and V per cell). Ollama has to keep that much VRAM free for the
+drafter, which a 26B A4B at 64k on an 8 GB card takes from its expert
+cache.
+
+WHAT
+----
+The decode kernel's eligibility test moves into
+ggml_cuda_flash_attn_ext_gcn4_decode_applies(device, dst), which the
+launcher and get_alloc_size both call. When it holds, get_alloc_size
+returns the output size only. The kernel's own scratch (parallel-block
+partials) comes from the CUDA pool, as before.
+
+A size computed at reserve time for a node that at run time takes
+another kernel would be too small; that cannot happen here, because
+both calls test the same tensor with the same predicate, and the
+allocator sizes every graph again before it runs it.
+
+VERIFIED
+--------
+On an RX 590 with the ROCm 10.2 stack (b12973, patches 100-162, Ollama
+image built from this tree), headless:
+test-backend-ops FLASH_ATTN_EXT 4466/4466, with GGML_TBO_GCN4=eval2 (the
+two-token gcn4 cases) 4858/4858, with TBO_MASKED_ROWS=7 GGML_TBO_GCN4=eval
+6517/6517: the same counts as without this patch.
+Gemma 4 26B A4B (q8_0 KV, list cache, fit target fixed at 1900 MiB) with
+its Q8_0 assistant drafting at a one-token physical batch: the assistant's
+compute buffer 256.21 -> 1-3 MiB at 64k context, 128.15 -> 1.01 MiB at
+32k; peak VRAM 7,184 -> 6,930 MiB at 64k, 6,921 -> 6,795 MiB at 32k. Greedy
+texts of the 11-answer benchmark set, and the drafts accepted (745 of 985,
+736 of 983), identical before and after. Gemma 4 KLD against the CPU
+(chat text, 6 x 2048 tokens, q8_0 KV, list cache, -ub 2) at the same
+list cache size: 0.027744, maximum 18.419010, same top 97.133%, every
+digit as without this patch.
+
+diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+index 97c70d702..0b5f733db 100644
+--- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
++++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+@@ -363,13 +363,16 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+ }
+ 
+ // Runs the kernel above and returns true if it applies to dst, else returns false.
+-static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++// Also asked by ggml_cuda_flash_attn_ext_get_alloc_size: this kernel reads q8_0 K/V as stored, so a
++// case it takes needs no fp16 copies of K and V in dst's extra space. For one token of a 64k head-512
++// layer those copies are 256 MiB that the compute buffer would hold and never use.
++static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const ggml_tensor * dst) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
+ 
+-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_GCN4) {
++    if (ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_GCN4) {
+         return false;
+     }
+ 
+@@ -399,6 +402,21 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+     }
+ 
+     switch (K->ne[0]) {
++        case  64:
++        case 128:
++        case 256:
++        case 512: return true;
++        default:  return false;
++    }
++}
++
++static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (!ggml_cuda_flash_attn_ext_gcn4_decode_applies(ggml_cuda_get_device(), dst)) {
++        return false;
++    }
++
++    const int gqa_ratio = dst->src[0]->ne[2] / dst->src[1]->ne[2];
++    switch (dst->src[1]->ne[0]) {
+         case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2< 64>(ctx, dst, gqa_ratio); return true;
+         case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<128>(ctx, dst, gqa_ratio); return true;
+         case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<256>(ctx, dst, gqa_ratio); return true;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 4bbb0bb8d..2a8e96760 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -898,6 +898,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+ 
++    if ((kernel == BEST_FATTN_KERNEL_TILE || kernel == BEST_FATTN_KERNEL_VEC) &&
++            ggml_cuda_flash_attn_ext_gcn4_decode_applies(device, dst)) {
++        return ggml_nbytes(dst);
++    }
++
+     if (kernel == BEST_FATTN_KERNEL_TILE && ggml_cuda_flash_attn_ext_gcn4_gemm_applies(device, dst)) {
+         return GGML_PAD(ggml_nbytes(dst), 128) + fattn_gcn4_gemm_get_layout(dst).size;
+     }

@@ -1,6 +1,9 @@
 Ollama v0.40.21 (commit e0e73013): count a Gemma 4 assistant draft model and a
 GPU vision projector in llama.cpp's fit target, also when the user sets the
-target, so the server does not run the card out of memory.
+target, and give the assistant a one-token physical batch, so the server
+neither runs the card out of memory nor keeps VRAM free that nothing uses.
+The pad assumes llama.cpp patch 167 (llama-cpp/167-*), which keeps the
+assistant's compute buffer at a few MiB.
 
 WHY
 ---
@@ -10,16 +13,26 @@ context for it alone. A Gemma 4 assistant (architecture gemma4-assistant, the
 MTP drafter of Gemma 4 26B A4B) cannot run without its target model's context,
 because it reads the target's KV cache, so that step throws, the fit plans the
 target exactly as if no draft model were loaded, and the drafter is then put on
-the GPU on top of the plan.
+the GPU on top of the plan. On an RX 590 (8 GiB) with Gemma 4 26B A4B at 64k
+context (q8_0 KV cache, MoE expert cache, fit target 768 MiB) the server then
+aborts: hipblasCreate fails during the first decode, or the drafter's compute
+buffer allocation fails.
 
-On an RX 590 (8 GiB) with Gemma 4 26B A4B at 64k context (q8_0 KV cache, MoE
-expert cache, fit target 768 MiB, no desktop session) and the Q8_0 assistant,
-the drafter takes 425 MiB of weights on the GPU plus a compute buffer of
-397 MiB at a 512-token batch, 506 MiB at 1024 and 728 MiB at 2048. The server
-aborts in every case: at 512 hipblasCreate fails during the first decode
-(CUBLAS_STATUS_ALLOC_FAILED, 8,169 MiB in use), at 1024 and 2048 the drafter's
-compute buffer allocation fails. The same model without the drafter peaks at
-7,386 MiB.
+What the drafter needs depends on its physical batch. llama.cpp gives a draft
+context the target's (num_batch, 512-2048 tokens) and reserves its compute
+buffer for that many tokens: 506 MiB at 1024 tokens and 64k context. An
+assistant shares the target's KV cache and never decodes the prompt; each
+draft step decodes one token per sequence. With a one-token batch, and with
+patch 167, the Q8_0 assistant of the 26B A4B needs 434 MiB at 64k context:
+425 MiB of weights, 1-3 MiB of compute buffer, 1.8 MiB of rotation buffers
+and a few MiB of attention scratch (measured as the peak-VRAM difference with
+and without it at the same fixed fit target; the same 9 MiB beyond the
+weights at 32k).
+
+A pad sized for the target's batch kept that VRAM away from the target's
+expert list cache. With a desktop using 950 MiB the old pad (1,098 MiB at 64k)
+halved the list cache, and the drafter lost up to 8% after long prompts instead of
+gaining.
 
 Ollama already adds a pad for a vision projector on the GPU (projector weights
 plus 1 GiB). It skips that pad when LLAMA_ARG_FIT_TARGET is set in its
@@ -30,50 +43,46 @@ its memory on top of it.
 WHAT
 ----
 When a model has a draft model whose architecture is gemma4-assistant and
-draft_num_predict is above 0, the fit target grows by the draft model's tensor
-size plus 448 MiB plus 224 KiB per token of the physical batch (num_batch);
-at 512 / 1024 / 2048 tokens that is about 180 MiB more than the measured
-weights and compute buffer, for the BLAS handle and pool allocations made at
-the first decode. Other draft models are sized by the fit and get no pad. The
-projector pad and the draft pad are now added to the fit target from Ollama's
-own launch settings, from the inherited LLAMA_ARG_FIT_TARGET, or to 0 when
-neither is set. Unit tests included; the api, discover and llm package tests
-pass.
+draft_num_predict is above 0, the runner passes --spec-draft-n-ubatch 1 and
+the fit target grows by the draft model's tensor size plus 32 MiB (the
+measured 9 MiB plus room for pool growth). With several parallel slots
+llama.cpp splits a draft batch into one-token steps. Other draft models are
+sized by the fit and get no pad. The projector pad and the draft pad are
+added to the fit target from Ollama's own launch settings, from the inherited
+LLAMA_ARG_FIT_TARGET, or to 0 when neither is set. Unit tests included; the
+api, discover and llm package tests pass.
 
 VERIFIED ON REAL HARDWARE
 -------------------------
-RX 590, the shipped image rocm-gfx803-ollama:latest (phase M2, results and the
-desktop stand-in run in docs/migration/results/m2.md), Gemma 4 26B A4B
-heretic-ara Q4_K_M with the Q8_0 assistant, request option draft_num_predict
-1, q8_0 KV cache, expert list cache, fit target 768 MiB; short answers, then a
-2k and an 8k prompt. Peak VRAM headless 7,445 MiB (64k context, batch 1024)
-and 7,150 MiB (32k, batch 512); with 950 MiB held by another process 7,446 and
-7,147 MiB of 8,192, no allocation failure. With the 950 MiB held, the runs
-without the draft model leave 589 (64k) and 728 MiB (32k) free at peak, the
-runs with it 746 and 1,045 MiB: the pad reserves 160-320 MiB more than the
-draft model uses.
-
+RX 590, image rocm-gfx803-ollama:dft2 (this tree), Gemma 4 26B A4B
+heretic-ara Q4_K_M with the Q8_0 assistant, the runner's arguments (q8_0 KV
+cache, expert list cache, -b/-ub 1024 at 64k and 512 at 32k), fit target
+fixed at 1900 MiB so the target is planned the same with and without the
+drafter, headless; short answers, then 2k and 8k prompts. Peak VRAM without
+the drafter 6,496 MiB (64k) and 6,362 MiB (32k); with it at a one-token
+batch 6,930 and 6,795 MiB: the drafter uses 434 and 433 MiB, against a pad
+of 457 MiB. With the target's batch and without patch 167 it used 939 MiB
+(64k) and 668 MiB (32k) against the old pad of 1,098 and 986 MiB.
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index d4a6dd610..970fdd0bd 100644
+index d4a6dd610..7ddb38be3 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -87,6 +87,15 @@ const (
+@@ -87,6 +87,14 @@ const (
  
  	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
  	mmprojOffloadHeadroom = 1 << 30
 +
-+	// draftFitHeadroom and draftFitPerBatchToken cover a Gemma 4 assistant's
-+	// buffers beyond its weights, which llama.cpp's fit cannot plan for (see
-+	// draftFitPadBytes). Its compute buffer grows with the physical batch:
-+	// measured 397, 506 and 728 MiB at 512, 1024 and 2048 tokens (Q8_0
-+	// assistant of the 26B A4B); the fixed part also covers the BLAS handle
-+	// and pool allocations made at the first decode.
-+	draftFitHeadroom      = 448 << 20
-+	draftFitPerBatchToken = 224 << 10
++	// draftFitHeadroom covers a Gemma 4 assistant's buffers beyond its
++	// weights, which llama.cpp's fit cannot plan for (see draftFitPadBytes).
++	// With a one-token physical batch (draftUbatchArgs) the Q8_0 assistant of
++	// the 26B A4B uses 9 MiB beyond its 425 MiB of weights at 32k and 64k:
++	// compute buffer 1-3 MiB, rotation buffers 1.8 MiB, attention scratch from
++	// the pool. The rest is margin for pool growth.
++	draftFitHeadroom = 32 << 20
  )
  
  // LlamaServerBatch resolves the batch size and extra memory allowance used
-@@ -214,6 +223,7 @@ type llamaServerLaunchConfig struct {
+@@ -214,6 +222,7 @@ type llamaServerLaunchConfig struct {
  	gpuLibs              []string
  	extraEnvs            map[string]string
  	forceNoMMProjOffload bool
@@ -81,7 +90,17 @@ index d4a6dd610..970fdd0bd 100644
  }
  
  func newLlamaServerHTTPClient() *http.Client {
-@@ -789,32 +799,34 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
+@@ -441,6 +450,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
+ 
+ 	params = appendMMProjArgs(params, launch)
+ 	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
++	if launch.draftPadMemory > 0 {
++		params = append(params, draftUbatchArgs...)
++	}
+ 
+ 	params = append(params, qwenVLServerArgs(launch.modelArch)...)
+ 
+@@ -789,32 +801,34 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
  	return false, ""
  }
  
@@ -131,7 +150,7 @@ index d4a6dd610..970fdd0bd 100644
  	return envs
  }
  
-@@ -910,6 +922,24 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
+@@ -910,6 +924,33 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
  	return params
  }
  
@@ -142,7 +161,7 @@ index d4a6dd610..970fdd0bd 100644
 +// target as if no draft were loaded, and the draft's weights and compute
 +// buffers then overflow the margin. Other draft models are measured by the
 +// fit and need no pad.
-+func draftFitPadBytes(batch int, path string, shards ...string) (uint64, error) {
++func draftFitPadBytes(path string, shards ...string) (uint64, error) {
 +	f, err := LoadModel(path, 1, shards...)
 +	if err != nil {
 +		return 0, fmt.Errorf("load draft model metadata: %w", err)
@@ -150,13 +169,22 @@ index d4a6dd610..970fdd0bd 100644
 +	if f.KV().Architecture() != "gemma4-assistant" {
 +		return 0, nil
 +	}
-+	return f.Tensors().Size() + draftFitHeadroom + uint64(max(batch, 0))*draftFitPerBatchToken, nil
++	return f.Tensors().Size() + draftFitHeadroom, nil
 +}
++
++// draftUbatchArgs gives a Gemma 4 assistant's context a physical batch of
++// one token. llama.cpp otherwise gives a draft context the target's physical
++// batch (num_batch, up to 2048 tokens) and reserves its compute buffer for
++// that many tokens: 506 MiB at 1024 tokens and a 64k context. An assistant
++// shares the target's KV cache, so it never decodes the prompt; a draft step
++// decodes one token per sequence, and with several parallel slots llama.cpp
++// splits that batch into one-token steps.
++var draftUbatchArgs = []string{"--spec-draft-n-ubatch", "1"}
 +
  func externalDraftType(path string, shards ...string) (string, error) {
  	f, err := LoadModel(path, 1, shards...)
  	if err != nil {
-@@ -997,11 +1027,18 @@ func NewLlamaServerRunner(
+@@ -997,11 +1038,18 @@ func NewLlamaServerRunner(
  	if config.EnableMTP {
  		draftType = draftTypeMTP
  	}
@@ -167,7 +195,7 @@ index d4a6dd610..970fdd0bd 100644
  			return nil, err
  		}
 +		if opts.DraftNumPredict > 0 {
-+			draftPadMemory, err = draftFitPadBytes(opts.NumBatch, config.DraftModelPath, config.DraftModelShardPaths...)
++			draftPadMemory, err = draftFitPadBytes(config.DraftModelPath, config.DraftModelShardPaths...)
 +			if err != nil {
 +				return nil, err
 +			}
@@ -175,7 +203,7 @@ index d4a6dd610..970fdd0bd 100644
  	}
  	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
  	if err != nil {
-@@ -1024,22 +1061,23 @@ func NewLlamaServerRunner(
+@@ -1024,22 +1072,23 @@ func NewLlamaServerRunner(
  	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
  
  	launch := llamaServerLaunchConfig{
@@ -216,7 +244,7 @@ index d4a6dd610..970fdd0bd 100644
  
  	s := &llamaServerRunner{
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index 9d8f08a9d..239a4e5be 100644
+index 9d8f08a9d..489f0c01d 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
 @@ -2508,10 +2508,29 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
@@ -259,12 +287,12 @@ index 9d8f08a9d..239a4e5be 100644
 +		return []*gguftest.Tensor{testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeF32, []uint64{256})}
 +	}
 +	assistant, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "gemma4-assistant", "gemma4-assistant.nextn_predict_layers": uint32(4)}, tensors())
-+	want := uint64(1024) + draftFitHeadroom + 512*draftFitPerBatchToken
-+	if got, err := draftFitPadBytes(512, assistant); err != nil || got != want {
++	want := uint64(1024) + draftFitHeadroom
++	if got, err := draftFitPadBytes(assistant); err != nil || got != want {
 +		t.Fatalf("gemma4-assistant pad = %d, %v; want %d", got, err, want)
 +	}
 +	eagle, _ := writeTestGGUF(t, gguftest.KV{"general.architecture": "eagle3"}, tensors())
-+	if got, err := draftFitPadBytes(512, eagle); err != nil || got != 0 {
++	if got, err := draftFitPadBytes(eagle); err != nil || got != 0 {
 +		t.Fatalf("eagle3 pad = %d, %v; want 0", got, err)
 +	}
 +}
