@@ -87,14 +87,16 @@ mul_mat_vec_q launch and reorders the graph for it; the tail match needs
 the shared expert's output and the four nodes after the reduction to sit
 in order.
 
-On b12973 the patch is applied but inactive: it does not match on
-llama.cpp b12973. A kernel trace of Qwen3.6 35B-A3B shows 0 calls of the
-fused kernel (docs/migration/results/b9.md); the graph places the shared
-expert's nodes (its MUL_MAT, the gate's MUL_MAT, SIGMOID, MUL) between the
-weighted reduction and the tail, where the match expects ADD, ADD, RMS_NORM
-and MUL right after the reduction, so each layer runs patch 119's reduction
-and the tail runs through upstream's kernels. On b12734 the same match fired 38.4
-times per token on that model.
+On b12973 the match depends on the order the graph builds a layer in.
+With the hot-expert list (the shipped configuration) a layer's routed
+experts end with the add of a CPU half, and the match fires on 39 of the
+40 layers of Qwen3.6 35B-A3B (38.7 fused kernels per decode token; the
+last layer ends in the output norm instead). A layer whose routed experts
+all run on the device builds the shared expert (its MUL_MAT, the gate's
+MUL_MAT, SIGMOID, MUL) between the weighted reduction and the tail; there
+the match misses unless patch 165 moves the reduction. Without the list
+(-fitt 1536, experts in system RAM) the match fired on 31.7 of 40 layers
+per token before 165.
 
 The measurements above were taken with llama.cpp b11232 (Ollama v0.35.1).
 NOT YET RE-VERIFIED ON REAL HARDWARE with b12734 or b12973.

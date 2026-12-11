@@ -1,0 +1,436 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+163): the norms of a Gemma 4 layer's attention output at one token (the
+post-attention norm and residual add, the router input and the two
+pre-FFN norms) run as one kernel instead of five.
+GGML_CUDA_ATTN_OUT_NORMS=0 turns it off.
+Generic (all GPUs): not gfx803-specific code; measured on gfx803.
+
+WHY
+---
+After the attention projection a Gemma 4 layer computes, on one row of
+2816 floats per token: the post-attention RMS norm * weight + residual
+(attn_out); the router input, RMS norm of attn_out * 1/sqrt(n_embd) *
+its input scale; and two more RMS norm * weight rows of attn_out, the
+input of the routed experts and the input of the dense MLP. On the
+shipped stack that is five kernels per layer (the norm, mul and add fuse
+into one; the router's norm and scale into one plus a broadcast multiply;
+each pre-FFN norm into one), each 4 to 7 us of work behind about 6 us of
+dispatch gap on gfx8 (see patch 163). The three norms of attn_out need the
+same sum of squares, and the two pre-FFN norms sit far apart in the graph
+(one before the routed experts, one after them), so no existing fusion
+takes them.
+
+Measured on an RX 590 (Gemma 4 26B-A4B Q4_K_M, Ollama's arguments for the
+64k tag with the hot-expert list, median of 127 decode tokens), patches
+163-165: 1,308 -> 1,018 dispatches per token; this patch removes 4 per
+layer. Greedy output of two 128-token chat requests is byte-identical to
+the build without the patches.
+
+WHAT
+----
+graph_optimize finds RMS_NORM, MUL(weight), ADD(residual) of one f32 row
+followed by RMS_NORM of the sum, SCALE (no bias), MUL(input scale), and
+moves up to two later RMS_NORM(attn_out), MUL(weight) pairs (within 64
+nodes) next to them; those pairs read only attn_out and a weight. The
+evaluation loop matches the group (all f32, contiguous, one row, 1-row
+weights, 129 to 1024 float4 per row, ggml_can_fuse_subgraph with
+attn_out, the router input and the normed rows as outputs, 16-byte
+aligned, attn_out not partly overlapping the projection or the residual)
+and attn_out_norms_f32 runs it as one block. Thread t owns columns
+4t..4t+3 as in rms_norm_f32's vectorized path at the same block size; each
+output repeats the expression of the kernel it replaces (the fused norm *
+weight + add, the fused norm * scale, the broadcast multiply, the fused
+norm * weight) with the same block reduction, so every value is
+bit-identical to the unfused kernels.
+
+Verified on the RX 590 with 163-166 together (image perf-ollama:gemma,
+docs/migration/results/gfuse.md): greedy text and KL divergence against
+the CPU (Gemma 4 chat stream -ub 1 0.029214, -ub 2 0.027744; Qwen3.6 35B
+0.005219) carry the shipped image's digits; Gemma 4 64k through Ollama
+32.23 -> 34.52 tok/s short set, 35.52 -> 38.67 after 2k, 34.44 -> 37.26
+after 8k; Qwen3.6 35B level.
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2487,6 +2487,172 @@ static bool ggml_cuda_match_moe_tail_pn(const ggml_cgraph * cgraph, int node_idx
+     return true;
+ }
+ 
++// RMS_NORM, MUL(weight), ADD(residual) of one token's attention projection (attn_out); RMS_NORM(attn_out),
++// SCALE (no bias), MUL(input scale) = the router input; then up to two RMS_NORM(attn_out), MUL(weight) rows, which
++// ggml_cuda_group_attn_out_norms moved next to them (Gemma 4: the expert and the dense-MLP inputs).
++struct ggml_cuda_attn_out_norms_match {
++    ggml_tensor * n[10]      = {};
++    const ggml_tensor * w_post   = nullptr;
++    const ggml_tensor * resid    = nullptr;
++    const ggml_tensor * w_router = nullptr;
++    const ggml_tensor * w_extra[2] = {};
++    int n_extra    = 0;
++    int node_count = 0;
++};
++
++static bool ggml_cuda_attn_out_norms_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_ATTN_OUT_NORMS");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++static bool ggml_cuda_attn_out_norms_row(const ggml_tensor * t, const ggml_tensor * like) {
++    return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, like);
++}
++
++static bool ggml_cuda_attn_out_norms_weight(const ggml_tensor * w, int64_t ncols) {
++    return w != nullptr && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == ncols && ggml_nrows(w) == 1;
++}
++
++// the first six nodes, structure only
++static bool ggml_cuda_match_attn_out_norms_head(const ggml_cgraph * cgraph, int i, ggml_cuda_attn_out_norms_match & m) {
++    if (!ggml_cuda_attn_out_norms_enabled() || i + 6 > cgraph->n_nodes) {
++        return false;
++    }
++    static constexpr ggml_op expect[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD,
++                                           GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL };
++    ggml_tensor * const * n = cgraph->nodes + i;
++    for (int j = 0; j < 6; ++j) {
++        if (n[j]->op != expect[j]) {
++            return false;
++        }
++    }
++    const ggml_tensor * x = n[0]->src[0];
++    if (x->ne[1] != 1 || ggml_nrows(x) != 1 || !ggml_cuda_attn_out_norms_supported(x->ne[0]) ||
++            !ggml_cuda_attn_out_norms_row(x, x)) {
++        return false;
++    }
++    for (int j = 0; j < 6; ++j) {
++        if (!ggml_cuda_attn_out_norms_row(n[j], x)) {
++            return false;
++        }
++    }
++    float bias;
++    memcpy(&bias, (const float *) n[4]->op_params + 1, sizeof(float));
++    if (n[3]->src[0] != n[2] || n[4]->src[0] != n[3] || bias != 0.0f) {
++        return false;
++    }
++    m.w_post   = ggml_cuda_other_src(n[1], n[0]);
++    m.resid    = ggml_cuda_other_src(n[2], n[1]);
++    m.w_router = ggml_cuda_other_src(n[5], n[4]);
++    if (!ggml_cuda_attn_out_norms_weight(m.w_post, x->ne[0]) || !ggml_cuda_attn_out_norms_row(m.resid, x) ||
++            !ggml_cuda_attn_out_norms_weight(m.w_router, x->ne[0])) {
++        return false;
++    }
++    for (int j = 0; j < 6; ++j) {
++        m.n[j] = n[j];
++    }
++    m.n_extra    = 0;
++    m.node_count = 6;
++    return true;
++}
++
++// nodes j, j + 1 are RMS_NORM(attn_out), MUL(weight)
++static const ggml_tensor * ggml_cuda_attn_out_norm_pair(const ggml_cgraph * cgraph, int j, const ggml_tensor * attn_out) {
++    if (j + 2 > cgraph->n_nodes) {
++        return nullptr;
++    }
++    const ggml_tensor * norm = cgraph->nodes[j];
++    const ggml_tensor * mul  = cgraph->nodes[j + 1];
++    if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != attn_out || mul->op != GGML_OP_MUL ||
++            !ggml_cuda_attn_out_norms_row(norm, attn_out) || !ggml_cuda_attn_out_norms_row(mul, attn_out)) {
++        return nullptr;
++    }
++    const ggml_tensor * w = ggml_cuda_other_src(mul, norm);
++    return ggml_cuda_attn_out_norms_weight(w, attn_out->ne[0]) ? w : nullptr;
++}
++
++// graph_optimize: moves up to two RMS_NORM(attn_out), MUL(weight) pairs that come later in the graph to right after
++// the router input, so the evaluation loop finds them in one group. They read only attn_out and a weight.
++static void ggml_cuda_group_attn_out_norms(ggml_cgraph * cgraph) {
++    constexpr int window = 64;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        ggml_cuda_attn_out_norms_match m;
++        if (!ggml_cuda_match_attn_out_norms_head(cgraph, i, m)) {
++            continue;
++        }
++        const ggml_tensor * attn_out = m.n[2];
++        int insert = i + 6;
++        int moved  = 0;
++        for (int j = insert; j + 1 < cgraph->n_nodes && j < i + 6 + window && moved < 2; ++j) {
++            if (ggml_cuda_attn_out_norm_pair(cgraph, j, attn_out) == nullptr) {
++                continue;
++            }
++            std::rotate(cgraph->nodes + insert, cgraph->nodes + j, cgraph->nodes + j + 2);
++            insert += 2;
++            moved++;
++            j++;
++        }
++        i = insert - 1;
++    }
++}
++
++static bool ggml_cuda_match_attn_out_norms(const ggml_cgraph * cgraph, int i, ggml_cuda_attn_out_norms_match & m,
++                                           bool check_data) {
++    if (!ggml_cuda_match_attn_out_norms_head(cgraph, i, m)) {
++        return false;
++    }
++    ggml_tensor * attn_out = m.n[2];
++    while (m.n_extra < 2) {
++        const ggml_tensor * w = ggml_cuda_attn_out_norm_pair(cgraph, i + m.node_count, attn_out);
++        if (w == nullptr) {
++            break;
++        }
++        m.n[m.node_count]     = cgraph->nodes[i + m.node_count];
++        m.n[m.node_count + 1] = cgraph->nodes[i + m.node_count + 1];
++        m.w_extra[m.n_extra]  = w;
++        m.n_extra++;
++        m.node_count += 2;
++    }
++    ggml_op ops[10];
++    int outputs[4];
++    int n_out = 0;
++    for (int j = 0; j < m.node_count; ++j) {
++        ops[j] = m.n[j]->op;
++    }
++    outputs[n_out++] = i + 2;
++    outputs[n_out++] = i + 5;
++    for (int k = 0; k < m.n_extra; ++k) {
++        outputs[n_out++] = i + 7 + 2 * k;
++    }
++    if (!ggml_can_fuse_subgraph(cgraph, i, m.node_count, ops, outputs, n_out)) {
++        return false;
++    }
++    if (check_data) {
++        const ggml_tensor * x = m.n[0]->src[0];
++        for (int j = 0; j < m.node_count; ++j) {
++            if ((uintptr_t) m.n[j]->data % 16 != 0) {
++                return false;
++            }
++        }
++        for (const ggml_tensor * t : { x, m.w_post, m.resid, m.w_router, m.w_extra[0], m.w_extra[1] }) {
++            if (t != nullptr && (uintptr_t) t->data % 16 != 0) {
++                return false;
++            }
++        }
++        // attn_out is written in the step that reads x and the residual: an exact alias is thread-local, any other
++        // overlap is not
++        for (const ggml_tensor * t : { x, m.resid }) {
++            if (ggml_cuda_tensors_overlap(attn_out, t) && t->data != attn_out->data) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ static bool ggml_cuda_gcn4_hc_fusion_enabled() {
+     static const bool enabled = [] {
+@@ -2622,6 +2788,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    if (node->op == GGML_OP_RMS_NORM) {
++        ggml_cuda_attn_out_norms_match m;
++        if (ggml_cuda_match_attn_out_norms(cgraph, i, m, /*check_data=*/true)) {
++            const ggml_tensor * norm_x[2] = { m.n[6], m.n[8] };
++            ggml_tensor *       dst_x[2]  = { m.n[7], m.n[9] };
++            ggml_cuda_op_attn_out_norms(*cuda_ctx, m.n[0], m.w_post, m.resid, m.n[2], m.n[3], m.n[4], m.w_router,
++                m.n[5], m.n_extra, norm_x, m.w_extra, dst_x);
++            return m.node_count - 1;
++        }
++    }
++
+     if (node->op == GGML_OP_ADD && cuda_ctx->curr_stream_no == 0 && i + 1 < cgraph->n_nodes &&
+             cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+         ggml_cuda_moe_weighted_reduction_match match;
+@@ -3321,6 +3498,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+     ggml_cuda_group_shared_input_products(cuda_ctx, cgraph);
++    ggml_cuda_group_attn_out_norms(cgraph);
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         // a planned conv step reads the token's conv input at its SSM_CONV, later than the CONCAT would have
+         const int conv_idx = cgraph->nodes[i]->op == GGML_OP_CONCAT ? ggml_cuda_match_conv_step(cgraph, i, /*check_data=*/false, nullptr) : -1;
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1425,3 +1425,153 @@ void ggml_cuda_op_moe_tail_post_norms_q8_1(ggml_backend_cuda_context & ctx,
+     std::copy(dst->ne, dst->ne + GGML_MAX_DIMS, pending.ne);
+     std::copy(dst->nb, dst->nb + GGML_MAX_DIMS, pending.nb);
+ }
++
++// The norms of one token's attention output at the start of a MoE layer that norms it several times (Gemma 4), in
++// one block: RMS norm * weight of the attention projection + the residual (attn_out, the layer's residual stream),
++// then from one sum of squares of attn_out the router input (RMS norm, times a constant, times the router's input
++// scale) and up to two RMS norm * weight rows (the expert and the dense-MLP inputs). Thread t owns columns 4t..4t+3
++// as in rms_norm_f32's vectorized path at the same block size, and each output repeats the expressions of the
++// kernels it replaces (the fused rms_norm * weight + add, the fused rms_norm * scale, the broadcast multiply, the
++// fused rms_norm * weight) with the same block reduction, so every value is bit-identical. attn_out is written in
++// the step that reads the projection and the residual (the caller refuses a partial overlap with them); the other
++// rows are written after the second reduction, when every input has been read.
++template <int block_size, int n_extra>
++static __global__ void attn_out_norms_f32(
++        const float * x, const float * w_post, const float * resid, float * attn_out, const float eps_post,
++        const float eps_router, const float router_scale, const float * w_router, float * router_in,
++        const float * w0, float * dst0, const float eps0, const float * w1, float * dst1, const float eps1,
++        const int ncols) {
++    const int  tid    = threadIdx.x;
++    const int  col    = 4 * tid;
++    const bool active = col < ncols;
++
++    extern __shared__ float s_sum[];
++
++    float4 xs  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float  tmp = 0.0f;
++    if (active) {
++        xs = *(const float4 *) (x + col);
++        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
++    }
++    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++    const float scale_post = rsqrtf(tmp / ncols + eps_post);
++
++    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    tmp = 0.0f;
++    if (active) {
++        const float4 m = *(const float4 *) (w_post + col);
++        const float4 r = *(const float4 *) (resid + col);
++        a = make_float4(scale_post*xs.x, scale_post*xs.y, scale_post*xs.z, scale_post*xs.w);
++        a.x *= m.x;
++        a.y *= m.y;
++        a.z *= m.z;
++        a.w *= m.w;
++        a.x += r.x;
++        a.y += r.y;
++        a.z += r.z;
++        a.w += r.w;
++        *(float4 *) (attn_out + col) = a;
++        tmp += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
++    }
++    __syncthreads();
++    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++    if (!active) {
++        return;
++    }
++
++    {
++        const float  s = rsqrtf(tmp / ncols + eps_router);
++        const float4 g = *(const float4 *) (w_router + col);
++        float4 r = make_float4(s*a.x, s*a.y, s*a.z, s*a.w);
++        r.x *= router_scale;
++        r.y *= router_scale;
++        r.z *= router_scale;
++        r.w *= router_scale;
++        r.x = r.x * g.x;
++        r.y = r.y * g.y;
++        r.z = r.z * g.z;
++        r.w = r.w * g.w;
++        *(float4 *) (router_in + col) = r;
++    }
++#pragma unroll
++    for (int k = 0; k < n_extra; ++k) {
++        const float  s = rsqrtf(tmp / ncols + (k == 0 ? eps0 : eps1));
++        const float4 m = *(const float4 *) ((k == 0 ? w0 : w1) + col);
++        float4 o = make_float4(s*a.x, s*a.y, s*a.z, s*a.w);
++        o.x *= m.x;
++        o.y *= m.y;
++        o.z *= m.z;
++        o.w *= m.w;
++        *(float4 *) ((k == 0 ? dst0 : dst1) + col) = o;
++    }
++}
++
++// the block size of rms_norm_f32's vectorized path for this row length
++static int attn_out_norms_block_size(const int64_t ncols) {
++    const int64_t n4 = ncols / 4;
++    if (ncols % 4 != 0 || n4 <= 128 || n4 > 1024) {
++        return 0;
++    }
++    return n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024;
++}
++
++bool ggml_cuda_attn_out_norms_supported(const int64_t ncols) {
++    return attn_out_norms_block_size(ncols) != 0;
++}
++
++void ggml_cuda_op_attn_out_norms(ggml_backend_cuda_context & ctx,
++                                 const ggml_tensor *         norm_post,
++                                 const ggml_tensor *         w_post,
++                                 const ggml_tensor *         resid,
++                                 ggml_tensor *               attn_out,
++                                 const ggml_tensor *         norm_router,
++                                 const ggml_tensor *         scale_router,
++                                 const ggml_tensor *         w_router,
++                                 ggml_tensor *               router_in,
++                                 const int                   n_extra,
++                                 const ggml_tensor * const * norm_extra,
++                                 const ggml_tensor * const * w_extra,
++                                 ggml_tensor * const *       dst_extra) {
++    const int64_t ncols = attn_out->ne[0];
++    const int     bs    = attn_out_norms_block_size(ncols);
++    GGML_ASSERT(bs != 0 && n_extra >= 0 && n_extra <= 2);
++    GGML_ASSERT(ggml_nrows(attn_out) == 1);
++
++    float eps_post = 0.0f;
++    float eps_router = 0.0f;
++    float router_scale = 0.0f;
++    float eps_x[2] = { 0.0f, 0.0f };
++    memcpy(&eps_post, norm_post->op_params, sizeof(float));
++    memcpy(&eps_router, norm_router->op_params, sizeof(float));
++    memcpy(&router_scale, scale_router->op_params, sizeof(float));
++    const float * w_x[2] = { nullptr, nullptr };
++    float *       d_x[2] = { nullptr, nullptr };
++    for (int k = 0; k < n_extra; ++k) {
++        memcpy(&eps_x[k], norm_extra[k]->op_params, sizeof(float));
++        w_x[k] = (const float *) w_extra[k]->data;
++        d_x[k] = (float *) dst_extra[k]->data;
++    }
++    cudaStream_t stream = ctx.stream();
++
++#define ATTN_OUT_NORMS_LAUNCH(BS, NX) \
++    attn_out_norms_f32<BS, NX><<<1, BS, 32 * sizeof(float), stream>>>( \
++        (const float *) norm_post->src[0]->data, (const float *) w_post->data, (const float *) resid->data, \
++        (float *) attn_out->data, eps_post, eps_router, router_scale, (const float *) w_router->data, \
++        (float *) router_in->data, w_x[0], d_x[0], eps_x[0], w_x[1], d_x[1], eps_x[1], (int) ncols)
++#define ATTN_OUT_NORMS_BS(BS) \
++    do { \
++        switch (n_extra) { \
++            case 0: ATTN_OUT_NORMS_LAUNCH(BS, 0); break; \
++            case 1: ATTN_OUT_NORMS_LAUNCH(BS, 1); break; \
++            default: ATTN_OUT_NORMS_LAUNCH(BS, 2); break; \
++        } \
++    } while (0)
++    switch (bs) {
++        case  256: ATTN_OUT_NORMS_BS(256);  break;
++        case  512: ATTN_OUT_NORMS_BS(512);  break;
++        default:   ATTN_OUT_NORMS_BS(1024); break;
++    }
++#undef ATTN_OUT_NORMS_BS
++#undef ATTN_OUT_NORMS_LAUNCH
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -63,3 +63,21 @@ void ggml_cuda_op_moe_tail_post_norms_q8_1(ggml_backend_cuda_context & ctx,
+                                            const ggml_tensor *         norm_next,
+                                            const ggml_tensor *         w_next,
+                                            ggml_tensor *               dst);
++
++// (see ggml_cuda_try_fuse) RMS norm * weight + residual of one token's attention projection (attn_out), and from
++// attn_out the router input (RMS norm * constant * input scale) and up to two RMS norm * weight rows
++bool ggml_cuda_attn_out_norms_supported(int64_t ncols);
++
++void ggml_cuda_op_attn_out_norms(ggml_backend_cuda_context & ctx,
++                                 const ggml_tensor *         norm_post,
++                                 const ggml_tensor *         w_post,
++                                 const ggml_tensor *         resid,
++                                 ggml_tensor *               attn_out,
++                                 const ggml_tensor *         norm_router,
++                                 const ggml_tensor *         scale_router,
++                                 const ggml_tensor *         w_router,
++                                 ggml_tensor *               router_in,
++                                 int                         n_extra,
++                                 const ggml_tensor * const * norm_extra,
++                                 const ggml_tensor * const * w_extra,
++                                 ggml_tensor * const *       dst_extra);

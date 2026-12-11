@@ -17,3 +17,7 @@ one-token fusions and a decode-kernel change written for llama.cpp b11232 (Ollam
 measurements in its header. They have no port to b12973, the llama.cpp that `Dockerfile-Ollama` builds; 120
 was built on 114, whose recurrent-state read b12973 now does itself. Each needs a port and a new measurement
 before it can go back into `../llama-cpp/`.
+
+`163-164-test-cases.patch` adds the test-backend-ops cases for patches 163 and 164 (the fused end of a Gemma 4
+MoE layer, and the norms that read its attention output). The kernels themselves are in `../llama-cpp/`; the
+cases are kept here because the measured image was built without them. Its header says how to fold them in.
