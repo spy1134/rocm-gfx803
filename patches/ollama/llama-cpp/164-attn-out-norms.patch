@@ -43,6 +43,13 @@ weight + add, the fused norm * scale, the broadcast multiply, the fused
 norm * weight) with the same block reduction, so every value is
 bit-identical to the unfused kernels.
 
+Verified on the RX 590 with 163-166 together (image perf-ollama:gemma,
+docs/migration/results/gfuse.md): greedy text and KL divergence against
+the CPU (Gemma 4 chat stream -ub 1 0.029214, -ub 2 0.027744; Qwen3.6 35B
+0.005219) carry the shipped image's digits; Gemma 4 64k through Ollama
+32.23 -> 34.52 tok/s short set, 35.52 -> 38.67 after 2k, 34.44 -> 37.26
+after 8k; Qwen3.6 35B level.
+
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
