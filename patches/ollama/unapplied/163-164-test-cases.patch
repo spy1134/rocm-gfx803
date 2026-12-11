@@ -1,0 +1,131 @@
+test-backend-ops cases for patches 163 and 164
+
+MOE_TAIL_POST_NORMS builds the end of a Gemma 4 MoE layer as the graph has it
+(the device and CPU expert halves added, the weighted expert sum, the two
+post-norms with their adds, the layer scale, the next layer's norm) and
+compares the fused kernel of patch 163 against the CPU: 2816 and 2048
+columns, with and without the split add, one and three tokens. ATTN_OUT_NORMS
+builds the norms that read Gemma 4's attention output (post-attention norm
+plus residual, router norm and scale, the pre-FFN norms) with zero, one and
+two extra rows, 2816 and 1024 columns, for patch 164.
+
+Apply on top of 163 and 164 in a development tree; on the RX 590 they pass
+6/6 and 7/7 against the CPU. The measured image (docs/migration/results/
+gfuse.md) was built without them. To ship them, move this diff into 163 and
+164 and give its marker lines the hip tree in markers.tsv: Dockerfile-Ollama
+applies llama-cpp/ only before the HIP build, so a cpu-tree marker for these
+cases fails.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9379,6 +9379,92 @@ struct test_moe_reduce : public test_case {
+     }
+ };
+ 
++// The end of a MoE layer at one token whose experts and dense MLP are normed before they are summed (Gemma 4), with
++// the next layer's norm and a quantized product reading it: the CUDA backend runs it as one kernel and passes the
++// q8_1 copy of the normed row to the product. The output adds the product to h so both are compared.
++struct test_moe_tail_post_norms : public test_case {
++    const int64_t n_embd;
++    const bool    split;
++    const int64_t n_tokens;
++
++    test_moe_tail_post_norms(int64_t n_embd, bool split, int64_t n_tokens) : n_embd(n_embd), split(split), n_tokens(n_tokens) {}
++
++    std::string vars() override { return VARS_TO_STR3(n_embd, split, n_tokens); }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_TAIL_POST_NORMS"; }
++    bool run_whole_graph() override { return true; }
++    double max_nmse_err() override { return 5e-4; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t n_used = 8;
++        const float eps = 1e-6f;
++        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_tokens);
++        if (split) {
++            ggml_tensor * cpu_half = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, n_tokens);
++            experts = ggml_add(ctx, experts, cpu_half);
++        }
++        ggml_tensor * weights  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
++        ggml_tensor * mlp      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * resid    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * w_moe    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * w_ffn    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * w_next   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * scale    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++        ggml_tensor * wq       = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, n_embd, n_embd);
++
++        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
++        ggml_tensor * moe = nullptr;
++        for (int64_t e = 0; e < n_used; ++e) {
++            ggml_tensor * v = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], e * weighted->nb[1]);
++            moe = moe ? ggml_add(ctx, moe, v) : v;
++        }
++        ggml_tensor * cur = ggml_add(ctx, mlp, ggml_mul(ctx, ggml_rms_norm(ctx, moe, eps), w_moe));
++        cur = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), w_ffn), resid);
++        ggml_tensor * h = ggml_mul(ctx, cur, scale);
++        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, h, eps), w_next);
++        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, wq, normed), h);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// One token's attention projection normed and added to the residual (attn_out), then the router input (RMS norm,
++// scale, input scale) and up to two RMS norm * weight rows of attn_out: the CUDA backend runs them as one kernel.
++struct test_attn_out_norms : public test_case {
++    const int64_t n_embd;
++    const int     n_extra;
++    const int64_t n_tokens;
++
++    test_attn_out_norms(int64_t n_embd, int n_extra, int64_t n_tokens) : n_embd(n_embd), n_extra(n_extra), n_tokens(n_tokens) {}
++
++    std::string vars() override { return VARS_TO_STR3(n_embd, n_extra, n_tokens); }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "ATTN_OUT_NORMS"; }
++    bool run_whole_graph() override { return true; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const float eps = 1e-6f;
++        ggml_tensor * x        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * resid    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * w_post   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * w_router = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * w0       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++        ggml_tensor * w1       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
++
++        ggml_tensor * attn_out = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w_post), resid);
++        ggml_tensor * router   = ggml_mul(ctx, ggml_scale(ctx, ggml_rms_norm(ctx, attn_out, eps), 1.0f / sqrtf((float) n_embd)), w_router);
++        ggml_tensor * out = router;
++        if (n_extra == 1) {
++            out = ggml_add(ctx, out, ggml_mul(ctx, ggml_rms_norm(ctx, attn_out, eps), w0));
++        } else if (n_extra == 2) {
++            ggml_tensor * e0 = ggml_mul(ctx, ggml_rms_norm(ctx, attn_out, eps), w0);
++            ggml_tensor * e1 = ggml_mul(ctx, ggml_rms_norm(ctx, attn_out, eps), w1);
++            out = ggml_add(ctx, out, ggml_add(ctx, e0, e1));
++        }
++        out = ggml_add(ctx, out, attn_out);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // mul_mat with src1 in [0, 1]: a zero-mean src1 hides errors in the zero point or the min of a quantized src0
+ struct test_mul_mat_pos : public test_mul_mat {
+     using test_mul_mat::test_mul_mat;
+@@ -15812,6 +15898,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
+     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
+     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
++    for (bool split : { false, true }) {
++        test_cases.emplace_back(new test_moe_tail_post_norms(2816, split, 1));
++        test_cases.emplace_back(new test_moe_tail_post_norms(2048, split, 1));
++        test_cases.emplace_back(new test_moe_tail_post_norms(2816, split, 3));
++    }
++    for (int n_extra : { 0, 1, 2 }) {
++        test_cases.emplace_back(new test_attn_out_norms(2816, n_extra, 1));
++        test_cases.emplace_back(new test_attn_out_norms(1024, n_extra, 1));
++    }
++    test_cases.emplace_back(new test_attn_out_norms(2816, 2, 2));
+ 
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+     for (bool keep : { true, false }) {
