@@ -60,6 +60,7 @@ tables.
 | P2 | Qwen4 generation (160-162) | [p2.md](results/p2.md) | Qwen4 generation 18-23% faster |
 | P3 | Multi-token decode (156-158) | [p3.md](results/p3.md) | Qwen3.5 9B with MTP 34.1 to 45.9 tok/s |
 | M2 | P2, P3 and 159 in the shipped image | [m2.md](results/m2.md) | Correct; the shipped image |
+| DFT2 | Gemma 4 drafter memory (167, draft-fit-pad) | [dft2.md](results/dft2.md) | Drafter uses 434 MiB, not 939; faster at every depth, with or without a desktop |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions

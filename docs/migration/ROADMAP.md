@@ -143,10 +143,11 @@ baseline in this run and 1-2% above it in R5's llama-server run; every other fig
   ([a8.md](results/a8.md)).
 - Patch 154 uploads 57% more bytes per prompt than b12734's own filtered copy (Gemma 2k: 20.86 against 13.29 GiB, [b8p.md](results/b8p.md)).
 - Patch 116 does not match on b12973 ([b9.md](results/b9.md)).
-- The Gemma 4 drafter wins headless but loses 2-8% after long prompts with a desktop's VRAM in use, because its fit
-  pad halves the expert list cache; the pad over-reserves by 157-317 MiB ([m2.md](results/m2.md)).
+- The Gemma 4 drafter: with patch 167 and the reworked pad it uses 434 MiB and is faster at every depth, headless and
+  beside a desktop; the tags still ship with `draft_num_predict 0` until the owner turns it on ([dft2.md](results/dft2.md)).
 - Qwen3.5 9B with MTP through Ollama: +32-43% generation, prompt reads -7%, 7,148 MiB peak; its Modelfile ships with
-  the drafter off ([m2.md](results/m2.md)).
+  the drafter off ([m2.md](results/m2.md)). The MTP head adds a ~400 MiB step at the first long prompt that the fit
+  does not plan: beside a desktop above ~1,040 MiB it would run out of memory ([dft2.md](results/dft2.md)).
 - Why patch 159 moves Qwen4's `-ub 1` divergence within one standard error ([m2.md](results/m2.md)).
 - The SGEMM shim's tile choice at k >= 12288 (`gfx803_w2_pick_bn`, [b4.md](results/b4.md)); the shim timed on five
   GEMM shapes only ([a4.md](results/a4.md)).
