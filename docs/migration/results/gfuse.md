@@ -3,7 +3,8 @@
 ## Result
 
 Measured 2026-12-10 on the RX 590, headless. Branch perf-gemma (from main 9aa1ced). Image perf-ollama:gemma =
-8aa670e07031 (the shipped image's patch set plus 163-166, markers checked in both trees).
+8aa670e07031, built from commit 8375ff8 (the shipped image's patch set plus 163-166, markers checked in both trees;
+later commits on the branch change only text: docs and patch headers).
 
 At one token the RX 590 pays about 6 us of idle time between any two kernels (the command processor plus the
 vector-L1 invalidate every gfx8 dispatch needs), so a layer made of many small kernels loses much of its time
