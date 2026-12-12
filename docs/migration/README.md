@@ -62,6 +62,7 @@ tables.
 | M2 | P2, P3 and 159 in the shipped image | [m2.md](results/m2.md) | Correct; the shipped image |
 | GF | Gemma 4 decode dispatches (163-166) | [gfuse.md](results/gfuse.md) | Same bits; Gemma 4 generation 7-9% faster |
 | DFT2 | Gemma 4 drafter memory (167, draft-fit-pad) | [dft2.md](results/dft2.md) | Drafter uses 434 MiB, not 939; still off, because with 163-166 its two-token verify loses after long prompts |
+| MV | One-token mat-vec bandwidth per weight format; short rows (170) | [mv.md](results/mv.md) | Same bits; expert down kernels 12-35% faster, generation up to 1%; not shipped yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
