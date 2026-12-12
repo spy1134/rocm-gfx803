@@ -1,7 +1,8 @@
 # conv_check16.py TAG DTYPE: 3x3 stride-1 pad-1 convs (forward and input gradient, frozen
 # weights as in LoRA training) in fp16 or fp32 against a float64 CPU reference computed
 # from the same rounded inputs, with timings. Run under different MIOPEN_DEBUG_* settings
-# to compare solvers.
+# to compare solvers. The exit status is 1 when any shape is BAD, so a gate script that runs
+# it stops on a wrong answer.
 import sys, time, torch, torch.nn.functional as F
 torch.cuda.set_per_process_memory_fraction(0.8)
 torch.manual_seed(0)
@@ -35,3 +36,4 @@ for N in (1, 2):
         tot_f += tf; tot_b += tb
         print(f"{tag} N={N} {C}->{K} {H}x{W}: fwd err {ey:.1e} {tf:.2f} ms | bwd err {ed:.1e} {tb:.2f} ms {'OK' if ok else 'BAD'}", flush=True)
 print(f"{tag}: {bad} bad, total fwd {tot_f:.1f} ms bwd {tot_b:.1f} ms", flush=True)
+sys.exit(1 if bad else 0)
