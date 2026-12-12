@@ -1,0 +1,125 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+156): gfx803 one-token mat-vec for short rows (fewer quant blocks per row
+than two waves cover: K below 2048 for q4_K/q5_K/q4_0/q5_0, below 1024 for
+q6_K/q8_0) runs one wave per block with four rows instead of leaving lanes
+idle. MoE expert down projections get 12-35% faster, with bit-identical
+results; generation of the MoE models gains up to 1%. gfx803-specific: the new shape runs only on GCN4
+(GGML_CUDA_CC_GCN4). GGML_CUDA_GCN4_MMVQ_SMALL_K=0 turns it off.
+
+WHY
+---
+At one column the GCN4 table gives q2_K / q3_K / q4_K / q6_K one wave
+per two rows and the other types two waves per row, and every lane of a block
+walks its own part of K. A q4_K row of K = 512 is two 256-weight blocks of
+16 lanes each: 32 of the 64 lanes have no work. A q5_0 row of K = 704 is
+22 blocks of 2 lanes: 44 lanes of the first wave work, and the second wave
+adds zeros. The MoE models have their expert down projections in exactly
+these shapes (Qwen3.6 35B and Qwen4 35B: 512 -> 2048 q4_K and q6_K, 8
+experts; Gemma 4 26B: 704 -> 2816 q5_0 on 16 of 30 layers and q8_0 on the
+other 14). Their kernels moved the weights at 50-67% of the card's read
+bandwidth (about 240 GB/s on an RX 590), against 90-100% for rows of 4096
+and more.
+
+The upstream small-K mode (rows per block = number of waves) only applies
+when a block has more than one wave, so it never took the two-row types,
+and for the others it kept the second wave, idle when one wave spans the
+row.
+
+Measured on an RX 590 (test-backend-ops perf, kernel time in us,
+one column):
+
+                                         before  after
+    MUL_MAT_ID q5_0 704 -> 2816, 16/128   152.2  118.4
+    MUL_MAT_ID q4_K 512 -> 2048, 8/256     39.5   33.1
+    MUL_MAT_ID q6_K 512 -> 2048, 8/256     42.9   38.1
+    MUL_MAT_ID q4_K 1024 -> 2048, 8/256    49.3   45.3
+    MUL_MAT    q5_0 704 -> 2816            16.2   10.7
+    MUL_MAT    q4_0 512 -> 4096            16.3    9.6
+    MUL_MAT    q8_0 512 -> 4096            11.5    9.4
+    MUL_MAT    q4_K 1024 -> 4096           13.1   12.3
+    MUL_MAT    iq4_nl 1024 -> 4096         19.2   12.5
+
+The one shape that loses is MUL_MAT_ID q8_0 704 -> 2816 (8 of 128
+experts), where the upstream two-wave, two-row launch already ran at 95%
+of the bandwidth: 74.2 against 77.0 us. Eight rows per block measured
+slower than four for q4_K and q6_K at K = 512 (36.0 and 44.2 us).
+
+WHAT
+----
+On GCN4 at one column, the small-K mode is chosen when the row has fewer
+quant blocks than two waves take in one step, and it launches one wave
+per block with four rows. A lane walks the same blocks as the lane of
+either wave of the old launch, adds them in the same order, and the wave
+reduction is the same, so the outputs are bit-identical to the old
+launch. The upstream IQ-type exclusions still apply.
+
+VERIFIED
+--------
+RX 590, image built with this patch on top of the shipped patch set:
+test-backend-ops against the CPU MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099,
+MUL_MAT + fusion 1618/1618, MUL_MAT_ID + fusion 13/13, MUL_MAT + ADD
+168/168. KL divergence against the CPU, chat format, q8_0 cache, carries
+the digits of the image without the patch in the same session: Qwen3.6
+35B 0.005219 (-ub 1), Gemma 4 26B 0.028398 (-ub 1) and 0.029520 (-ub 2),
+Qwen4 35B 0.014305 (-ub 1, start-qwen4.sh settings). Greedy texts through
+Ollama and start-qwen4.sh identical to the image without the patch (18 of
+18 per round, 2-3 rounds). Generation through Ollama, headless, mean of
+2 rounds (short set / after a 2k prompt / after 8k, tok/s), without ->
+with: Gemma 4 64k 34.42 -> 34.54 / 38.72 -> 38.94 / 37.65 -> 37.72;
+Qwen3.6 35B 35.24 -> 35.17 / 38.08 -> 38.24 / 37.91 -> 38.21; Qwen4
+30.35 -> 30.70 / 31.64 -> 31.68 / 30.45 -> 30.56. The kernels' time drops
+by 0.1-0.3 ms per token; the rest of the token hides most of it.
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -538,6 +538,9 @@
+                 return 1;
+         }
+     } else if (table_id == MMVQ_PARAMETERS_GCN4 && ncols_dst == 1) {
++        if (small_k) {
++            return 1;
++        }
+         return mmvq_gcn4_two_rows(type) ? 1 : 2;
+     } else if (table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_GCN4) {
+         switch (ncols_dst) {
+@@ -690,6 +693,11 @@
+     if (table_id == MMVQ_PARAMETERS_GCN4 && ncols_dst == 1 && !small_k && nwarps == 1) {
+         return 2;
+     }
++    // one wave covers the whole row of a short-K product: it takes four rows, so a block streams four rows' weights
++    // instead of leaving lanes idle (eight rows measured slower for q4_K and q6_K at K = 512)
++    if (table_id == MMVQ_PARAMETERS_GCN4 && ncols_dst == 1 && small_k) {
++        return 4;
++    }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_GCN4 || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
+         switch (ncols_dst) {
+             case 1:
+@@ -1237,6 +1245,15 @@
+     return {block_nums, block_dims};
+ }
+ 
++// GGML_CUDA_GCN4_MMVQ_SMALL_K=0 keeps gfx803 on the launch shape of the longer rows at one column, for comparison.
++static bool mmvq_gcn4_small_k_enabled() {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_MMVQ_SMALL_K");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    return enabled;
++}
++
+ // GGML_CUDA_GCN4_MMVQ_PAIRS=0 keeps gfx803 on the one-product-per-instruction K-quant dot products, for comparison.
+ static bool mmvq_gcn4_pairs_enabled() {
+     static const bool enabled = [] {
+@@ -1367,6 +1384,11 @@
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
++        if (table_id == MMVQ_PARAMETERS_GCN4 && c_ncols_dst == 1) {
++            // the small-K shape there is one wave with four rows (calc_rows_per_block), also for the two-row types
++            // that the nwarps > 1 condition leaves out; past two waves' span the longer-row shapes keep up
++            use = mmvq_gcn4_small_k_enabled() && blocks_per_row_x < 2 * blocks_per_iter_1warp;
++        }
+ 
+         constexpr std::array<ggml_type, 2> iq_slow_turing = {
+             GGML_TYPE_IQ3_XXS,
