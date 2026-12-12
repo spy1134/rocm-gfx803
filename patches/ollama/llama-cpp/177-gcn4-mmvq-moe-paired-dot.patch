@@ -1,0 +1,159 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+176): the MoE expert kernel for small batches (mul_mat_vec_q_moe: two tokens up
+to the batch at which MUL_MAT_ID moves to the matrix kernels, which is the
+path a speculative decoder's verify batch takes through the experts) uses
+patch 156's paired 24-bit dot products for q4_K, q5_K and q6_K experts,
+as the one-token kernel already does. The kernel time of the experts in a
+Qwen4 35B MTP verify step drops 13%, with bit-identical results. Helps
+every MoE model with experts of those types (Qwen4 35B, Qwen3.6 35B,
+Gemma 4's q4_K gate/up experts) whenever such a small batch goes
+through the experts. gfx803-specific: GCN4 only (GGML_CUDA_CC_GCN4).
+GGML_CUDA_GCN4_MMVQ_MOE_PAIRS=0 turns it off (GGML_CUDA_GCN4_MMVQ_PAIRS=0
+turns off 156 and this patch).
+
+WHY
+---
+gfx803 has no integer dot instruction; patch 156 replaced the emulated
+dot of the K-quant mat-vec with paired 24-bit multiplies, but only in
+mul_mat_vec_q, which serves one token. With two or more tokens a small
+MUL_MAT_ID goes to mul_mat_vec_q_moe, one warp per token and expert, which kept the
+generic dot: in a traced Qwen4 MTP verify step of two tokens its q4_K
+and q6_K expert products took 2.4-3.1x the time of the one-token
+kernels.
+
+WHAT
+----
+On HIP / GCN4, mul_mat_vec_q_moe gets a template flag gcn4_pairs; for the
+types with paired dots each warp loads its expert's rows through buffer
+resources (the expert, and so every base address, is uniform per warp)
+and accumulates with gcn4_vec_dot_pairs, all loads of an iteration before
+the arithmetic, as in mul_mat_vec_q. With a fused gate the gate weights
+load after the up dot, so both sets are not live at once. The launcher
+takes this variant for those types unless the switch is off. Each lane
+sums the same blocks in the same order as the generic dot, so the results
+are bit-identical.
+
+Measured in the Qwen4 MTP verify trace (rocprofv3, kernel us per call,
+without -> with): q4_K experts 2048 -> 512 rows x 16 slots 26.8 -> 23.3
+(mean over shapes), q6_K 55.3 -> 47.6, the fused shared-expert gate/up
+113.3 -> 103.1. Per expert the two-token kernel now costs about what two
+one-token kernels cost; reading an expert once for both tokens when they
+share it is the remaining step.
+
+VERIFIED
+--------
+On the RX 590 (gfx803), image mt-ollama:fin (ROCm 10.2, with 176), against
+the same image without 176-177:
+- test-backend-ops: MUL_MAT_ID 1099/1099 on the image; with
+  ../unapplied/176-177-test-cases.patch (q4_K, q5_K and q6_K experts at 1-4
+  tokens, with and without the fused gate) MUL_MAT_ID and
+  MUL_MAT_ID_FUSION pass with the other fusion groups, 3115/3115.
+- KL divergence against the CPU backend, the same digits as the reference
+  for Qwen3.6 35B (0.005219), Gemma 4 (0.028398 / 0.029520) and Qwen4 with
+  its shipped settings at a pinned MoE cache (0.014737).
+- Through Ollama / the Qwen4 start script, two rounds, headless: Qwen4
+  with MTP 33.27 -> 33.30 tok/s short, 35.14 -> 35.70 after a 2k prompt;
+  Gemma 4 with its drafter 38.12 -> 38.56, 39.02 -> 39.73 (with 176). Greedy
+  text identical.
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1072,7 +1072,7 @@
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+ // No shared memory reduction needed since each warp works alone.
+-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
++template <ggml_type type, int c_rows_per_block, bool has_fusion = false, bool gcn4_pairs = false>
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+@@ -1153,6 +1153,46 @@
+     float tmp[c_rows_per_block] = {0.0f};
+     float tmp_gate[c_rows_per_block] = {0.0f};
+ 
++#if defined(GGML_USE_HIP) && defined(GCN4)
++    // Each warp is one token's one-column product of one expert, the work the one-token kernel does with the paired
++    // dots of patch 156; with the generic dot the experts of a 2-4 token verify batch cost 2.4-3.1x the one-token
++    // kernels. The token's expert, and so every buffer base, is uniform per warp.
++    if constexpr (gcn4_pairs && mmvq_gcn4_pairs(type)) {
++        constexpr uint32_t bs = ggml_cuda_type_traits<type>::bs;
++        const __amdgpu_buffer_rsrc_t rx = gcn4_rsrc((const char *) vx + (size_t) kbx_offset*bs);
++        const __amdgpu_buffer_rsrc_t ry = gcn4_rsrc(y);
++        [[maybe_unused]] __amdgpu_buffer_rsrc_t rgate;
++        if constexpr (has_fusion) {
++            rgate = gcn4_rsrc(use_gate ? (const char *) vgate + (size_t) kbx_offset*bs : (const char *) vx);
++        }
++        float acc[1][c_rows_per_block] = {{0.0f}};
++        float acc_gate[1][c_rows_per_block] = {{0.0f}};
++        const int kqs = vdr * (threadIdx.x % (qi/vdr));
++        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const uint32_t xoff = gcn4_mul_u24(kbx, bs);
++            const uint32_t yoff = gcn4_mul_u24(kbx * (qk/QK8_1), sizeof(block_q8_1));
++            gcn4_raw<type, 1, c_rows_per_block> w;
++            gcn4_load_pairs<type, 1, c_rows_per_block>(w, rx, xoff, stride_row_x*bs, ry, yoff, 0, kqs);
++            // all loads of the iteration before the arithmetic, as in mul_mat_vec_q
++            __builtin_amdgcn_sched_barrier(0);
++            gcn4_vec_dot_pairs<type, 1, c_rows_per_block>(w, kqs, acc);
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    // the gate weights load after the up dot so both sets are not live at once (twice the registers
++                    // would halve the waves per SIMD)
++                    gcn4_load_pairs<type, 1, c_rows_per_block>(w, rgate, xoff, stride_row_x*bs, ry, yoff, 0, kqs);
++                    __builtin_amdgcn_sched_barrier(0);
++                    gcn4_vec_dot_pairs<type, 1, c_rows_per_block>(w, kqs, acc_gate);
++                }
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < c_rows_per_block; ++i) {
++            tmp[i] = acc[0][i];
++            tmp_gate[i] = acc_gate[0][i];
++        }
++    } else
++#endif // defined(GGML_USE_HIP) && defined(GCN4)
+     for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+         const int kby = kbx * (qk/QK8_1);
+         const int kqs = vdr * (threadIdx.x % (qi/vdr));
+@@ -1264,6 +1304,16 @@
+     return enabled && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_GCN4;
+ }
+ 
++// GGML_CUDA_GCN4_MMVQ_MOE_PAIRS=0 keeps the multi-token expert kernel on the generic K-quant dot products, for
++// comparison.
++static bool mmvq_gcn4_moe_pairs_enabled() {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_MMVQ_MOE_PAIRS");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    return enabled && mmvq_gcn4_pairs_enabled();
++}
++
+ // GGML_CUDA_GCN4_MMVQ_FUSE_COLS=0 keeps the fused epilogues and the shared-input group at one column on gfx803, for
+ // comparison; GGML_CUDA_GCN4_MMVQ_GROUP_COLS=0 keeps only the shared-input group at one column.
+ static bool mmvq_gcn4_fuse_cols_enabled() {
+@@ -1384,6 +1434,24 @@
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+ 
++    if constexpr (mmvq_gcn4_pairs(type)) {
++        if (mmvq_gcn4_moe_pairs_enabled()) {
++            if (has_fusion) {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true>, launch_params,
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                    stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst,
++                    ncols_dst, ids_stride);
++            } else {
++                ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false, true>, launch_params,
++                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                    stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst,
++                    ncols_dst, ids_stride);
++            }
++            return;
++        }
++    }
+     if (has_fusion) {
+         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+             vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,

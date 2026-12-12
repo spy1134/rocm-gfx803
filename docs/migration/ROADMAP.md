@@ -146,6 +146,8 @@ baseline in this run and 1-2% above it in R5's llama-server run; every other fig
 - The Gemma 4 drafter: with patch 167 and the reworked pad it uses 434 MiB instead of 939. With patches 163-166 in the
   same image it still loses 5-8% after a 2k prompt, because its two-token verify batch runs the unfused kernels; the
   tags ship with `draft_num_predict 0` until 163 and 164 cover 2-4-token batches ([dft2.md](results/dft2.md)).
+  Patches 176-177 (adds and patch 122's group at 2-4 columns, paired dots in the small-batch MoE kernel) narrow
+  it to -4.5% after 2k and -0.7% after 8k ([mtok.md](results/mtok.md)).
 - Qwen3.5 9B with MTP through Ollama: +32-43% generation, prompt reads -7%, 7,148 MiB peak; its Modelfile ships with
   the drafter off ([m2.md](results/m2.md)). The MTP head adds a ~400 MiB step at the first long prompt that the fit
   does not plan: beside a desktop above ~1,040 MiB it would run out of memory ([dft2.md](results/dft2.md)).

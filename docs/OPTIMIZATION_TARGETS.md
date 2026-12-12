@@ -238,10 +238,10 @@ configurations.
 | Target | Area | On 10.2 | Status |
 | --- | --- | --- | --- |
 | LLM-16 | Qwen4-35B-A3B on HIP | shipped configuration: 27.09 tok/s generation (31.54 with its MTP head), 2k read 400.6 tok/s; stock mainline HIP read at 32.8 and generated 18.31, the Vulkan build 171.7 and 20.35 | Open: CPU expert wait and gaps between kernels (~16 and ~7.5 ms of a 49 ms token, profiled before patches 160-162) |
-| LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s | Open: the DeltaNet replay graph, two-column 122, the MoE tail at two tokens |
+| LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s; 176-177 (adds and 122's group at 2-4 columns, paired dots in the small-batch MoE kernel) another +2.5% through Ollama, same bits ([`mtok.md`](migration/results/mtok.md)) | Open: the DeltaNet replay graph, 163/164 and the MoE tail at two tokens |
 | LLM-18 | Patch 116 on llama.cpp b12973 | fires on 39 of 40 Qwen3.6 35B layers in the shipped list configuration; with experts in system RAM 31.7 of 40, 38.7 with patch 165 | Done; the last layer stays open |
 | LLM-19 | Gemma 4's dispatch count | patches 163-166: 1,308 -> 958 dispatches per token, generation +7-9% at every depth, same bits ([`gfuse.md`](migration/results/gfuse.md)) | Shipped; open: Hadamard and cache-write fusion |
-| LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held | Shipped off; open: 163/164's fused kernels for the 2-4-token verify batch |
+| LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held; with 176-177 (two rounds, headless): +6.4% short, -4.5% after 2k, -0.7% after 8k | Shipped off; open: 163/164's fused kernels for the 2-4-token verify batch |
 | LLM-21 | Qwen3.5 9B's MTP head through Ollama | +32% short, +21-43% after long prompts, prompt reads -7% | Measured; shipped off |
 | LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement | Open: card experts plus CPU misses for small batches (est. -25-30% at 16-48 tokens) |
 | LLM-23 | Residual queue evictions | 9 of 132 benchmark requests with >= 0.5 s on 10.2; 6.4.4 stalls too | Open in ROCR/KFD; host sysctls mitigate (not shipped) |
@@ -519,15 +519,21 @@ vocabulary rows (off switch `LLAMA_MTP_DRAFT_VOCAB=0`). Qwen3.5 9B with MTP
 cache, where 157 does not run), Gemma 4 with its drafter 26.3 -> 27.5 (llama-server)
 ([`p3.md`](migration/results/p3.md)). Patch 159 serves 2-4 token batches from
 patch 140's fixed list tables, which a Gemma verify pass otherwise ran with
-every routed expert on the CPU.
+every routed expert on the CPU. Patch 176 keeps the mat-vec's fused residual
+or bias add and patch 122's shared-input group at 2-4 columns, and 177 gives
+the small-batch MoE expert kernel 156's paired dots: the 9B's verify pass ran
+912 kernels instead of 1,064, its MTP generation through Ollama rose 2.5% at
+every depth (48.92 -> 50.12 tok/s short), Qwen4's and Gemma 4's speculative
+paths up to 1.8%, all bit-identical ([`mtok.md`](migration/results/mtok.md)).
 
 **Left** ([`p3.md`](migration/results/p3.md)):
 - The two-token replay graph of the DeltaNet models adds ~420 kernels per
   verify pass (~1 ms of kernels and ~2.4 ms of gaps on the 9B); it is
   upstream graph code.
-- Patch 122's shared-input group runs at one column only: ~130 mat-vec
-  dispatches per 9B verify (~1.5%).
-- The MoE tail fusions (116) at two tokens.
+- The MoE tail fusions (116) and Gemma 4's norm fusions (163, 164) at two
+  tokens; the Gemma drafter still loses after a prompt without them.
+- Reading an expert once when both tokens of a verify batch chose it (at most
+  ~1% of a Qwen4 verify pass).
 - q2_K and q8_0 at two columns, where patch 104's SDWA form lost 1-11%
   (LLM-1b).
 
@@ -613,7 +619,12 @@ same head gained 2% ([`BASELINE.md`](migration/BASELINE.md): 31.89 against
 31.41 on 6.4.4). The 9B Modelfile ships `draft_num_predict 0`; turning it on
 trades 7% of every prompt read for a third more generation, a choice per use
 rather than a kernel target. Its Modelfile comment ("gains only 2-3%") dates
-from before 156-158.
+from before 156-158. With 176-177 (mean of two rounds, headless): 36.30 ->
+50.12 short (+38%), 35.77 -> 44.59 after 2k (+25%), 34.73 -> 49.90 after 8k
+(+44%), reads -7%. Beside 950 MiB of desktop VRAM the MTP run peaks with 90
+MiB free: the head's first long prompt adds a step of about 400 MiB that the
+fit does not plan, so a desktop much above that would run the card out of
+memory ([`mtok.md`](migration/results/mtok.md)).
 
 ### LLM-22: chat-length prompts on MoE models
 

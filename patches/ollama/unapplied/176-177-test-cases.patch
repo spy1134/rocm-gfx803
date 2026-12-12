@@ -1,0 +1,121 @@
+test-backend-ops cases for patches 176 and 177
+
+MUL_MAT_SHARED_INPUT builds several products of one input, one of them
+with a bias added through a reshape (the shapes of a Gated DeltaNet
+layer's qkv, z, alpha and beta projections), at 1-4 columns and K 1024
+and 4096, for the shared-input group of 122 and 176. MUL_MAT_ADD gains
+q4_K and q6_K. MUL_MAT_FUSION runs gate/up + GLU at 1-4 columns for
+q4_K, q5_K, q6_K, q8_0 and q4_0 (fused at one column, separate kernels
+past it). MUL_MAT_ID and MUL_MAT_ID_FUSION (with and without the
+weighting multiply) run q4_K, q5_K and q6_K experts at 1-4 tokens, the
+expert kernel of patch 177.
+
+Apply on top of 176 and 177 in a development tree; on the RX 590 they
+pass with the rest of their groups: MUL_MAT_FUSION, MUL_MAT_SHARED_INPUT,
+MUL_MAT_ADD and MUL_MAT_ID_FUSION 1985 of 1985 cases with the measured
+image's library, and 3115 of 3115 with MUL_MAT_ID added.
+The measured image (docs/migration/results/mtok.md) was built without
+them. To ship them, move this diff into 176 and 177 and give its marker
+lines the hip tree in markers.tsv: Dockerfile-Ollama applies llama-cpp/
+only before the HIP build, so a cpu-tree marker for these cases fails.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9534,6 +9534,53 @@ struct test_mul_mat_add : public test_case {
+     }
+ };
+ 
++// several products of one input, some with a bias added through a reshape (the shapes of a Gated DeltaNet layer's
++// qkv / z / alpha / beta projections), which a backend may launch as one
++struct test_mul_mat_shared_input : public test_case {
++    const ggml_type type_a;
++    const ggml_type type_b;
++    const int64_t n;
++    const int64_t k;
++
++    test_mul_mat_shared_input(ggml_type type_a, ggml_type type_b, int64_t n, int64_t k)
++        : type_a(type_a), type_b(type_b), n(n), k(k) {}
++
++    std::string vars() override {
++        return VARS_TO_STR4(type_a, type_b, n, k);
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_SHARED_INPUT";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++
++        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, type_a, k, 512);
++        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, type_b, k, 256);
++        ggml_tensor * a2 = ggml_new_tensor_2d(ctx, type_a, k, 32);
++        ggml_tensor * a3 = ggml_new_tensor_2d(ctx, type_b, k, 30);
++        ggml_tensor * bias2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 4, n);
++
++        ggml_tensor * m0 = ggml_mul_mat(ctx, a0, b);
++        ggml_tensor * m1 = ggml_mul_mat(ctx, a1, b);
++        ggml_tensor * m2 = ggml_add(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, a2, b), 8, 4, n), bias2);
++        ggml_tensor * m3 = ggml_mul_mat(ctx, a3, b);
++
++        ggml_tensor * out = ggml_concat(ctx, ggml_concat(ctx, m0, m1, 0), ggml_reshape_2d(ctx, m2, 32, n), 0);
++        out = ggml_concat(ctx, out, m3, 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_mul_mat_fusion : public test_case {
+     const ggml_type type;
+     const ggml_glu_op glu_op;
+@@ -14032,7 +14079,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, 96, {1, 1}, {1, 1}));
+             }
+         }
+-        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_F16}) {
++        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_F16}) {
+             for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+                 test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, n, 1024, mode));
+             }
+@@ -15688,6 +15735,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     //    }
+     //}
+ 
++    // A speculative decoder's 1-4 token verify batch through the experts: plain, and gate/up + GLU
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (int n : {1, 2, 3, 4}) {
++            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 512, n, 2048));
++            test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 16, 4, false, 512, n, 2048, 1));
++            test_cases.emplace_back(new test_mul_mat_id_fusion(type, GGML_TYPE_F32, 16, 4, false, 512, n, 2048, 1, true));
++        }
++    }
++
++    // A speculative decoder's 1-4 token verify batch: gate/up + GLU (fused at one column) with and without biases, and
++    // products of one input
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
++        for (int64_t m_batch : {1, 2, 3, 4}) {
++            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 1000, 2048,
++                false, 1, 1, false, true, true, false, { 1, 1 }));
++            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_GEGLU, m_batch, 704, 2816,
++                false, 1, 1, false, false, true, false, { 1, 1 }));
++        }
++    }
++    for (int64_t n : {1, 2, 3, 4}) {
++        for (int64_t k : {1024, 4096}) {
++            test_cases.emplace_back(new test_mul_mat_shared_input(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, n, k));
++            test_cases.emplace_back(new test_mul_mat_shared_input(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, n, k));
++            test_cases.emplace_back(new test_mul_mat_shared_input(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, n, k));
++        }
++    }
++
+     // Both sides of the same row-count boundary as above, on the fused path.
+     for (int64_t rows : {6271, 6272, 6273}) {
+         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,

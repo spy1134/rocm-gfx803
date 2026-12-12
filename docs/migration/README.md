@@ -65,6 +65,7 @@ tables.
 | MV | One-token mat-vec bandwidth per weight format; short rows (170) | [mv.md](results/mv.md) | Same bits; expert down kernels 12-35% faster, generation up to 1%; not shipped yet |
 | HS | Host side: Ollama overhead, sampler, CPU experts; penalties sampler by id (175) | [host.md](results/host.md) | Same text; Qwen generation through Ollama 6-8% faster; not shipped yet |
 | LN | Idle time between decode kernels (ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only where a stale line can exist (`patches/clr`): probes pass, same text, generation +3.6-8.7%; not in an image yet |
+| MT | Speculative decoding's 2-4 token verify batch: mat-vec fusions at 2-4 columns (176), paired dots in the small-batch MoE kernel (177) | [mtok.md](results/mtok.md) | Same bits; Qwen3.5 9B with MTP +2.5%; the Gemma 4 drafter still loses after a prompt; not shipped yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
