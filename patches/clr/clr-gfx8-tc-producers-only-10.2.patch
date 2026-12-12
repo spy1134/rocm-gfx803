@@ -1,0 +1,596 @@
+ROCclr (gfx7/gfx8), ROCm 10.2, on top of clr-gfx8-tc-invalidate-10.2.patch:
+put the cache-maintenance slot only where a line that outlives a dispatch can
+exist, instead of ahead of every kernel dispatch.
+
+VERIFIED ON REAL HARDWARE, RX 590 (gfx803), 2026-12-11, headless. The library
+was built from this patch as a scratch libamdhip64 (md5 d348563a) and mounted
+over the one in the image; the probes are tools/gate/runtime (built in
+rocm-gfx803:rocm10.2) plus tcprod.hip, written for this change.
+
+  Stale-line probes, each also run with CLR_GFX8_TC_INVALIDATE=0 as the
+  control that shows the cell can see a stale line:
+  * tcprod, single stream: lines left by a buffer-load kernel, read again by
+    a buffer-load kernel after a rewrite, on pages from hipMalloc,
+    hipHostMalloc (coherent and non-coherent), hipHostRegister and
+    hipMallocManaged: 0 of 2,000 stale each (control 300 of 300). Buffer-load
+    lines read by a flat-load kernel, flat-load lines read by a buffer-load
+    kernel, and lines left by buffer stores, each with a non-keeper kernel in
+    between: 0 of 2,000 (control 299-300 of 300). Lines left by flat stores
+    and by flat atomics: 0 of 2,000, and 0 of 300 in the control too, so
+    neither leaves a line a later dispatch can read stale.
+  * tcprod, multi-stream: a buffer-load kernel on stream A, an event recorded
+    with hipEventDisableSystemFence, a non-keeper kernel on A; stream B waits
+    for the event, rewrites the page and reads it with a buffer-load kernel.
+    Once with B's work enqueued at once (xq), once only after the host saw
+    A's kernel finish through a flag in host memory (xql). 0 of 200,000 each
+    on 2 streams, on 8 streams over the 4 hardware queues, and on 8 streams
+    while KFD evicted and restored the process's queues (34-35 s of
+    evictions per run); control 300 of 300.
+  * tools/gate/runtime: loadpaths 1,000 trials 0 stale in all cells (control:
+    buffer loads with NV clear 299 of 300, scalar buffer loads 296 of 300);
+    splitk 0 of 5,529,600 elements wrong; tcgraph (direct launches and graph
+    replays, multi-stream) 0 of 1,000 each; tccross (host copies and a
+    kernel reader on a second stream after an event, 4 KiB to 1 MiB) 0.
+  The two ways a queue leaves its hardware queue (idle release to the pool,
+  and the switch of a HIP graph stream) have no probe of their own.
+
+  End to end, llama-server in rocm-gfx803-ollama:latest (bbd643ebf304) with
+  the Ollama tags' arguments, hot expert lists and three prefetch slots, two
+  rounds, greedy text identical to the stock library in every request:
+  * prompts of 189 and about 2,200 tokens, so that the expert copy streams
+    of patches 154 and 155 run: generation Gemma 4 26B-A4B 37.6 -> 39.8 tok/s,
+    Qwen3.6 35B-A3B 39.9 -> 43.2; prompt reads unchanged (2,200 tokens,
+    stock against this patch: Gemma 460-461 vs 459-464, 35B 581-589 vs
+    582-585 tok/s).
+  * three short chat prompts x 160 tokens: Gemma 37.4 -> 39.6 tok/s (+5.8%),
+    35B 40.5 -> 44.0 (+8.7%), Qwen3.5 9B 34.6 -> 35.9 (+3.6%).
+
+WHY
+---
+clr-gfx8-tc-invalidate puts a 64-byte PM4 slot (CS_PARTIAL_FLUSH, then
+ACQUIRE_MEM on the vector L1 and the scalar cache, then a RELEASE_MEM that
+retires the slot) ahead of every kernel dispatch. On this card that costs
+about 1.6 us per dispatch: the gap between back-to-back kernels is 4.8 us
+with the slot and 3.2 us without. LLM decode issues 600 to 1,300 dispatches
+per token, so the slot is 5 to 12 percent of every token.
+
+The slot is needed only where a stale line can exist. The lines that survive
+a dispatch boundary on gfx8 are the ones a buffer instruction (MUBUF, MTBUF,
+scalar buffer load) fetched or stored through a descriptor with word3 bit 27
+(NV) clear. Flat and global loads, flat stores and atomics, and s_load leave
+no line that a later dispatch can read stale (tools/tc-staleness/loadpaths.hip
+and the tcprod cells above, each with the fix switched off as the control),
+although any later load, a flat one too, can hit a line that a buffer
+instruction left. A kernel whose code has no buffer instruction cannot leave
+such a line, so a dispatch that follows only kernels like that needs no
+slot. In llama.cpp decode the only kernels with buffer instructions are the
+gfx803 mat-vec kernels (about a quarter of the dispatches), so most
+dispatches lose the slot.
+
+WHAT
+----
+  * Program::setKernels scans each gfx8 code object once. A kernel counts as
+    able to keep lines if its code has a MUBUF (other than buffer_wbinvl1 and
+    buffer_wbinvl1_vol, which only invalidate and which LLVM emits for every
+    acquire), MTBUF or MIMG instruction, a scalar buffer load, a scalar store
+    or s_dcache_wb, or a call (s_setpc_b64, s_swappc_b64), since a call hides
+    its callee. Every dword is tested, so a literal or the second dword of a
+    64-bit instruction can only make a kernel count as able, never hide an
+    instruction. Kernels that were not scanned (no .symtab, a file-descriptor
+    load, a compressed bundle) count as able.
+  * When a kernel that can keep lines is dispatched, its queue is listed on
+    the device. The next slot on that queue (ahead of its next kernel, in
+    releaseGpuMemoryFence() or at an event record) lands after the kernel in
+    ring order. The queue leaves the list only once that slot has retired,
+    that is once the hardware queue's read index has passed it; a slot that
+    is only enqueued orders nothing for another queue. While any other queue
+    is listed, every kernel dispatch gets a slot. So a consumer on another
+    queue is covered however it was ordered after the producer: an event
+    recorded with or without hipEventDisableSystemFence, a host callback, an
+    IPC event, or a host thread that polls a flag the kernel wrote.
+  * A queue that leaves its hardware queue while idle has finished its kernels;
+    if no slot behind its last such kernel has retired, the device epoch moves
+    and every queue puts a slot ahead of its next kernel. A queue that switches
+    hardware queues while work may still run (HIP graph streams) puts the slot
+    behind it on the old queue first; queues in the device pool are destroyed
+    only with the device, so the old queue's read index stays readable. A
+    VirtualGPU that is destroyed leaves the list.
+  * The device epoch also moves after every allocation the runtime makes or
+    maps (host, NUMA host, locked host, device-local, SVM, VMM create and
+    map, IPC attach, interop import), and a queue that has not put a slot
+    since then puts one ahead of its next kernel. The per-dispatch slot also
+    cleared, before this process's first kernel on new pages, any line that
+    another process's kernels left for those addresses; whether a line can
+    cross processes on gfx8 is not proven either way, and allocations are
+    rare enough that keeping that guarantee costs nothing measurable. Memory
+    reached by other means (direct HSA or KFD calls, ROCr's scratch) is not
+    tracked.
+  * The slot inside releaseGpuMemoryFence() and at event records is unchanged.
+    HIP graphs on gfx7/gfx8 replay through the classic executor, so their
+    kernel nodes go through the same per-dispatch rule.
+  * CLR_GFX8_TC_PRODUCERS_ONLY=0 restores a slot ahead of every dispatch.
+
+Not covered, as with the per-dispatch slot: a kernel of another process that
+runs at the same time as ours on the same CUs.
+
+diff -ru a/projects/clr/rocclr/device/rocm/rocdevice.cpp b/projects/clr/rocclr/device/rocm/rocdevice.cpp
+--- a/projects/clr/rocclr/device/rocm/rocdevice.cpp
++++ b/projects/clr/rocclr/device/rocm/rocdevice.cpp
+@@ -2280,6 +2280,7 @@
+ // ================================================================================================
+ void* Device::hostAlloc(size_t size, size_t alignment, MemorySegment mem_seg,
+                         const void* agentInfo, bool allowAllAgentsAccess) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   void* ptr = nullptr;
+   uint32_t memFlags = 0;
+   if (mem_seg == kKernArg) {
+@@ -2319,6 +2320,7 @@
+ 
+ // ================================================================================================
+ void* Device::hostNumaAlloc(size_t size, size_t alignment, MemorySegment mem_seg) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   void* ptr = nullptr;
+   auto numa_node_count = cpu_agents_.size(); // count of host numa nodes
+   numa::NumaPolicy np(numa_node_count);
+@@ -2344,6 +2346,7 @@
+ }
+ 
+ void* Device::hostLock(void* hostMem, size_t size, const MemorySegment memSegment) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   hsa_amd_memory_pool_t pool = getHostMemoryPool(memSegment);
+   void* deviceMemory = nullptr;
+   uint32_t memFlags = 0;
+@@ -2397,6 +2400,7 @@
+ }
+ 
+ uint64_t Device::deviceVmemAlloc(size_t size, uint64_t flags) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   // PHYMEM: ROCCLR_MEM_HSA_UNCACHED is passed as HSA_AMD_MEMORY_POOL_UNCACHED_FLAG in |flags|.
+   const bool uncached = (flags & HSA_AMD_MEMORY_POOL_UNCACHED_FLAG) != 0;
+   const hsa_amd_memory_pool_t& pool = (uncached && gpu_ext_fine_grained_segment_.handle)
+@@ -2442,6 +2446,7 @@
+ }
+ 
+ uint64_t Device::hostVmemAlloc(size_t size, uint64_t flags, int numaNode) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   if (!hostVmemSupported_) {
+     LogError("hostVmemAlloc: host memory VMM not supported on this system");
+     return 0;
+@@ -2548,6 +2553,7 @@
+ }
+ 
+ void* Device::deviceLocalAlloc(size_t size, const AllocationFlags& flags, bool allowAllAgentsAccess) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   const hsa_amd_memory_pool_t& pool =
+       (flags.pseudo_fine_grain_ && gpu_ext_fine_grained_segment_.handle)
+           ? gpu_ext_fine_grained_segment_
+@@ -2625,6 +2631,7 @@
+ // ================================================================================================
+ void* Device::svmAlloc(amd::Context& context, size_t size, size_t alignment, cl_svm_mem_flags flags,
+                        void* svmPtr) const {
++  TcNewMemoryScope tc_new_memory(*this);
+   amd::Memory* mem = nullptr;
+   void* svmPtrUsed = reinterpret_cast<void*>(amd::Memory::MemoryType::kSvmMemoryPtr);
+ 
+@@ -2714,6 +2721,7 @@
+ // responsible for draining access-device queues from the CPU side before
+ // calling, and hsa_amd_vmem_{map,unmap} are synchronous w.r.t. the CPU.
+ cl_int Device::virtualMap(void* va, size_t size, amd::Memory* phys) {
++  TcNewMemoryScope tc_new_memory(*this);
+   if (phys == nullptr) {
+     LogError("virtualMap: phys is nullptr");
+     return CL_INVALID_VALUE;
+diff -ru a/projects/clr/rocclr/device/rocm/rocdevice.hpp b/projects/clr/rocclr/device/rocm/rocdevice.hpp
+--- a/projects/clr/rocclr/device/rocm/rocdevice.hpp
++++ b/projects/clr/rocclr/device/rocm/rocdevice.hpp
+@@ -868,6 +868,24 @@
+  public:
+   std::atomic<uint> numOfVgpus_;  //!< Virtual gpu unique index
+ 
++  //! gfx8, CLR_GFX8_TC_PRODUCERS_ONLY: queues that ran a kernel able to leave lines in the vector
++  //! L1 or the scalar cache past its dispatch, and no slot behind that kernel has retired yet.
++  mutable std::mutex tcMutex_;
++  mutable std::vector<VirtualGPU*> tcPending_;  //!< Guarded by tcMutex_
++  mutable std::atomic<size_t> tcPendingCount_{0};
++  //! Every queue puts a slot ahead of its next kernel once this changes. The per-dispatch slot also
++  //! cleared lines other processes' kernels left on a CU before this process's kernels ran on new
++  //! pages; the epoch keeps that for every way new pages reach the process.
++  mutable std::atomic<uint64_t> tcEpoch_{0};
++  void tcBumpEpoch() const { tcEpoch_.fetch_add(1, std::memory_order_acq_rel); }
++  //! Bumps the epoch when the scope ends: a queue that saw the bump before the pages existed would
++  //! put its one slot ahead of a kernel that cannot touch them yet.
++  struct TcNewMemoryScope {
++    explicit TcNewMemoryScope(const Device& dev) : dev_(dev) {}
++    ~TcNewMemoryScope() { dev_.tcBumpEpoch(); }
++    const Device& dev_;
++  };
++
+   //! Returns the valid SDMA engine bitmask for the given operation type.
+   uint32_t GetSdmaValidMask(HwQueueEngine engine_type) const {
+     return (engine_type == HwQueueEngine::SdmaD2H) ? maxSdmaReadMask_ : maxSdmaWriteMask_;
+diff -ru a/projects/clr/rocclr/device/rocm/rockernel.hpp b/projects/clr/rocclr/device/rocm/rockernel.hpp
+--- a/projects/clr/rocclr/device/rocm/rockernel.hpp
++++ b/projects/clr/rocclr/device/rocm/rockernel.hpp
+@@ -51,6 +51,11 @@
+   //! Kernarg preload offset in DWORDs (from kernel descriptor)
+   uint16_t MetadataPreloadOffset() const { return metadata_preload_offset_; }
+ 
++  //! False only when the kernel's code was scanned and holds no buffer, typed-buffer or
++  //! scalar-buffer memory instruction and no call.
++  bool MayKeepCacheLines() const { return may_keep_cache_lines_; }
++  void setMayKeepCacheLines(bool v) { may_keep_cache_lines_ = v; }
++
+   std::string demangled_name_;  //!< Cache demangled name
+   std::once_flag demangle_once_;
+ 
+@@ -58,6 +63,7 @@
+   const hsa_amd_metadata_kernel_descriptor_t* metadataKernelDescriptor_ = nullptr;
+   uint16_t metadata_preload_length_ = 0;
+   uint16_t metadata_preload_offset_ = 0;
++  bool may_keep_cache_lines_ = true;
+ };
+ 
+ }  // namespace amd::roc
+diff -ru a/projects/clr/rocclr/device/rocm/rocmemory.cpp b/projects/clr/rocclr/device/rocm/rocmemory.cpp
+--- a/projects/clr/rocclr/device/rocm/rocmemory.cpp
++++ b/projects/clr/rocclr/device/rocm/rocmemory.cpp
+@@ -246,6 +246,7 @@
+ 
+ hsa_status_t Memory::interopMapBuffer(hsa_handle_t fdn, hsa_interop_map_flag_t flags,
+                                       size_t size_hint) {
++  Device::TcNewMemoryScope tc_new_memory(dev());
+   hsa_agent_t agent = dev().getBackendDevice();
+   size_t size = 0;
+   size_t metadata_size = 0;
+@@ -878,6 +879,7 @@
+   }
+ 
+   if (owner()->ipcShared()) {
++    Device::TcNewMemoryScope tc_new_memory(dev());
+     void* orig_dev_ptr = nullptr;
+     // Extra 1 for the current device
+     const uint32_t ipc_agents_num = dev().p2pAgents().size() + 1;
+diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/device/rocm/rocprogram.cpp
+--- a/projects/clr/rocclr/device/rocm/rocprogram.cpp
++++ b/projects/clr/rocclr/device/rocm/rocprogram.cpp
+@@ -13,6 +13,7 @@
+ #include <string>
+ #include <vector>
+ #include <cstring>
++#include <unordered_map>
+ #include <fstream>
+ #include <sstream>
+ #include <iostream>
+@@ -220,6 +221,82 @@
+   return true;
+ }
+ 
++
++namespace {
++struct ScanEhdr { uint8_t ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff;
++                  uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
++struct ScanShdr { uint32_t name, type; uint64_t flags, addr, offset, size; uint32_t link, info;
++                  uint64_t addralign, entsize; };
++struct ScanSym { uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t value, size; };
++static_assert(sizeof(ScanEhdr) == 64 && sizeof(ScanShdr) == 64 && sizeof(ScanSym) == 24);
++constexpr uint32_t kShtSymtab = 2, kShtNobits = 8;
++constexpr uint8_t kSttFunc = 2;
++}  // namespace
++
++// gfx8 encodings. A kernel keeps cache lines past its dispatch through a MUBUF/MTBUF load or an
++// SMEM buffer load whose descriptor has word3 bit 27 clear (tools/tc-staleness/loadpaths.hip).
++// Image instructions and scalar stores have no probe behind them, so they count as well; a call
++// hides its callee's code. Every instruction starts on a dword, so testing every dword can only
++// add false positives (a VOP3 second dword or a literal), never miss an instruction.
++static bool Gfx8DwordMayKeepCacheLines(uint32_t w) {
++  const uint32_t top6 = w >> 26;
++  if (top6 == 0x38u) {  // MUBUF
++    // buffer_wbinvl1 and buffer_wbinvl1_vol only invalidate; LLVM emits them for every acquire.
++    const uint32_t op = (w >> 18) & 0x7Fu;
++    return op != 0x3Eu && op != 0x3Fu;
++  }
++  if (top6 == 0x3Au || top6 == 0x3Cu) return true;  // MTBUF, MIMG
++  if (top6 == 0x30u) {                                               // SMEM
++    const uint32_t op = (w >> 18) & 0xFFu;
++    // 8..15 s_buffer_load, 16..23 s_store, 24..31 s_buffer_store, 33/35 s_dcache_wb(_vol)
++    if ((op >= 8 && op <= 31) || op == 33 || op == 35) return true;
++  }
++  if ((w >> 23) == 0x17Du) {                        // SOP1
++    const uint32_t op = (w >> 8) & 0xFFu;
++    if (op == 0x1Du || op == 0x1Eu) return true;    // s_setpc_b64, s_swappc_b64
++  }
++  return false;
++}
++
++// Names missing from the result (binary not in memory, not ELF64, no .symtab, symbol without
++// size) keep the kernel's default, which assumes it may keep lines.
++static std::unordered_map<std::string, bool> Gfx8ScanCodeObject(const void* binary, size_t size) {
++  std::unordered_map<std::string, bool> result;
++  const auto* base = static_cast<const uint8_t*>(binary);
++  if (base == nullptr || size < sizeof(ScanEhdr)) return result;
++  const auto* eh = reinterpret_cast<const ScanEhdr*>(base);
++  if (memcmp(eh->ident, "\x7f" "ELF", 4) != 0 || eh->ident[4] != 2) return result;
++  if (eh->shentsize != sizeof(ScanShdr) || eh->shoff == 0 ||
++      eh->shoff + uint64_t(eh->shnum) * sizeof(ScanShdr) > size) return result;
++  const auto* sh = reinterpret_cast<const ScanShdr*>(base + eh->shoff);
++  for (uint32_t i = 0; i < eh->shnum; ++i) {
++    if (sh[i].type != kShtSymtab || sh[i].link >= eh->shnum) continue;
++    const ScanShdr& str = sh[sh[i].link];
++    if (sh[i].offset + sh[i].size > size || str.offset + str.size > size) continue;
++    const auto* sym = reinterpret_cast<const ScanSym*>(base + sh[i].offset);
++    const size_t nsym = sh[i].size / sizeof(ScanSym);
++    for (size_t j = 0; j < nsym; ++j) {
++      if ((sym[j].info & 0xF) != kSttFunc || sym[j].size == 0 ||
++          sym[j].shndx == 0 || sym[j].shndx >= eh->shnum ||
++          sym[j].name >= str.size) continue;
++      const ScanShdr& sec = sh[sym[j].shndx];
++      if (sec.type == kShtNobits || sym[j].value < sec.addr) continue;
++      const uint64_t off = sec.offset + (sym[j].value - sec.addr);
++      if (off + sym[j].size > size || (off & 3) != 0) continue;
++      const char* name = reinterpret_cast<const char*>(base + str.offset + sym[j].name);
++      if (strnlen(name, str.size - sym[j].name) == str.size - sym[j].name) continue;
++      bool keeps = false;
++      for (uint64_t k = 0; k + 4 <= sym[j].size && !keeps; k += 4) {
++        uint32_t w;
++        memcpy(&w, base + off + k, 4);
++        keeps = Gfx8DwordMayKeepCacheLines(w);
++      }
++      result[name] = keeps;
++    }
++  }
++  return result;
++}
++
+ bool Program::setKernels(void* binary, size_t binSize, amd::Os::FileDesc fdesc,
+                          size_t foffset, std::string uri) {
+   // Stop compilation if it is an offline device - HSA runtime does not
+@@ -285,11 +362,19 @@
+   UriLocator::recordCodeObjects(hsaExecutable_);
+ #endif
+ 
++  std::unordered_map<std::string, bool> keeps;
++  if (rocDevice().isa().versionMajor() == 8) {
++    keeps = Gfx8ScanCodeObject(binary, binSize);
++  }
+   for (auto& kit : kernels()) {
+     Kernel* kernel = static_cast<Kernel*>(kit.second);
+     if (!kernel->postLoad()) {
+       return false;
+     }
++    auto it = keeps.find(kernel->name());
++    if (it != keeps.end()) {
++      kernel->setMayKeepCacheLines(it->second);
++    }
+   }
+   return true;
+ }
+diff -ru a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
+--- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
++++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
+@@ -1262,6 +1262,9 @@
+ void VirtualGPU::SetGpuQueue(hsa_queue_t* queue) {
+   if (gpu_queue_ != queue) {
+     last_aql_packet_slot_ = kInvalidAqlSlot;
++    if (gpu_queue_ != nullptr) {
++      tcLeaveHwQueue(queue == nullptr);
++    }
+   }
+   gpu_queue_ = queue;
+ 
+@@ -1318,6 +1321,7 @@
+     // destroys the queue.
+     // Unlike ReleaseActiveQueue, this is unconditional — we are switching queues,
+     // not conditionally reclaiming under pressure.
++    tcLeaveHwQueue(false);
+     roc_device_.releaseQueue(gpu_queue_, std::vector<uint32_t>{}, false, true);
+     gpu_queue_ = nullptr;
+   }
+@@ -1566,6 +1570,7 @@
+ // pair (TC, TC_WB) is left out because shader copies write through L2, and the instruction cache
+ // because ROCr invalidates it when a code object loads.
+ void VirtualGPU::writeTcFenceSlot(uint64_t index) {
++  const uint64_t epoch = dev().tcEpoch_.load(std::memory_order_acquire);
+   constexpr uint32_t kSlotDwords = 16;
+   constexpr uint32_t kPm4Type3 = 3u << 30;
+   constexpr uint32_t kEventWrite = 0x46u, kAcquireMem = 0x58u, kReleaseMem = 0x49u;
+@@ -1604,6 +1609,98 @@
+   // The first dword turns the slot valid, so it goes last.
+   amd::nontemporalStoreFence();
+   __atomic_store_n(dst, slot[0], __ATOMIC_RELEASE);
++
++  tc_seen_epoch_ = epoch;
++  if (tc_unslotted_keeper_) {
++    tc_unslotted_keeper_ = false;
++    std::scoped_lock l(dev().tcMutex_);
++    tc_cover_queue_ = gpu_queue_;
++    tc_cover_index_ = index;
++  }
++}
++
++// ================================================================================================
++// A queue's lines count as covered only once the slot behind its kernel has retired, that is
++// once the hardware queue's read index is past the slot (its trailing RELEASE_MEM with
++// EVENT_INDEX(AQL) advances it after the invalidate). A slot that is merely enqueued orders
++// nothing for another queue: the CP runs it after the kernel ahead of it, while a consumer on
++// another queue may already be past an event record, a host callback or a host flag that carries
++// no slot of its own.
++bool VirtualGPU::tcCoverRetiredLocked() const {
++  return tc_cover_queue_ != nullptr &&
++         Hsa::queue_load_read_index_scacquire(tc_cover_queue_) > tc_cover_index_;
++}
++
++bool VirtualGPU::tcOthersPending() {
++  const size_t n = dev().tcPendingCount_.load(std::memory_order_acquire);
++  if (n == 0 || (n == 1 && tc_pending_.load(std::memory_order_acquire))) {
++    return false;
++  }
++  std::scoped_lock l(dev().tcMutex_);
++  auto& list = dev().tcPending_;
++  bool others = false;
++  for (size_t i = 0; i < list.size();) {
++    VirtualGPU* q = list[i];
++    if (q->tcCoverRetiredLocked()) {
++      q->tc_cover_queue_ = nullptr;
++      q->tc_pending_.store(false, std::memory_order_release);
++      list[i] = list.back();
++      list.pop_back();
++      continue;
++    }
++    others = others || q != this;
++    ++i;
++  }
++  dev().tcPendingCount_.store(list.size(), std::memory_order_release);
++  return others;
++}
++
++void VirtualGPU::tcNoteKeeper() {
++  if (tc_unslotted_keeper_) {
++    return;  // already listed with no cover, and nobody delists an uncovered queue
++  }
++  tc_unslotted_keeper_ = true;
++  std::scoped_lock l(dev().tcMutex_);
++  tc_cover_queue_ = nullptr;
++  if (!tc_pending_.load(std::memory_order_relaxed)) {
++    tc_pending_.store(true, std::memory_order_release);
++    dev().tcPending_.push_back(this);
++    dev().tcPendingCount_.store(dev().tcPending_.size(), std::memory_order_release);
++  }
++}
++
++// Called while gpu_queue_ still names the queue being left. When that queue is idle, every packet
++// on it has been processed, so the last kernel that may keep lines has finished; if no slot retired
++// behind it, the epoch makes every queue, this one included, put a slot ahead of its next kernel,
++// and that slot runs after the kernel. A switch that may leave work running puts the slot behind it
++// on the old queue instead: queues in the device pool are only destroyed with the device, so the
++// cover stays readable after the switch.
++void VirtualGPU::tcLeaveHwQueue(bool idle) {
++  if (!idle) {
++    if (tc_unslotted_keeper_) {
++      insertTcFence();
++    }
++    return;
++  }
++  std::scoped_lock l(dev().tcMutex_);
++  if (!tc_pending_.load(std::memory_order_relaxed)) {
++    return;
++  }
++  if (!tcCoverRetiredLocked()) {
++    dev().tcBumpEpoch();
++  }
++  auto& list = dev().tcPending_;
++  for (size_t i = 0; i < list.size(); ++i) {
++    if (list[i] == this) {
++      list[i] = list.back();
++      list.pop_back();
++      break;
++    }
++  }
++  tc_cover_queue_ = nullptr;
++  tc_pending_.store(false, std::memory_order_release);
++  tc_unslotted_keeper_ = false;
++  dev().tcPendingCount_.store(list.size(), std::memory_order_release);
+ }
+ 
+ // ================================================================================================
+@@ -1627,7 +1724,16 @@
+   constexpr bool kIsKernelDispatch =
+       std::is_same_v<AqlPacket, hsa_kernel_dispatch_packet_t> ||
+       std::is_same_v<AqlPacket, hsa_amd_ext_kernel_dispatch_packet_t>;
+-  const bool tc_fence = kIsKernelDispatch && needsTcFence();
++  // Only lines that a buffer instruction fetched through a descriptor with word3 bit 27 clear
++  // outlive a dispatch boundary, so the slot is due behind a kernel that can issue one: on its own
++  // queue ring order puts the slot after it, and every other queue slots its own kernels until
++  // that slot has retired. Kernels whose code was not scanned count as able to.
++  const bool tc_kernel = kIsKernelDispatch && needsTcFence();
++  const bool tc_keeper = tc_kernel && tc_next_may_keep_;
++  tc_next_may_keep_ = true;
++  const bool tc_fence = tc_kernel &&
++      (!CLR_GFX8_TC_PRODUCERS_ONLY || tc_unslotted_keeper_ ||
++       dev().tcEpoch_.load(std::memory_order_acquire) != tc_seen_epoch_ || tcOthersPending());
+   const size_t packet_offset = tc_fence ? 1 : 0;
+   AqlSlotReservation reservation = ReserveAqlSlots(packet_offset + 1);
+   const uint64_t index = reservation.start_slot + packet_offset;
+@@ -1640,6 +1746,9 @@
+   if (tc_fence) {
+     writeTcFenceSlot(reservation.start_slot);
+   }
++  if (tc_keeper && CLR_GFX8_TC_PRODUCERS_ONLY) {
++    tcNoteKeeper();
++  }
+ 
+   bool attachSignal = timestamp_ != nullptr || attach_signal;
+   // Get active signal for current dispatch if profiling is necessary
+@@ -1778,6 +1887,7 @@
+ bool VirtualGPU::dispatchAqlPacket(AqlPacket* packet, uint16_t header,
+                                    uint16_t rest, bool blocking, bool attach_signal) {
+   if (command_ != nullptr && command_->getPktCapturingState()) {
++    tc_next_may_keep_ = true;
+     adjustHeader(header);
+     packet->header = header;
+     if constexpr (std::is_same_v<AqlPacket, hsa_amd_ext_kernel_dispatch_packet_t>) {
+@@ -2632,6 +2742,7 @@
+     }
+   }
+ 
++  tcLeaveHwQueue(true);
+   if (gpu_queue_ != nullptr) {
+     roc_device_.releaseQueue(gpu_queue_, cuMask_, GetStateFlag(kCooperative));
+   }
+@@ -5280,6 +5391,7 @@
+       rest = (sizes.dimensions() << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS);
+     }
+ 
++    tc_next_may_keep_ = gpuKernel.MayKeepCacheLines();
+     metadata_preloader_.PrepareDispatch(gpuKernel.MetadataKernelDescriptor(),
+                                         gpuKernel.MetadataPreloadLength(),
+                                         gpuKernel.MetadataPreloadOffset());
+diff -ru a/projects/clr/rocclr/device/rocm/rocvirtual.hpp b/projects/clr/rocclr/device/rocm/rocvirtual.hpp
+--- a/projects/clr/rocclr/device/rocm/rocvirtual.hpp
++++ b/projects/clr/rocclr/device/rocm/rocvirtual.hpp
+@@ -608,6 +608,16 @@
+   //! Reserve one ring slot and write the cache-maintenance slot into it.
+   void insertTcFence();
+ 
++  //! True while a queue other than this one ran a kernel that may keep lines and no slot behind it
++  //! has retired. Drops the queues whose slot has retired.
++  bool tcOthersPending();
++  //! A kernel that may keep lines is being dispatched on this queue.
++  void tcNoteKeeper();
++  //! Called with dev().tcMutex_ held.
++  bool tcCoverRetiredLocked() const;
++  //! This queue is about to leave its hardware queue; idle = no packet on it is still running.
++  void tcLeaveHwQueue(bool idle);
++
+   hsa_agent_t gpu_device() const { return gpu_device_; }
+   hsa_queue_t* gpu_queue() { return gpu_queue_; }
+ 
+@@ -988,6 +998,14 @@
+   int fence_state_;                    //!< Fence scope
+                                        //!< kUnknown/kFlushedToDevice/kFlushedToSystem
+   std::atomic<bool> fence_dirty_;      //!< Fence modified flag
++  bool tc_next_may_keep_ = true;      //!< The kernel about to be dispatched may keep cache lines
++  bool tc_unslotted_keeper_ = false;  //!< Such a kernel ran here and no slot is behind it yet
++  uint64_t tc_seen_epoch_ = ~0ull;    //!< Device epoch at this queue's last slot
++  // Guarded by dev().tcMutex_: listed in dev().tcPending_, and the hardware queue and ring index of
++  // the slot behind this queue's last kernel that may keep lines (nullptr while there is none).
++  std::atomic<bool> tc_pending_{false};
++  hsa_queue_t* tc_cover_queue_ = nullptr;
++  uint64_t tc_cover_index_ = 0;
+   bool heap_init_fence_emitted_ = false;  //!< True once this queue has emitted system scope
+                                           //!< fence after hidden heap init.
+ 
+diff -ru a/projects/clr/rocclr/utils/flags.hpp b/projects/clr/rocclr/utils/flags.hpp
+--- a/projects/clr/rocclr/utils/flags.hpp
++++ b/projects/clr/rocclr/utils/flags.hpp
+@@ -177,6 +177,11 @@
+         "kernel dispatch and inside the fence that precedes copy-engine work, "     \
+         "because the CP does not act on the AQL fence scopes on these ASICs. "      \
+         "0 = off.")                                                                 \
++release(bool, CLR_GFX8_TC_PRODUCERS_ONLY, true,                              \
++        "gfx8 only: a kernel dispatch gets the cache-maintenance slot only "        \
++        "while a kernel whose code has buffer, image or scalar-buffer memory "      \
++        "instructions or calls has no retired slot behind it, on any queue of "     \
++        "the device, or after new pages reached the process. 0 = every dispatch.")  \
+ release(bool, CLR_GFX8_TC_RECORD_FENCE, true,                                 \
+         "gfx7/gfx8 only: also put the slot ahead of an event-record barrier, "      \
+         "on the queue that is about to be waited on. 0 = off.")                     \

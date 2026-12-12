@@ -5,7 +5,9 @@
 # The libamdhip64 in the base image never asks the command processor to invalidate the per-CU
 # vector L1 on gfx803, and the firmware does not act on the AQL acquire fence scope either, so a
 # kernel can read the old contents of a page that a copy kernel has just refilled.
-# clr-gfx8-tc-invalidate-10.2.patch gives the reason and the change.
+# clr-gfx8-tc-invalidate-10.2.patch gives the reason and the change;
+# clr-gfx8-tc-producers-only-10.2.patch then keeps the invalidate only where a stale line can
+# exist, which takes most of its cost out of LLM decode.
 #
 # The three libraries come out of one build: libhiprtc carries its own copy of ROCclr, and a
 # stock file left next to a rebuilt one with the same SONAME lets ldconfig pick either. CLR is
@@ -38,6 +40,7 @@ prepare)
     [ "$head" = "$ROCM_SYSTEMS_COMMIT" ] || {
         echo "FATAL: rocm-systems is at $head, expected $ROCM_SYSTEMS_COMMIT" >&2; exit 1; }
     sh "$PATCHES/clr-gfx8-tc-invalidate-10.2.sh" "$SRC"
+    sh "$PATCHES/clr-gfx8-tc-producers-only-10.2.sh" "$SRC"
 
     # CLR takes its patch version from the commit date of the last change under projects/clr,
     # which a shallow checkout cannot see, and its git hash from HEAD. The base image's libraries
@@ -92,7 +95,7 @@ build)
     done
 
     hip="$OUT/$(basename "$(readlink -f "$CORE/lib/libamdhip64.so.7")")"
-    for marker in CLR_GFX8_TC_INVALIDATE CLR_GFX8_TC_RECORD_FENCE; do
+    for marker in CLR_GFX8_TC_INVALIDATE CLR_GFX8_TC_RECORD_FENCE CLR_GFX8_TC_PRODUCERS_ONLY; do
         grep -a -q -F "$marker" "$hip" || { echo "FATAL: $marker is not in $hip" >&2; exit 1; }
     done
     # kpack loading must be compiled in, as in the stock library, or device code that the stock

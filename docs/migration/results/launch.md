@@ -3,32 +3,46 @@
 ## Result
 
 Measured 2026-12-11 on the RX 590, headless, against `rocm-gfx803-ollama:latest` (bbd643ebf304). Branch
-perf-launch (from main 1451737). No llama.cpp patch and no image change: the lever found is in ROCclr, so it was
-built as a scratch `libamdhip64` and bind-mounted into the shipped image, as a draft on top of
-`patches/clr/clr-gfx8-tc-invalidate-10.2.patch`. Folding it into the base image is a separate decision.
+perf-launch (from main 1451737). No llama.cpp patch: the lever found is in ROCclr. It is
+`patches/clr/clr-gfx8-tc-producers-only-10.2.patch`, applied after `clr-gfx8-tc-invalidate-10.2.patch` by
+`build-clr.sh`; it was built as a scratch `libamdhip64` and mounted over the one in the shipped image. No base
+image has been built with it yet.
 
 At one generated token, Gemma 4 26B-A4B issues 973 kernel dispatches, Qwen3.6 35B-A3B 1,306 and Qwen3.5 9B 625. On
 the device, almost every pair of consecutive kernels is separated by 4.6-6 us of idle time. That is 4.9, 6.9 and
 3.6 ms per token, 12-22% of the token. About a third of each gap is the PM4 slot that the gfx8 stale-cache fix puts
 ahead of every dispatch. The slot is needed only behind a kernel that can leave a stale line, and decode kernels
-mostly cannot. With the slot limited to those (the draft below), on the same image and with the same arguments as
-Ollama (headless, 3 chat prompts x 160 greedy tokens; mean tok/s of three rounds, each run started and ended at
-load under 4, default and draft interleaved; the rounds agree within 0.6%):
+mostly cannot. With the slot limited to those, on the same image and with the same arguments as Ollama (hot expert
+lists, three prefetch slots; mean tok/s of two rounds, stock and patched library interleaved, the rounds agree
+within 0.4%):
 
-| model | slot on every dispatch | slot only behind cache-keeping kernels | change | slot off (unsafe, upper bound) |
+| model | slot on every dispatch | slot only where needed | change | slot off (unsafe, upper bound) |
 |---|---|---|---|---|
-| Gemma 4 26B-A4B (64k tag, hot list) | 37.46 | 39.88 | +6.5% | 40.33 (see below) |
-| Qwen3.6 35B-A3B (32k tag, hot list) | 40.46 | 43.95 | +8.6% | 45.52 (see below) |
-| Qwen3.5 9B (32k tag) | 34.46 | 36.04 | +4.6% | 36.46 |
+| Gemma 4 26B-A4B (64k tag), 3 chat prompts x 160 tokens | 37.44 | 39.60 | +5.8% | 40.33 (see below) |
+| Gemma 4, after prompts of 189 and ~2,200 tokens | 37.57 | 39.83 | +6.0% | |
+| Qwen3.6 35B-A3B (32k tag), 3 chat prompts | 40.45 | 43.96 | +8.7% | 45.52 (see below) |
+| Qwen3.6 35B, after prompts of 189 and ~2,200 tokens | 39.90 | 43.16 | +8.2% | |
+| Qwen3.5 9B (32k tag), 3 chat prompts | 34.61 | 35.86 | +3.6% | 36.46 |
 
-Greedy text is identical to the stock library in every run (four rounds with the draft) for all three models. The stale-cache probes pass
-with the draft library: loadpaths 0 stale in all 24 cells over 1,000 trials; splitk 0 of 5,529,600 elements wrong;
-tcgraph 0 of 1,000 for direct launches and for graph replays; tccross 0 in every mode and size. The control run
-with the fix off still shows 299 and 296 of 300 stale.
+Greedy text is identical to the stock library in every request. The long prompts run the expert copy streams of
+patches 154 and 155; prompt reads are unchanged (2,200 tokens: Gemma 460-461 against 459-464 tok/s, 35B 581-589
+against 582-585). The stale-cache probes pass with the patched library, each with a control run that has the fix
+off and shows the cell can see a stale line:
 
-In a kernel-trace profile of the same decode (127 tokens), the gaps under 8 us per token drop from 4.90 to 3.45 ms
-(Gemma), from 6.93 to 4.89 ms (35B) and from 3.55 to 2.44 ms (9B). 73-79% of them now fall in a bucket with a mean
-of 3.45 us instead of about 5.7 us. Kernel busy time is unchanged.
+- `tools/gate/runtime/tcprod.hip`, written for this change: lines left by a buffer-load kernel and read again after
+  a rewrite, on pages from `hipMalloc`, `hipHostMalloc` (coherent and not), `hipHostRegister` and
+  `hipMallocManaged`, 0 of 2,000 each (control 300 of 300); buffer-load lines read by a flat reader, flat-load
+  lines read by a buffer reader, and buffer-store lines, each with a non-keeper kernel in between, 0 of 2,000
+  (control 299-300 of 300); cross-stream readers ordered by an event recorded with `hipEventDisableSystemFence` or
+  by a host flag, with a non-keeper kernel behind the producer, 0 of 200,000 on 2 streams, on 8 streams over the 4
+  hardware queues, and on 8 streams under queue eviction (control 300 of 300). Lines left by flat stores and flat
+  atomics are 0 even in the control: neither leaves a line that a later dispatch can read stale.
+- loadpaths 0 stale in every cell over 1,000 trials (control 299 and 296 of 300); splitk 0 of 5,529,600 elements
+  wrong; tcgraph 0 of 1,000 for direct launches and for graph replays; tccross 0 in every mode and size.
+
+In a kernel-trace profile of the same decode (127 tokens, with an earlier build of the same rule), the gaps under
+8 us per token drop from 4.90 to 3.45 ms (Gemma), from 6.93 to 4.89 ms (35B) and from 3.55 to 2.44 ms (9B). 73-79%
+of them now fall in a bucket with a mean of 3.45 us instead of about 5.7 us. Kernel busy time is unchanged.
 
 "Slot off" for Gemma and the 35B is not the plain `CLR_GFX8_TC_INVALIDATE=0` run: that run decodes garbage from the
 first token. The figure comes from a test build in which patch 156's descriptors set word3 bit 27 (see below),
@@ -79,10 +93,11 @@ Levers tried and dropped:
 ## Why the slot can be skipped
 
 `clr-gfx8-tc-invalidate-10.2.patch` exists because, on gfx803 with MEC firmware 730, the command processor does not
-invalidate the vector L1 and scalar cache at a dispatch boundary. `tools/tc-staleness/loadpaths.hip` shows which
-lines survive: only lines fetched by a MUBUF/MTBUF load or a scalar buffer load through a descriptor whose word3
-bit 27 is clear. Flat loads and `s_load` never read a stale line. A kernel with no such instruction cannot leave a
-stale line behind.
+invalidate the vector L1 and scalar cache at a dispatch boundary. `tools/tc-staleness/loadpaths.hip` and the
+`tcprod` cells show which lines survive: only lines fetched or stored by a MUBUF/MTBUF instruction or a scalar
+buffer load through a descriptor whose word3 bit 27 is clear. Flat loads, flat stores, flat atomics and `s_load`
+leave none, although any later load, a flat one too, can hit a line a buffer instruction left. A kernel with no
+buffer instruction cannot leave a stale line behind.
 
 In llama.cpp decode, the only kernels with buffer instructions are patch 156's paired-dot mat-vecs.
 `gcn4_rsrc` in `mmvq-gcn4.cuh` builds their descriptors with word3 0x00020000 (bit 27 clear). Disassembly of the
@@ -96,35 +111,45 @@ In llama.cpp decode, the only kernels with buffer instructions are patch 156's p
 So patch 156's descriptors are the only source of stale lines in decode for these models, and only the dispatches
 that follow one of its kernels need the slot. That is 21-27% of decode dispatches.
 
-## The draft
+## The change
 
-`clr-gfx8-tc-producers-only-10.2.patch` (on top of the TC patch; default on, `CLR_GFX8_TC_PRODUCERS_ONLY=0` restores
-a slot ahead of every dispatch):
+`clr-gfx8-tc-producers-only-10.2.patch` (default on, `CLR_GFX8_TC_PRODUCERS_ONLY=0` restores a slot ahead of every
+dispatch; the patch header has the full account):
 
-- When a gfx8 code object loads, `Program::setKernels` scans each kernel's code once. A kernel with no MUBUF,
-  MTBUF or SMEM buffer instruction and no `s_setpc`/`s_swappc` is marked as unable to keep lines; a call is treated
-  as a buffer instruction because the callee's code is not scanned. Every dword is tested, so data words can only
-  add false positives. Kernels that were not scanned stay marked as able to keep lines.
-- A queue that dispatches a kernel able to keep lines counts as pending on the device until it puts a slot behind
-  that kernel. A kernel dispatch on any queue gets the slot while any queue is pending; a slot on another queue
-  cannot order itself behind that kernel.
-- A dispatch also gets the slot when the process has taken memory from the runtime (host or device allocation,
-  host registration, SVM) since this queue's last slot.
-- The slot in `releaseGpuMemoryFence()` and at event records is unchanged.
+- When a gfx8 code object loads, `Program::setKernels` scans each kernel's code once. A kernel counts as able to
+  keep lines if it has a MUBUF instruction other than `buffer_wbinvl1(_vol)` (which only invalidate, and which LLVM
+  emits for every acquire), an MTBUF or MIMG instruction, a scalar buffer load, a scalar store or `s_dcache_wb`, or
+  a call (the callee's code is not scanned). Every dword is tested, so a data word can only add a false positive.
+  Kernels that were not scanned count as able.
+- A queue that dispatches such a kernel is listed on the device. It leaves the list only once a slot behind the
+  kernel has retired, that is once the hardware queue's read index has passed it. While any other queue is listed,
+  every kernel dispatch gets a slot. A slot that is only enqueued orders nothing for another queue, so this covers
+  a consumer however it was ordered after the producer: an event with or without a system fence, a host callback,
+  an IPC event, or a host thread polling a flag.
+- A queue that leaves its hardware queue while idle and has no retired slot behind its last such kernel moves the
+  device epoch; a queue that switches hardware queues with work possibly running (HIP graph streams) puts the slot
+  on the old queue first; a destroyed queue leaves the list.
+- The epoch also moves after every allocation or mapping the runtime makes (host, device, SVM, VMM, IPC, interop),
+  and a queue puts a slot ahead of its next kernel when the epoch has moved since its last slot. This keeps what
+  the per-dispatch slot gave new pages: whether another process's lines can be hit on gfx8 is not proven either
+  way, and allocations are rare.
+- The slot in `releaseGpuMemoryFence()` and at event records is unchanged; HIP graphs replay through the classic
+  executor, so their kernel nodes follow the same rule.
 
-Gap with the draft: tiny kernels 3.20 us (stock 4.80), 5 us spin kernels 4.00 (5.60), a chain of 144-workgroup
-kernels 3.68 (5.28); launch + synchronize round trip 18.3 us (20.9).
+Gap with the rule (measured with an earlier build of it): tiny kernels 3.20 us (stock 4.80), 5 us spin kernels
+4.00 (5.60), a chain of 144-workgroup kernels 3.68 (5.28); launch + synchronize round trip 18.3 us (20.9).
 
 Not covered, as with the per-dispatch slot: a kernel of another process running on the same CUs at the same time
-as ours. The per-dispatch slot does not exclude that case either.
+as ours.
 
 ## What is left
 
 - Patch 156's kernels still get a slot behind them, because the code scan sees a MUBUF load and cannot see the
-  descriptor's bit 27. With bit 27 set in `gcn4_rsrc` they cannot keep lines either: the bit-27 build shows the
-  same speed and the same text with the fix on. A way for a kernel to declare that its buffer loads are
-  non-temporal, honoured by the scan, would take Gemma and the 35B from the draft's +6.5 / +8.6% toward the +7.8
-  / +12.5% of the fix-off bound. That needs both halves: patch 156 setting the bit, and a scan that can tell.
+  descriptor's bit 27. With bit 27 set in `gcn4_rsrc` they cannot keep lines either: the bit-27 build gives the
+  same text with the fix off, at 40.33 tok/s for Gemma and 45.52 for the 35B, that is 1.8% and 3.5% above this
+  patch. Taking that needs a contract between llama.cpp and ROCclr: the kernel would have to declare, in a form
+  the scan can read, that every buffer instruction in it goes through a descriptor with bit 27 set, and the scan
+  would have to trust it, since it cannot follow a descriptor through registers. Not built.
 - Kernel arguments in VRAM (above).
 - The remaining gap of about 3.2-3.5 us per dispatch is the command processor's own dispatch cost on this
   firmware. Fewer dispatches (fusions such as patches 163-166) are the other way to cut it.
