@@ -32,7 +32,21 @@ same.
 
 VERIFIED
 --------
-PENDING
+Verified on an RX 590 with a Ryzen 7 2700X (image built from Dockerfile-Ollama
+with this patch, against the shipped image without it; results in
+docs/migration/results/host.md). Through Ollama, greedy, 256 generated tokens,
+generated tok/s on short chat answers / after a 2k prompt / after an 8k prompt,
+two rounds each:
+  Qwen3.6 35B-A3B :32k (presence_penalty 1.5): 35.46 / 38.25 / 38.00 and
+  35.27 / 38.23 / 37.97 -> 38.10 / 41.41 / 40.30 and 38.11 / 41.53 / 40.40
+  Qwen3.5 9B :32k (presence_penalty 1.5): 32.59 / 32.11 / 31.70 and
+  32.84 / 32.29 / 31.94 -> 34.81 / 34.39 / 33.39 and 34.77 / 34.33 / 33.40
+  Gemma 4 26B-A4B :64k (no penalty): 34.59 / 38.70 / 37.26 and
+  34.38 / 38.67 / 37.33 -> 34.62 / 38.66 / 37.32 and 34.48 / 38.63 / 37.26
+Prompt reads unchanged. All greedy texts identical with and without the
+patch (11 of 11 per model and round). The KL divergence of the 35B against
+the CPU is unchanged to the last digit (0.005219), as expected: the patch
+touches only sampling.
 
 b12973
 ------
