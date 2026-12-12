@@ -1,0 +1,102 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the repetition
+penalty sampler visits only the penalized tokens when the candidate list is
+still the whole vocabulary in token order. Not gfx803-specific code;
+measured on this host (Ryzen 7 2700X + RX 590).
+
+WHY
+---
+llama_sampler_penalties_apply looks up every candidate in its hash map of
+recently generated tokens. It runs first in llama-server's sampler chain,
+so the candidates are the whole vocabulary: 248,320 lookups per generated
+token for the Qwen3.5 / Qwen3.6 / Qwen 4 tokenizer. On a Ryzen 7 2700X that
+is 1.6 ms per token (a chain of penalties, top-k 20, top-p, temperature and
+dist: 1,919 us per token with presence_penalty 1.5, 298 us without it).
+
+The penalty is active whenever a request sets a repeat, frequency or
+presence penalty. The Qwen model cards recommend presence_penalty 1.5, so
+the Modelfiles of the Qwen models in this repository set it and Ollama
+sends it with every request. Qwen3.6 35B-A3B generated 6.4% slower through
+Ollama than the same llama-server without the penalty (35.28 vs 37.71 tok/s
+on short chat answers, 37.70 vs 41.12 after a 2k prompt), and the whole
+difference was this loop. Sampling runs between two decode steps, so the
+GPU and the CPU experts both wait for it.
+
+WHAT
+----
+When every penalized token t satisfies cur_p->data[t].id == t (the list is
+in token order, as before any other sampler has run), the penalties are
+applied to those at most penalty_last_n entries directly. Otherwise the old
+loop runs. Token ids in a candidate list are unique, so both paths change
+the same entries with the same arithmetic, and the sampled token is the
+same.
+
+VERIFIED
+--------
+PENDING
+
+b12973
+------
+Written against b12973.
+
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..79e2e155f 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -2927,26 +2927,44 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
+         return;
+     }
+ 
+-    // Apply frequency and presence penalties to the cur_p
+-    for (size_t i = 0; i < cur_p->size; ++i) {
+-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+-        if (token_iter == ctx->token_count.end()) {
+-            continue;
+-        }
+-
+-        const int count = token_iter->second;
+-
++    const auto penalize = [ctx](llama_token_data & td, int count) {
+         assert(count > 0 && count <= ctx->penalty_last_n);
+ 
+         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+-        if (cur_p->data[i].logit <= 0) {
+-            cur_p->data[i].logit *= ctx->penalty_repeat;
++        if (td.logit <= 0) {
++            td.logit *= ctx->penalty_repeat;
+         } else {
+-            cur_p->data[i].logit /= ctx->penalty_repeat;
++            td.logit /= ctx->penalty_repeat;
++        }
++
++        td.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++    };
++
++    // A hash lookup for every candidate costs about 1.5 ms per token with a 250k-token vocabulary, several percent of
++    // a generated token. Before any other sampler has run, candidate i is token i, so only the at most penalty_last_n
++    // penalized tokens need visiting; each candidate still gets the same arithmetic once, so the result is unchanged.
++    bool by_id = true;
++    for (const auto & [token, count] : ctx->token_count) {
++        if (token < 0 || (size_t) token >= cur_p->size || cur_p->data[token].id != token) {
++            by_id = false;
++            break;
+         }
++    }
+ 
+-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++    if (by_id) {
++        for (const auto & [token, count] : ctx->token_count) {
++            penalize(cur_p->data[token], count);
++        }
++    } else {
++        for (size_t i = 0; i < cur_p->size; ++i) {
++            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
++            if (token_iter == ctx->token_count.end()) {
++                continue;
++            }
++
++            penalize(cur_p->data[i], token_iter->second);
++        }
+     }
+ 
+     cur_p->sorted = false;
