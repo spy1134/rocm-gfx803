@@ -63,6 +63,8 @@ tables.
 | GF | Gemma 4 decode dispatches (163-166) | [gfuse.md](results/gfuse.md) | Same bits; Gemma 4 generation 7-9% faster |
 | DFT2 | Gemma 4 drafter memory (167, draft-fit-pad) | [dft2.md](results/dft2.md) | Drafter uses 434 MiB, not 939; still off, because with 163-166 its two-token verify loses after long prompts |
 | MV | One-token mat-vec bandwidth per weight format; short rows (170) | [mv.md](results/mv.md) | Same bits; expert down kernels 12-35% faster, generation up to 1%; not shipped yet |
+| HS | Host side: Ollama overhead, sampler, CPU experts; penalties sampler by id (175) | [host.md](results/host.md) | Same text; Qwen generation through Ollama 6-8% faster; not shipped yet |
+| LN | Idle time between decode kernels (ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only where a stale line can exist (`patches/clr`): probes pass, same text, generation +3.6-8.7%; not in an image yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
