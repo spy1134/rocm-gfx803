@@ -62,6 +62,7 @@ tables.
 | M2 | P2, P3 and 159 in the shipped image | [m2.md](results/m2.md) | Correct; the shipped image |
 | GF | Gemma 4 decode dispatches (163-166) | [gfuse.md](results/gfuse.md) | Same bits; Gemma 4 generation 7-9% faster |
 | DFT2 | Gemma 4 drafter memory (167, draft-fit-pad) | [dft2.md](results/dft2.md) | Drafter uses 434 MiB, not 939; still off, because with 163-166 its two-token verify loses after long prompts |
+| LN | Idle time between decode kernels (draft ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only behind kernels that can keep lines: probes pass, same text, generation +4-9%; not in an image yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
