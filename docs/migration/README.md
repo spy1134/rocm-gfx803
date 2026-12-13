@@ -68,6 +68,7 @@ tables.
 | MT | Speculative decoding's 2-4 token verify batch: mat-vec fusions at 2-4 columns (176), paired dots in the small-batch MoE kernel (177) | [mtok.md](results/mtok.md) | Same bits; Qwen3.5 9B with MTP +2.5%; the Gemma 4 drafter still loses after a prompt; not shipped yet |
 | MF | Patch 106's fp32 weight copy shared by all contexts (186) | [mf.md](results/mf.md) | Same bits and speed; Qwen3.5 9B with MTP peaks 443 MiB lower, so its MTP head can ship on once the run beside the desktop confirms it; not shipped yet |
 | PK | Chat-length prompts: per-type threshold for the fp32 MoE tiles (181), dense products on the same tiles (182) | [pk.md](results/pk.md) | Qwen3.5 9B chat turns 1.15-1.5x faster, 440-465-token MoE turns 3-7%; reads and generation level; not bit-identical (fp32 activations), KL divergence level except Gemma 4 at 128 tokens (= its shipped long-prompt path); not shipped yet |
+| CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
