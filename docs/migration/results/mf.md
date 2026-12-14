@@ -15,10 +15,9 @@ Measured 2026-12-13 on the `perf-mf` branch. Image `mf-ollama:s1` = 6bf91da89577
   event. Same bits, same speed.
 - 9B with MTP, headless, peak VRAM over a short, a 2k and an 8k prompt: 7,152 -> 6,709 MiB (-443 MiB). Without the
   head: 6,258 -> 6,138 MiB (-120 MiB: one copy is held instead of two sizes).
-- Qwen3.5 9B's MTP head can ship on, once the run beside the desktop stand-in confirms it. The fit plans the
-  same as before, and the peak above the plan is 443 MiB lower, so beside 950 MiB of desktop VRAM the expected
-  free memory at the peak is about 530 MiB instead of 90 (Qwen4, whose MTP head ships on, has 431 MiB there). That
-  run through Ollama is not done yet (Speed below); until it is, the 9B tag keeps `draft_num_predict 0`.
+- Qwen3.5 9B's MTP head can ship on. Beside 950 MiB of desktop VRAM (a real desktop plus held memory), the 9B tag
+  with MTP peaks at 7,729 MiB with 463 MiB free, against 8,068 MiB and 124 MiB free without 186. Qwen4, whose MTP
+  head ships on, has the same 463 MiB free in that run. With the head on, the 9B generates 50 tok/s against 36 without.
 - Qwen4 with its MTP head, headless: peak 7,910 -> 7,835 MiB.
 
 ## Cause
@@ -92,8 +91,34 @@ Through Ollama, Qwen3.5 9B 32k, headless, one round, generation in tok/s after a
 | MTP off, generation | 36.37 / 35.92 / 34.75 | 36.31 / 35.68 / 34.61 |
 | MTP off, reads | 271.9 / 262.4 | 271.6 / 263.4 |
 
-Not measured yet: the second round, Gemma 4, Qwen4 and Qwen3.6 35B through Ollama on the candidate, and the runs
-beside 950 MiB of held VRAM (a desktop's share) that decide the 9B's MTP default.
+Through Ollama beside 950 MiB of desktop VRAM (a live labwc desktop with a browser and a chat client, plus held
+memory up to 950 MiB), one round each, same columns, peak VRAM and free memory at the peak:
+
+| tag | MT | with 186 |
+|---|---|---|
+| 9B, MTP on | 50.06 / 44.68 / 49.78, reads 252.3 / 245.1; 8,068 MiB, 124 free | 50.07 / 44.46 / 49.71, reads 252.2 / 244.1; 7,729 MiB, 463 free |
+| Gemma 4 64k, drafter on | 34.92 / 32.99 / 33.95, reads 410.0 / 412.3; 7,696 MiB | 35.16 / 36.10 / 35.78, reads 455.2 / 411.7; 7,557 MiB |
+| Qwen4, MTP on | 30.87 / 32.54 / 30.49, reads 330.2 / 354.2; 7,767 MiB | 31.56 / 31.98 / 30.02, reads 364.6 / 365.7; 7,729 MiB |
+
+Second round with the desktop up and no held memory (the first round ran headless for MT and with the desktop for 186,
+so only this round compares the two):
+
+| tag | MT | with 186 |
+|---|---|---|
+| 9B, MTP on | 49.89 / 44.29 / 49.62 | 49.95 / 44.51 / 49.60 |
+| 9B, MTP off | 35.99 / 35.51 / 34.39 | 36.07 / 35.48 / 34.38 |
+| Gemma 4 64k, drafter off | 33.05 / 39.23 / 38.00 | 32.96 / 38.79 / 36.67 |
+| Gemma 4 64k, drafter on | 36.83 / 38.57 / 38.46 | 34.30 / 35.88 / 35.51 |
+| Qwen4, MTP on | 31.15 / 30.24 / 27.09, reads 297.7 / 325.2 | 30.98 / 33.11 / 29.95, reads 357.6 / 361.7 |
+
+The 9B is the only tag whose generation runs no prompt GEMM, and its numbers are equal in every pair. The Gemma 4
+drafter pair moves -7% in the second round and +9% beside the held memory; Qwen4 moves the other way between the two
+rounds. Patch 186 changes only where patch 106's prompt GEMM finds its fp32 copy, which generation does not use, so
+these swings most likely follow the live desktop's activity, not the patch. A headless pair on Gemma 4 would settle it; the
+desktop rounds alone cannot.
+
+The Qwen3.6 35B pair (one round each, the candidate at a load of 10 with the desktop up, the reference headless) is not
+comparable and is left out.
 
 ## How to reproduce
 
