@@ -13,20 +13,20 @@ returns wrong results. Everything ships as Docker images built from this reposit
 
 | Workload | Image | Start with | Headline (RX 590 8 GB, no desktop on the card) |
 | --- | --- | --- | --- |
-| Local language models through Ollama, including mixture-of-experts (MoE) models whose experts stay in system RAM | `rocm-gfx803-ollama:latest` | `./start-ollama.sh` | Gemma 4 26B-A4B (64k context) 34.6 tok/s, reads a 2,000-token prompt at 461 tok/s; Qwen3.6 35B-A3B 35.4 tok/s, 604 tok/s |
-| Qwen 4 35B-A3B through llama-server (Ollama cannot load it yet), with vision and its MTP drafter | `rocm-gfx803-ollama:latest` | `./start-qwen4.sh` | 31.5 tok/s, 2,000-token prompt at 364 tok/s (401 without the drafter) |
+| Local language models through Ollama, including mixture-of-experts (MoE) models whose experts stay in system RAM | `rocm-gfx803-ollama:latest` | `./start-ollama.sh` | Gemma 4 26B-A4B (64k context) 36.1 tok/s, reads a 2,000-token prompt at 451 tok/s; Qwen3.6 35B-A3B 40.6 tok/s, 603 tok/s |
+| Qwen 4 35B-A3B through llama-server (Ollama cannot load it yet), with vision and its MTP drafter | `rocm-gfx803-ollama:latest` | `./start-qwen4.sh` | 33.6 tok/s, 2,000-token prompt at 363 tok/s (401 without the drafter) |
 | ComfyUI: Stable Diffusion 1.5 and SDXL, with a gfx803 attention node | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh` | SD 1.5 UNet step 342 ms (512 px, CFG); SDXL 1024 px about 2.9 s per step |
 | LoRA training for SD 1.5 (sd-scripts, `gfx803-train`) in 8 GB | `rocm-gfx803-comfyui:latest` | `./start-comfyui.sh bash` | 2.5-2.6 s per step (fp16, batch 1, gradient accumulation 4) |
 | Your own PyTorch 2.15 code on gfx803 | `rocm-gfx803:rocm10.2` | `container-args.sh` | rocBLAS, MIOpen, rocSOLVER, rocSPARSE and PyTorch rebuilt for gfx803 |
 
 The full tables with the configuration of every row are in
-[`docs/migration/results/m2.md`](docs/migration/results/m2.md) (language models) and
+[`docs/migration/results/perf3.md`](docs/migration/results/perf3.md) (language models) and
 [`docs/migration/BASELINE.md`](docs/migration/BASELINE.md) (image generation, training, the earlier stack).
 
 ## Qwen 4 35B-A3B: built to run fast here
 
 Qwen 4 35B-A3B has 256 experts, sparse attention with an indexer, and an n-gram table beside its weights. On an 8 GB
-card most of it lives in system RAM. Stock llama.cpp runs it, but slowly; this stack generates about 1.7x faster and
+card most of it lives in system RAM. Stock llama.cpp runs it, but slowly; this stack generates about 1.8x faster and
 reads prompts about 12x faster than stock llama.cpp on HIP, with the same accuracy against the CPU.
 
 | Build | Settings | Generation (tok/s) | Prompt read (tok/s) | KL divergence vs CPU |
@@ -35,22 +35,26 @@ reads prompts about 12x faster than stock llama.cpp on HIP, with the same accura
 | Stock llama.cpp b12997, Vulkan (RADV), `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` | same, `-fitt 2048` | 20.2 | 171 (2,595 tokens) | 0.0132 |
 | This stack, the llama.cpp port alone | same as the first row | 20.6 | 280 (2,595 tokens) | 0.0125 |
 | This stack, `start-qwen4.sh DRAFT=0` | 32k context, q8_0 KV cache, `-b/-ub 2048`, expert list, patches 156-162 | 27.1 | 401 (2k), 403 (8k) | 0.0143 (q8_0 cache, `-ub 1`) |
-| This stack, `start-qwen4.sh` (default) | same + MTP drafter, one token per step | 31.5 | 364 (2k), 365 (8k) | |
+| This stack, `start-qwen4.sh` (default) | same + MTP drafter, one token per step | 33.6 | 363 (2k), 353 (8k) | |
 
 All rows: Qwen4-35B-A3B-Uncensored-Q4_K_M (from OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF, the file
 `start-qwen4.sh` defaults to), greedy, weights and n-gram table read into RAM at start (`-lm none -lzm off`; left
 memory-mapped, generation falls to 4-7 tok/s), headless. The first three rows were measured in one session
-([`b9.md`](docs/migration/results/b9.md)), the last two on the shipped image
-([`m2.md`](docs/migration/results/m2.md)). Where the difference comes from:
+([`b9.md`](docs/migration/results/b9.md)), the fourth on an earlier build of the shipped image
+([`m2.md`](docs/migration/results/m2.md)), the last on the shipped image
+([`perf3.md`](docs/migration/results/perf3.md)). Where the difference comes from:
 
 - **Prompts:** the Q4_K matrix kernels. Stock llama.cpp picks a Q4_K tile that spills registers on gfx803, and ROCm
   10.2's compiler stopped forming the 24-bit multiply-add these kernels use for byte products; patch 100 and the
   compiler patch 0010 fix both. Batches of 2,048 tokens copy each expert to the card once per batch (+40%).
 - **Generation:** the q8_0 KV cache runs a gfx803 decode attention kernel (+19% at 8k tokens deep), the most-used
   experts stay on the card (+9.5% with 3.6 GB of them), and three Qwen 4 kernels (BF16 mat-vec, shared-expert work
-  overlapped with the CPU, fused hyper-connections: patches 160-162) add 19-23%.
+  overlapped with the CPU, fused hyper-connections: patches 160-162) add 19-23%. The HIP runtime's gfx8
+  cache-maintenance packet runs only behind the kernels that can leave a stale cache line instead of ahead of every
+  kernel, which shortens the gap between the ~2,000 kernels of a token.
 - **Drafting:** the MTP head has the card verify two tokens at once; patches 156-158 make that cheap on hardware
-  without integer dot products, and 159 keeps the expert list working for those two-token batches.
+  without integer dot products, 176 and 177 keep the mat-vec fusions and paired dot products at 2-4 tokens, and 159
+  keeps the expert list working for those batches.
 
 [`docs/FINDINGS.md`](docs/FINDINGS.md) explains each cause;
 [`docs/OPTIMIZATION_TARGETS.md`](docs/OPTIMIZATION_TARGETS.md) lists what could still get faster.
@@ -65,13 +69,13 @@ greedy short-answer set.
 
 | Model and measurement | Upstream llama.cpp | Earlier stack (ROCm 6.4.4) | This stack (ROCm 10.2) |
 | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k: generation | 20.0 tok/s | 31.3 tok/s | **34.6 tok/s** |
-| same, 2,000-token prompt read | 24.7 tok/s | 451 tok/s | **461 tok/s** |
-| Qwen3.6 35B-A3B heretic Q4_K_M, 32k: generation | 24.4 tok/s | 36.2 tok/s | **35.4 tok/s** |
-| same, 2,000-token prompt read | 30.0 tok/s | 597 tok/s | **604 tok/s** |
-| Qwen3.5-9B-Heretic-Q4_K_M (dense), 32k: generation | | 31.4 tok/s | **32.7 tok/s** |
-| same, with its MTP head as drafter (llama-server) | | 31.9 tok/s | **43.3 tok/s** |
-| Qwen 4 35B-A3B | does not load in Ollama 0.40.19 | does not run | **31.5 tok/s** (`start-qwen4.sh`) |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k: generation | 20.0 tok/s | 31.3 tok/s | **36.1 tok/s** |
+| same, 2,000-token prompt read | 24.7 tok/s | 451 tok/s | **451 tok/s** |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k: generation | 24.4 tok/s | 36.2 tok/s | **40.6 tok/s** |
+| same, 2,000-token prompt read | 30.0 tok/s | 597 tok/s | **603 tok/s** |
+| Qwen3.5-9B-Heretic-Q4_K_M (dense), 32k: generation | | 31.4 tok/s | **36.1 tok/s** |
+| same, with its MTP head as drafter (the earlier stack through llama-server) | | 31.9 tok/s | **49.5 tok/s** |
+| Qwen 4 35B-A3B | does not load in Ollama 0.40.19 | does not run | **33.6 tok/s** (`start-qwen4.sh`) |
 
 | Image generation and training | Earlier stack (ROCm 6.4.4) | This stack (ROCm 10.2) |
 | --- | --- | --- |
@@ -118,14 +122,18 @@ into 8 GB and troubleshooting.
 
 - **8 GB is the whole budget.** A desktop on the same card takes VRAM too. The start scripts read how much is in use
   at start and leave a margin beyond it (768 MiB for Ollama, 1,024 MiB for Qwen 4). With 950 MiB held the way a
-  desktop holds it, every shipped model still fits; the tightest is Qwen 4 with its drafter (351 MiB free at peak).
+  desktop holds it, every shipped model still fits; the tightest is Qwen 4 with its drafter (374 MiB free at peak).
   Start the servers with your usual programs already open.
-- **A desktop on the same card** slows the MoE models a little (Gemma 4 34.6 -> 32.5 tok/s with 950 MiB held), and
+- **A desktop on the same card** slows the MoE models a little (Gemma 4 36.1 -> 33.9 tok/s with 950 MiB held), and
   very long single GPU jobs can starve the compositor; run long benchmarks or stress tests with no desktop session on
   the card.
 - **Gemma 4's drafter ships off.** It makes short answers 4-5% faster, but costs 5% after a 2,000-token prompt
   headless and 8% with a desktop running: Gemma's fused one-token decode kernels (patches 163, 164) do not cover
   the drafter's two-token verify batch ([`dft2.md`](docs/migration/results/dft2.md)).
+- **Qwen3.5 9B's MTP head ships off, and is yours to turn on.** It fits beside a desktop (565 MiB free at peak with
+  950 MiB held) and generates 37% faster on short answers and 25-44% faster after long prompts, but reads prompts 7%
+  slower. Send `draft_num_predict 1` with a request, or set it in a copy of the Modelfile
+  ([`perf3.md`](docs/migration/results/perf3.md)).
 - **Not in the 10.2 images:** MIGraphX and ONNX Runtime (use the `rocm-6.4.4` branch), and HIP image/texture objects
   (ROCm 10.2's image library no longer supports gfx8).
 - **Rare 1-2 s pauses** can happen when the host compacts memory under pressure and the driver briefly evicts the GPU

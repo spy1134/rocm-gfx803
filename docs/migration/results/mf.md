@@ -6,8 +6,9 @@ Measured 2026-12-13 on the `perf-mf` branch. Image `mf-ollama:s1` = 6bf91da89577
 (`mt-ollama:fin`, patches up to 177) plus llama.cpp patch 186.
 
 - Qwen3.5 9B's MTP head made VRAM jump by about 400 MiB on the first long prompt, a step the fit does not plan.
-  Beside 950 MiB of desktop VRAM the model peaked with ~90 MiB of the card free, so its tag shipped with
-  `draft_num_predict 0` although the head is 25-44% faster ([mtok.md](mtok.md)).
+  Beside 950 MiB of desktop VRAM the model peaked with ~90 MiB of the card free, so its tag ships with
+  `draft_num_predict 0` although the head is 25-44% faster ([mtok.md](mtok.md)). With patch 186, in the shipped
+  image since perf3, it keeps 565 MiB free there ([perf3.md](perf3.md)); the head stays a user setting.
 - Cause: patch 106's prompt GEMM dequantizes the whole weight into an fp32 copy, and that copy came from the backend
   context's memory pool. The pool never shrinks and nothing in the fit counts it. The MTP head runs in a second
   llama context with its own backend context and pool, so it held a second set of copies.

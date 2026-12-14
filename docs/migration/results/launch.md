@@ -5,8 +5,8 @@
 Measured 2026-12-11 on the RX 590, headless, against `rocm-gfx803-ollama:latest` (bbd643ebf304). Branch
 perf-launch (from main 1451737). No llama.cpp patch: the lever found is in ROCclr. It is
 `patches/clr/clr-gfx8-tc-producers-only-10.2.patch`, applied after `clr-gfx8-tc-invalidate-10.2.patch` by
-`build-clr.sh`; it was built as a scratch `libamdhip64` and mounted over the one in the shipped image. No base
-image has been built with it yet.
+`build-clr.sh`; it was built as a scratch `libamdhip64` and mounted over the one in the shipped image. The R6 base
+carries it ([r6.md](r6.md)), and it ships in `rocm-gfx803-ollama:latest` from perf3 on ([perf3.md](perf3.md)).
 
 At one generated token, Gemma 4 26B-A4B issues 973 kernel dispatches, Qwen3.6 35B-A3B 1,306 and Qwen3.5 9B 625. On
 the device, almost every pair of consecutive kernels is separated by 4.6-6 us of idle time. That is 4.9, 6.9 and

@@ -14,7 +14,7 @@ four rows per block; their kernels get 12-35% faster with the same output bits. 
 below 1% of a token each, or come from the missing integer dot product on gfx803 (two or more columns), and are
 listed with their measurements below.
 
-**Not shipped yet.** End to end, through Ollama and start-qwen4.sh on the image, headless, the gain is up to 1%
+**Shipped** in perf3 ([perf3.md](perf3.md)). End to end, through Ollama and start-qwen4.sh on the image, headless, the gain is up to 1%
 (mean of two rounds, tok/s, shipped image -> with 170):
 
 | model | short set | after a 2k prompt | after 8k | 2k read | greedy texts |

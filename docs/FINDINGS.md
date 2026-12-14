@@ -233,16 +233,17 @@ On the ROCm 10.2 stack, against the final 6.4.4 images
 - **LLMs**, headless, Ollama with `start-ollama.sh` defaults (q8_0 KV cache,
   expert lists), `start-qwen4.sh` for Qwen 4; tok/s; "short" = the six greedy
   short answers, "2k" / "8k" = prompt read and generation after it
-  ([m2.md](migration/results/m2.md); 6.4.4 figures from BASELINE.md):
+  ([perf3.md](migration/results/perf3.md); Qwen 4 without its drafter from the
+  earlier M2 image, [m2.md](migration/results/m2.md); 6.4.4 figures from BASELINE.md):
 
 | Model | short | 2k read | gen after 2k | 8k read | gen after 8k | 6.4.4: short / 2k read |
 | --- | --- | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k | 32.53 | 460.9 | 35.72 | 412.5 | 34.88 | 31.32 / 450.6 |
-| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 35.44 | 604.1 | 38.24 | 575.1 | 37.93 | 36.19 / 596.9 |
-| Qwen3.5-9B-Heretic-Q4_K_M, 32k | 32.72 | 271.9 | 32.31 | 263.4 | 31.89 | 31.41 / 263.7 |
-| same, MTP head (one draft token) | 43.34 | 252.8 | 39.16 | 246.0 | 45.66 | 31.89 / 254.6 |
-| Qwen4-35B-A3B-Uncensored-Q4_K_M, no drafter | 27.09 | 400.6 | 29.03 | 402.8 | 27.03 | (needs llama.cpp b12969 or newer) |
-| same, MTP (one draft token) | 31.54 | 364.1 | 32.20 | 365.3 | 30.13 | |
+| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k | 36.07 | 450.5 | 41.35 | 410.6 | 39.70 | 31.32 / 450.6 |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 40.58 | 602.8 | 45.63 | 572.5 | 44.21 | 36.19 / 596.9 |
+| Qwen3.5-9B-Heretic-Q4_K_M, 32k | 36.14 | 281.4 | 35.65 | 273.8 | 34.80 | 31.41 / 263.7 |
+| same, MTP head (one draft token) | 49.48 | 260.7 | 44.55 | 254.0 | 50.03 | 31.89 / 254.6 |
+| Qwen4-35B-A3B-Uncensored-Q4_K_M, no drafter (M2) | 27.09 | 400.6 | 29.03 | 402.8 | 27.03 | (needs llama.cpp b12969 or newer) |
+| same, MTP (one draft token) | 33.64 | 363.1 | 36.31 | 352.9 | 32.69 | |
 
 The 6.4.4 rows ran through Ollama 0.35.1's own server and the 10.2 rows
 through Ollama 0.40.21's, so differences of a few percent are method.
@@ -1214,8 +1215,17 @@ flag toggled ([a2.md](migration/results/a2.md), [a4.md](migration/results/a4.md)
 | batched `torch.linalg.eigh` loops | 0 bad calls | 300 of 300 NaN |
 | `tools/gate/blas/smallgemm.cpp`, every rocBLAS solution, fp32 strided-batched 1..16 | 0 of 159,928 wrong | 151,573 wrong |
 
-The packet's speed cost was not measured on 10.2 separately; the 10.2 images'
-speeds against 6.4.4 are in the speed summary at the top.
+On 10.2 the packet's slot costs about 1.4 us per dispatch: back-to-back tiny
+kernels run 4.80 us apart with a slot ahead of each and 3.36 us apart with none.
+Most kernels cannot leave a stale line, so the shipped runtime adds a second
+patch, `clr-gfx8-tc-producers-only-10.2.patch`: it scans each gfx8 kernel's code
+once at load and puts the slot only behind kernels that use buffer, image or
+scalar-buffer instructions or make calls, on every queue until that slot has
+retired, and after the runtime allocates or maps memory
+(`CLR_GFX8_TC_PRODUCERS_ONLY=0` restores a slot ahead of every dispatch). The
+stale-cache probes and the base image's full gate pass with it; LLM generation
+gains 3.6-8.7% with the same text ([launch.md](migration/results/launch.md),
+[r6.md](migration/results/r6.md)).
 
 ### Device printf and assert() hang: no-return atomics on host memory
 

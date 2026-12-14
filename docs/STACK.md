@@ -104,7 +104,7 @@ Stock ROCm 10.2 does not run a gfx803 card at all. Each of these is fixed in the
 | Component | Version and pin | Patch set | Why |
 | --- | --- | --- | --- |
 | ROCR-Runtime + libhsakmt | rocm-systems therock-10.2 `43fa692e` | [`patches/rocr/`](../patches/rocr/): legacy doorbell, double-mapped AQL ring, no image support on GFX7/8, SDMA blit for GFX7/8, private paged host memory | the card does not run without the first three; the last two are speed |
-| CLR (HIP runtime, hipRTC) | rocm-systems therock-10.2 `43fa692e` | [`patches/clr/`](../patches/clr/): vector-L1 and scalar-cache invalidate at each dispatch; HIP graph replay through the classic executor on gfx7/8 | stale reads between dispatches; graph replays read stale data in 999 of 1,000 steps without the routing ([`a2.md`](migration/results/a2.md)) |
+| CLR (HIP runtime, hipRTC) | rocm-systems therock-10.2 `43fa692e` | [`patches/clr/`](../patches/clr/): vector-L1 and scalar-cache invalidate ahead of a dispatch, placed only behind kernels whose code can leave a stale line (buffer, image or scalar-buffer instructions, calls) and after new allocations; HIP graph replay through the classic executor on gfx7/8 | stale reads between dispatches; graph replays read stale data in 999 of 1,000 steps without the routing ([`a2.md`](migration/results/a2.md)); the invalidate ahead of every dispatch cost 5-11% of each decoded token ([`launch.md`](migration/results/launch.md)) |
 | Device library (ockl) | llvm-project therock-10.2 `bdc35841` | [`patches/device-libs/`](../patches/device-libs/) | hostcall hangs |
 | LLVM, clang, lld, comgr | llvm-project therock-10.2 `bdc35841` (LLVM 24) | [`patches/llvm/`](../patches/llvm/) 0001-0010 | [below](#the-compiler) |
 | rocBLAS + Tensile | rocm-libraries `8faffed0` (rocBLAS 5.8) | [`tensile-gfx803-wgm-vgpr-clobber-10.2.patch`](../patches/rocblas/tensile-gfx803-wgm-vgpr-clobber-10.2.patch) | the Tensile kernel writer lets the work-group-mapping block's multiply take the VGPRs of the tile assignment on gfx803, which has no `s_mul_hi_u32`; forced runs of the affected solutions are wrong in 823 of 824 cases without the patch, 0 with it ([`r1.md`](migration/results/r1.md)) |
@@ -535,8 +535,11 @@ When `ollama/moe-hot/` exists, the server gets `LLAMA_ARG_MOE_CACHE_LIST` pointi
 
 Patch-level switches, all on by default (set one to `0` for a comparison): `GGML_SCHED_PREFETCH_SLOTS` (2-4,
 default 3), `GGML_SCHED_EARLY_HOST_INPUTS`, `GGML_SCHED_FILTERED_SLOTS`, `LLAMA_MOE_OVERLAP`, `LLAMA_MTP_DRAFT_VOCAB`,
-`GGML_CUDA_GCN4_MMVQ_PAIRS`, `GGML_CUDA_GCN4_FA_DECODE_2TOK`, `GGML_CUDA_GCN4_BF16_MMVF`, `GGML_CUDA_GCN4_HC_FUSION`.
-Each patch header says what its switch changes.
+`GGML_CUDA_GCN4_MMVQ_PAIRS`, `GGML_CUDA_GCN4_FA_DECODE_2TOK`, `GGML_CUDA_GCN4_BF16_MMVF`, `GGML_CUDA_GCN4_HC_FUSION`,
+`GGML_CUDA_MOE_TAIL_POST_NORMS`, `GGML_CUDA_ATTN_OUT_NORMS`, `GGML_CUDA_MOE_REDUCTION_SINK`,
+`GGML_CUDA_MMVQ_GLU_KEEP_INPUTS`, `GGML_CUDA_GCN4_MMVQ_SMALL_K`, `GGML_CUDA_GCN4_MMVQ_FUSE_COLS`,
+`GGML_CUDA_GCN4_MMVQ_GROUP_COLS`, `GGML_CUDA_GCN4_MMVQ_MOE_PAIRS`, and in the HIP runtime
+`CLR_GFX8_TC_PRODUCERS_ONLY`. Each patch header says what its switch changes.
 
 ### Hot experts
 
@@ -584,7 +587,7 @@ The measured files are the Q4_K_M upload of Hugging Face `OpenUncensored/Qwen4-3
 | KV cache `-ctk/-ctv q8_0` | fixed | generation 8k tokens deep 19.6 instead of 16.4 tok/s; KL divergence against the CPU unchanged (0.0125) |
 | `-b/-ub 2048` | fixed | a 2,976-token prompt reads at 392 instead of 281 tok/s: every batch copies the experts it uses to the card once |
 | expert list (`QWEN4_HOT_DIR`, default `ollama/moe-hot`) | used when present | generation +7% with 2.9 GB of listed experts, +9.5% with 3.6 GB |
-| `DRAFT` (MTP head, one token per step) | 1 | short answers 31.5 instead of 27.1 tok/s |
+| `DRAFT` (MTP head, one token per step) | 1 | short answers 31.5 instead of 27.1 tok/s (33.6 with the drafter on the shipped image) |
 | `VISION` | 1 | the projector runs on the CPU (`--no-mmproj-offload`), which saves about 850 MiB of VRAM |
 | `HEADROOM` / `FIT` | 1024 / unset | as in [Fitting](#fitting-models-into-8-gb) |
 | `THREADS` | 8 | CPU threads for the experts in RAM: the physical core count |
@@ -616,6 +619,7 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 158 | the MTP draft head computes only the first 98,304 vocabulary rows (`LLAMA_MTP_DRAFT_VOCAB=0` off) | the draft head's output product was a large share of a draft step ([`p3.md`](migration/results/p3.md)) |
 | 159 | the list cache serves 2-4 token batches through its fixed tables | a speculative verify step read every expert from system RAM ([`m2.md`](migration/results/m2.md)) |
 | 161 | Qwen4-35B-A3B's shared expert runs on the card while the CPU computes the routed experts | as 112, for layers without a cache lookup ([`p2.md`](migration/results/p2.md)) |
+| 175 | the repetition-penalty sampler visits only the tokens it has seen while the candidate list is still the whole vocabulary | it looked up all 248,320 entries of a Qwen vocabulary in a hash map, 1.6 ms per token; Qwen generation through Ollama with presence penalty +5-8% ([`host.md`](migration/results/host.md)) |
 
 **HIP kernels** ([`llama-cpp/`](../patches/ollama/llama-cpp/)):
 
@@ -632,7 +636,7 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 111 | mat-vec reuses a q8_1-quantized input across products | the same input was quantized again for each product |
 | 113 | mat-vec fuses an add that reaches it through a reshape | each decode dispatch costs about 4.3 us of command-processor time on gfx8 |
 | 115 | the decode step of a Gated DeltaNet convolution is one kernel | dispatch count |
-| 116 | the end of a MoE layer at one token (weighted sum, adds, next RMS norm, q8_1 quantize) is one kernel | dispatch count. Its match does not fire on llama.cpp b12973's graph ([known issues](#known-issues)) |
+| 116 | the end of a MoE layer at one token (weighted sum, adds, next RMS norm, q8_1 quantize) is one kernel | dispatch count; with 165 it takes 39 of Qwen3.6 35B-A3B's 40 layers |
 | 117 | Gated DeltaNet prompt batches at head size 128 run on a column kernel | the stock kernel took 26% of prompt GPU time on Qwen3.6 35B-A3B |
 | 118 | MoE prompt experts as grouped fp32 GEMMs (Q4_K, Q6_K) | as 106, for MUL_MAT_ID |
 | 119 | the MoE weighted reduction loads all expert rows before it accumulates, four columns per thread | it ran at 37 GB/s |
@@ -656,6 +660,17 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 157 | gfx803 decode attention for two query tokens at once (`GGML_CUDA_GCN4_FA_DECODE_2TOK=0` off) | a verify pass went to the generic kernel: attention 519 us against 273 us for one token (Qwen3.5 9B) |
 | 160 | BF16 mat-vec for Qwen4's hyper-connection products (`GGML_CUDA_GCN4_BF16_MMVF=0` off) | 7.8 ms of a ~48 ms Qwen4 token ([`p2.md`](migration/results/p2.md)) |
 | 162 | Qwen4's hyper-connection ops fused, 8 kernels to 3 (`GGML_CUDA_GCN4_HC_FUSION=0` off) | dispatch count |
+| 163 | the end of a Gemma 4 MoE layer at one token (expert sum, post-norms and adds, layer scale, next norm, q8_1) is one kernel instead of seven | dispatch count: each gfx8 dispatch leaves the card idle for a few microseconds |
+| 164 | the norms of a Gemma 4 layer's attention output at one token are one kernel instead of five | as 163 |
+| 165 | the MoE weighted sum moves next to its first reader, so 116 and 163 also take layers whose experts all run on the card | as 163. 163-166 together: Gemma 4 1,308 -> 958 dispatches per token, generation +7-9%, same bits ([`gfuse.md`](migration/results/gfuse.md)) |
+| 166 | the dense MLP's input stays allocated until its GLU, so the gate/up/GLU mat-vec fusion is not refused | as 163 |
+| 167 | an attention node that 102's decode kernel serves reserves no fp16 copies of K and V | the Gemma 4 drafter's context needed 939 MiB, now 434 ([`dft2.md`](migration/results/dft2.md)) |
+| 170 | one-token mat-vec rows shorter than two waves cover (MoE expert down projections) run one wave per block with four rows | up to two thirds of a block's lanes sat idle; those kernels 12-35% faster, generation up to 1%, same bits ([`mv.md`](migration/results/mv.md)) |
+| 176 | the mat-vec's fused residual or bias add and 122's shared-input group also at 2-4 columns | a speculative verify batch lost the one-token fusions; Qwen3.5 9B with MTP +2.5%, same bits ([`mtok.md`](migration/results/mtok.md)) |
+| 177 | 156's paired dot products in the small-batch MoE expert kernel | as 176, for the experts of a verify batch |
+| 181 | the grouped fp32 MoE GEMM of 118/148 starts at a tokens-per-expert count per weight type (Q8_0 from 1, Q4_K and Q5_0 from 8, Q6_K 16) | chat-length prompts ran their experts on mmq's emulated int8 dot products ([`pk.md`](migration/results/pk.md)) |
+| 182 | dense products with a Q4_K, Q5_0, Q8_0 or Q6_K weight at 16-512 columns run on the same fp32 tiles | the same, for attention, shared-expert and dense layers: Qwen3.5 9B chat turns 1.15-1.5x faster ([`pk.md`](migration/results/pk.md)) |
+| 186 | 106's fp32 weight copies live in one buffer per device, shared by every llama context | each context (an MTP head runs in a second one) kept its own copies in a pool the fit does not count: about 400 MiB unplanned ([`mf.md`](migration/results/mf.md)) |
 
 Patches 160-162 together: Qwen4-35B-A3B generation +18.6% under the plain fit, +22.7% with `start-qwen4.sh`'s
 settings ([`p2.md`](migration/results/p2.md)).
@@ -694,8 +709,11 @@ programs open.
   monitors and what is on screen. The fit counts it at the server's start, not later: a video or game opened after the
   model loaded comes out of the margin.
 - **Measured with a desktop.** The shipped image was run with 950 MiB held by another process the way a desktop holds
-  it ([`m2.md`](migration/results/m2.md), "Desktop stand-in"): every model fits; the tightest is Qwen4-35B-A3B with MTP,
-  351 MiB free at its peak.
+  it ([`perf3.md`](migration/results/perf3.md), "Beside a desktop"): every model fits; the tightest is Qwen4-35B-A3B
+  with MTP, 374 MiB free at its peak. Qwen3.5 9B with its MTP head on peaks with 565 MiB free.
+- **The Qwen3.5 9B MTP head.** Its Modelfile ships `draft_num_predict 0`. Patch 186 removed the VRAM step the head
+  used to add on its first long prompt, so turning it on (`draft_num_predict 1` per request, or in a copy of the
+  Modelfile) is a choice between faster generation and 7% slower prompt reads, not a fit risk.
 
 A model's context length is part of its Ollama entry. To make a long-context entry from a model you have, write a
 Modelfile in `ollama/import/` and create it inside the container:
@@ -743,20 +761,29 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
     --entrypoint /opt/llama/bin/test-backend-ops rocm-gfx803-ollama:latest test -b ROCm0 -o MUL_MAT
 ```
 
-On the shipped image every case passes: all ops on ROCm0, 22,431 of 22,431; `MUL_MAT` 2,845, `MUL_MAT_ID` 1,099,
-`FLASH_ATTN_EXT` 4,466, and 4,858 two-token attention cases (`GGML_TBO_GCN4=eval2`). Two risky sets pass as well:
-`MUL_MAT_ID` with skipped (-1) expert ids, 1,248 of 1,248, and attention with fully masked rows, 6,517 of 6,517
-([`m2.md`](migration/results/m2.md), [`b9.md`](migration/results/b9.md)). Run those two only on a headless host: a
-wrong result there is an out-of-range read that can fault the card.
+On the shipped image every case passes: `MUL_MAT` 2,845, `MUL_MAT_ID` 1,099, `FLASH_ATTN_EXT` 4,466, and 4,858
+two-token attention cases (`GGML_TBO_GCN4=eval2`); with the case patches in
+[`patches/ollama/unapplied/`](../patches/ollama/unapplied/), `MUL_MAT` 2,901, `MUL_MAT_ID` 1,104 and the 176/177
+fusion groups 1,985 ([`perf3.md`](migration/results/perf3.md)); all ops on ROCm0, 22,431 of 22,431 on the first
+b12973 build ([`b9.md`](migration/results/b9.md)). Two risky sets pass as well: `MUL_MAT_ID` with skipped (-1)
+expert ids, 1,248 of 1,248, and attention with fully masked rows, 6,517 of 6,517. Run those two only on a headless
+host: a wrong result there is an out-of-range read that can fault the card.
 
-KL divergence against CPU logits (`llama-perplexity --kl-divergence` against a saved CPU run, q8_0 KV cache):
+KL divergence against CPU logits (`llama-perplexity --kl-divergence` against a saved CPU run, q8_0 KV cache),
+headless:
 
 | Model file | Text | Batch | Mean KLD |
 | --- | --- | --- | --- |
-| Qwen3.5-9B-Heretic-Q4_K_M | plain text, 2 x 2048 | `-ub 1` / `-ub 2` | 0.003818 / 0.003817 |
+| Qwen3.5-9B-Heretic-Q4_K_M | plain text, 2 x 2048 | default / `-ub 2` | 0.003779 / 0.003792 |
 | Qwen3.6 35B-A3B heretic Q4_K_M | plain text, 2 x 2048 | `-ub 1` | 0.005219 |
-| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M | chat text with control tokens, expert list | `-ub 1` / `-ub 2` | 0.029214 / 0.027744 |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M | chat text with control tokens, expert list | `-ub 1` / `-ub 2` | 0.028398 / 0.029520 |
 | Qwen4-35B-A3B-Uncensored-Q4_K_M | `start-qwen4.sh` settings, `-c 512` | `-ub 1` | 0.014305 ± 0.001437 |
+
+The 9B and the Gemma 4 `-ub 2` figures were measured on the shipped image, the others on the build before it, whose
+digits the shipped image repeats wherever both ran the same configuration
+([`r6.md`](migration/results/r6.md), [`perf3.md`](migration/results/perf3.md)). For the MoE models the digits also
+depend on the VRAM free at load: the expert cache takes what the fit leaves, so a desktop session moves which experts
+the card computes, and with them the rounding.
 
 The Gemma 4 figure is higher for a known reason. On chat text with real control tokens, Gemma 4 is ill-conditioned
 right after its turn markers: it amplifies differences of a few tenths of a percent, which every backend has against
@@ -771,20 +798,22 @@ short prompts, a 2k and an 8k prompt) through Ollama or llama-server and writes 
 
 ### Speed of the shipped image
 
-Headless (no desktop), means of two rounds, thinking off, greedy. "Short" is the mean generation speed over six short
-answers; "2k" and "8k" are the prompt read and the generation after it, in tok/s. Gemma 4 and Qwen3.6 35B-A3B run
-through Ollama with `start-ollama.sh` and their expert lists, the 9B through Ollama, all with a q8_0 KV cache;
-Qwen4-35B-A3B through `start-qwen4.sh` ([`m2.md`](migration/results/m2.md); the Gemma 4 row with patches 163-166,
-[`gfuse.md`](migration/results/gfuse.md)).
+Headless (no desktop), one round, thinking off, greedy. "Short" is the mean generation speed over six short answers;
+"2k" and "8k" are the prompt read and the generation after it, in tok/s. Gemma 4 and Qwen3.6 35B-A3B run through
+Ollama with `start-ollama.sh` and their expert lists, the 9B through Ollama, all with a q8_0 KV cache;
+Qwen4-35B-A3B through `start-qwen4.sh` ([`perf3.md`](migration/results/perf3.md), which also has the figures of
+the image before it, measured in the same session).
 
 | Model file, context | Short | 2k read | Gen after 2k | 8k read | Gen after 8k | Peak MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k | 34.52 | 456.3 | 38.67 | 412.1 | 37.26 | 7,604 |
-| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 35.44 | 604.1 | 38.24 | 575.1 | 37.93 | 7,596 |
-| Qwen3.5-9B-Heretic-Q4_K_M, 32k | 32.72 | 271.9 | 32.31 | 263.4 | 31.89 | 6,260 |
-| Qwen3.5-9B-Heretic-Q4_K_M, 32k, MTP (`draft_num_predict 1`) | 43.34 | 252.8 | 39.16 | 246.0 | 45.66 | 7,148 |
-| Qwen4-35B-A3B-Uncensored-Q4_K_M, 32k, `DRAFT=0` | 27.09 | 400.6 | 29.03 | 402.8 | 27.03 | 7,543 |
-| Qwen4-35B-A3B-Uncensored-Q4_K_M, 32k, MTP (default) | 31.54 | 364.1 | 32.20 | 365.3 | 30.13 | 7,909 |
+| Gemma 4 26B-A4B heretic-ara i1-Q4_K_M, 64k | 36.07 | 450.5 | 41.35 | 410.6 | 39.70 | 7,587 |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 40.58 | 602.8 | 45.63 | 572.5 | 44.21 | 7,594 |
+| Qwen3.5-9B-Heretic-Q4_K_M, 32k | 36.14 | 281.4 | 35.65 | 273.8 | 34.80 | 6,215 |
+| Qwen3.5-9B-Heretic-Q4_K_M, 32k, MTP (`draft_num_predict 1`) | 49.48 | 260.7 | 44.55 | 254.0 | 50.03 | 6,762 |
+| Qwen4-35B-A3B-Uncensored-Q4_K_M, 32k, MTP (default) | 33.64 | 363.1 | 36.31 | 352.9 | 32.69 | 7,818 |
+
+With `DRAFT=0`, Qwen4-35B-A3B last measured 27.09 short, 400.6 read at 2k and 402.8 at 8k on an earlier build of the
+image ([`m2.md`](migration/results/m2.md)); patches 170-186 and the runtime change were measured with the drafter on.
 
 Against the last 6.4.4 image, measured the same way ([`BASELINE.md`](migration/BASELINE.md); the 6.4.4 rows went
 through Ollama 0.35.1, and its 9B row through llama-server rather than Ollama, so the comparison is good to a few
@@ -792,15 +821,17 @@ percent):
 
 | Model | 6.4.4: short / 2k read / 8k read | 10.2: short / 2k read / 8k read |
 | --- | --- | --- |
-| Gemma 4 26B-A4B, 64k | 31.32 / 450.6 / 398.5 | 34.52 / 456.3 / 412.1 |
-| Qwen3.6 35B-A3B, 32k | 36.19 / 596.9 / 568.3 | 35.44 / 604.1 / 575.1 |
-| Qwen3.5 9B, 32k | 31.41 / 263.7 / 254.7 | 32.72 / 271.9 / 263.4 |
+| Gemma 4 26B-A4B, 64k | 31.32 / 450.6 / 398.5 | 36.07 / 450.5 / 410.6 |
+| Qwen3.6 35B-A3B, 32k | 36.19 / 596.9 / 568.3 | 40.58 / 602.8 / 572.5 |
+| Qwen3.5 9B, 32k | 31.41 / 263.7 / 254.7 | 36.14 / 281.4 / 273.8 |
+| Qwen3.5 9B, 32k, MTP | 31.89 / 254.6 / 244.7 | 49.48 / 260.7 / 254.0 |
 
 Qwen4-35B-A3B does not run on the 6.4.4 stack's llama.cpp. On 10.2 the HIP build beats llama.cpp's Vulkan build on the
 same card (2.6k prompt 280 against 171 tok/s, measured before patches 156-162; [`b9.md`](migration/results/b9.md)).
 
-The Qwen3.5 9B Modelfile ships with `draft_num_predict 0`; setting 1 gives the MTP row above (+32% on short answers,
-prompt reads 7% slower, about 900 MiB more VRAM).
+The Qwen3.5 9B Modelfile ships with `draft_num_predict 0`; setting 1 gives the MTP row above: +37% on short answers,
++25% and +44% after the 2k and 8k prompts, prompt reads 7% slower, about 550 MiB more VRAM. It fits beside a desktop
+(565 MiB free at peak with 950 MiB held), so it is a per-use choice.
 
 ### Known issues
 
@@ -811,8 +842,8 @@ prompt reads 7% slower, about 900 MiB more VRAM).
   staged path; the output is still right. `use_mmap false` avoids it.
 - Rare stalls of about a second on a host that has been up for a long time:
   [host caveats](#host-memory-compaction-and-queue-eviction-stalls).
-- Patch 116 does not match llama.cpp b12973's MoE graph and so does not run; that costs about 120 extra dispatches per
-  Qwen3.6 35B-A3B token.
+- Patch 116 does not take Qwen3.6 35B-A3B's last layer, whose MoE tail ends in the output norm instead of the next
+  layer's norm ([`gfuse.md`](migration/results/gfuse.md)).
 - Patch 159 moves Qwen4-35B-A3B's one-token KL divergence from 0.013506 to 0.014305, within one standard error; which
   of its lookups sees more than one row per batch is not traced ([`m2.md`](migration/results/m2.md)).
 - With Qwen Code, small models (Qwen2.5-Coder 7B, Qwen3 8B) call tools badly or not at all; the 35B MoE models read,

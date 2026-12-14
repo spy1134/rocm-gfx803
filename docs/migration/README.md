@@ -42,7 +42,8 @@ tables.
 | R3 | 0008 off by default | [r3.md](results/r3.md) | Full card gate passes |
 | R4 | LLVM 0010 (mad24 for Q4_K matmul) | [r4.md](results/r4.md) | Full card gate passes; q4_K at 9-33 columns back to 6.4.4's time |
 | R5 | ROCR SDMA blit and private paged host memory in the base | [sdma.md](results/sdma.md), [hostmem.md](results/hostmem.md) | Full card gate passes; LLM parity with the baseline |
-| R6 | ROCclr producers-only slot in the base; 170 and 175 in the Ollama image (branch perf2) | [r6.md](results/r6.md) | OPEN: LLM side bit-identical and 4-20% faster generation; SDXL run2 diverged and one fp32 conv backward case is wrong, under investigation |
+| R6 | ROCclr producers-only slot in the base; 170 and 175 in the Ollama image (branch perf2) | [r6.md](results/r6.md) | Passed: LLM side bit-identical and 4-20% faster generation; the SDXL divergence did not reproduce (21 of 21), the fp32 conv backward case is an older bug (CV); the base ships as `rocm-gfx803:rocm10.2` |
+| perf3 | Shipped image: R6 base with 170, 175, 176, 177, 181, 182, 186 | [perf3.md](results/perf3.md) | Gate passes (KLD digits equal to the reference); generation +4.5-15% short, +7-20% after 2k against perf1; Qwen3.5 9B MTP fits beside a desktop (565 MiB free) |
 | SDMA | ROCR SDMA blit for GFX7/8 | [sdma.md](results/sdma.md) | Copies overlap kernels again; Gemma 4 2k read 460.7 tok/s |
 | HOSTMEM | libhsakmt paged host memory `MAP_PRIVATE` | [hostmem.md](results/hostmem.md) | Second-long queue evictions in prompt reads 8 to 0 of 132 requests |
 | B1 | Unpatched llama.cpp b12734 | [b1.md](results/b1.md) | 21004/21004 operator tests; prompts at 5-22% of baseline speed |
@@ -63,12 +64,12 @@ tables.
 | M2 | P2, P3 and 159 in the shipped image | [m2.md](results/m2.md) | Correct; the shipped image |
 | GF | Gemma 4 decode dispatches (163-166) | [gfuse.md](results/gfuse.md) | Same bits; Gemma 4 generation 7-9% faster |
 | DFT2 | Gemma 4 drafter memory (167, draft-fit-pad) | [dft2.md](results/dft2.md) | Drafter uses 434 MiB, not 939; still off, because with 163-166 its two-token verify loses after long prompts |
-| MV | One-token mat-vec bandwidth per weight format; short rows (170) | [mv.md](results/mv.md) | Same bits; expert down kernels 12-35% faster, generation up to 1%; not shipped yet |
-| HS | Host side: Ollama overhead, sampler, CPU experts; penalties sampler by id (175) | [host.md](results/host.md) | Same text; Qwen generation through Ollama 6-8% faster; not shipped yet |
-| LN | Idle time between decode kernels (ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only where a stale line can exist (`patches/clr`): probes pass, same text, generation +3.6-8.7%; not in an image yet |
-| MT | Speculative decoding's 2-4 token verify batch: mat-vec fusions at 2-4 columns (176), paired dots in the small-batch MoE kernel (177) | [mtok.md](results/mtok.md) | Same bits; Qwen3.5 9B with MTP +2.5%; the Gemma 4 drafter still loses after a prompt; not shipped yet |
-| MF | Patch 106's fp32 weight copy shared by all contexts (186) | [mf.md](results/mf.md) | Same bits and speed; Qwen3.5 9B with MTP peaks 443 MiB lower, so its MTP head can ship on once the run beside the desktop confirms it; not shipped yet |
-| PK | Chat-length prompts: per-type threshold for the fp32 MoE tiles (181), dense products on the same tiles (182) | [pk.md](results/pk.md) | Qwen3.5 9B chat turns 1.15-1.5x faster, 440-465-token MoE turns 3-7%; reads and generation level; not bit-identical (fp32 activations), KL divergence level except Gemma 4 at 128 tokens (= its shipped long-prompt path); not shipped yet |
+| MV | One-token mat-vec bandwidth per weight format; short rows (170) | [mv.md](results/mv.md) | Same bits; expert down kernels 12-35% faster, generation up to 1%; shipped in perf3 |
+| HS | Host side: Ollama overhead, sampler, CPU experts; penalties sampler by id (175) | [host.md](results/host.md) | Same text; Qwen generation through Ollama 5-8% faster; shipped in perf3 |
+| LN | Idle time between decode kernels (ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only where a stale line can exist (`patches/clr`): probes pass, same text, generation +3.6-8.7%; in the R6 base, shipped in perf3 |
+| MT | Speculative decoding's 2-4 token verify batch: mat-vec fusions at 2-4 columns (176), paired dots in the small-batch MoE kernel (177) | [mtok.md](results/mtok.md) | Same bits; Qwen3.5 9B with MTP +2.5%; the Gemma 4 drafter still loses after a prompt; shipped in perf3 |
+| MF | Patch 106's fp32 weight copy shared by all contexts (186) | [mf.md](results/mf.md) | Same bits and speed; Qwen3.5 9B with MTP peaks 443 MiB lower, and beside a desktop it keeps 565 MiB free; shipped in perf3, the head stays a user setting |
+| PK | Chat-length prompts: per-type threshold for the fp32 MoE tiles (181), dense products on the same tiles (182) | [pk.md](results/pk.md) | Qwen3.5 9B chat turns 1.15-1.5x faster, 440-465-token MoE turns 3-7%; reads and generation level; not bit-identical (fp32 activations), KL divergence level except Gemma 4 at 128 tokens (= its shipped long-prompt path); shipped in perf3 |
 | CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
@@ -92,21 +93,23 @@ D1-D13 are in [ROADMAP.md](ROADMAP.md) section 5. In one line each:
 
 ## Parity: the shipped image against the 6.4.4 baseline
 
-Headless, tok/s. Baseline from [BASELINE.md](BASELINE.md); shipped image (M2) from [m2.md](results/m2.md), through
-Ollama 0.40.21. The baseline's Gemma 4 and 35B rows went through Ollama 0.35.1, its 9B rows through llama-server.
+Headless, tok/s. Baseline from [BASELINE.md](BASELINE.md); shipped image (perf3) from [perf3.md](results/perf3.md),
+through Ollama 0.40.21, one round. The baseline's Gemma 4 and 35B rows went through Ollama 0.35.1, its 9B rows
+through llama-server.
 
 | Model | Generation, short set | 2k prompt read | 8k prompt read |
 | --- | --- | --- | --- |
-| Gemma 4 26B-A4B (64k tag) | 31.32 -> 32.53 | 450.6 -> 460.9 | 398.5-414.0 -> 412.5 |
-| Qwen3.6 35B-A3B (32k tag) | 36.19 -> 35.44 | 596.9 -> 604.1 | 568.3 -> 575.1 |
-| Qwen3.5 9B | 31.41 -> 32.72 | 263.7 -> 271.9 | 254.7 -> 263.4 |
-| Qwen3.5 9B, MTP n1 | 31.89 -> 43.34 | 254.6 -> 252.8 | 244.7 -> 246.0 |
-| Qwen4-35B-A3B, MTP | (no 6.4.4 build) 31.54 | 364.1 | 365.3 |
+| Gemma 4 26B-A4B (64k tag) | 31.32 -> 36.07 | 450.6 -> 450.5 | 398.5-414.0 -> 410.6 |
+| Qwen3.6 35B-A3B (32k tag) | 36.19 -> 40.58 | 596.9 -> 602.8 | 568.3 -> 572.5 |
+| Qwen3.5 9B | 31.41 -> 36.14 | 263.7 -> 281.4 | 254.7 -> 273.8 |
+| Qwen3.5 9B, MTP n1 | 31.89 -> 49.48 | 254.6 -> 260.7 | 244.7 -> 254.0 |
+| Qwen4-35B-A3B, MTP | (no 6.4.4 build) 33.64 | 363.1 | 352.9 |
 
-KL divergence against CPU logits (baseline at the default batch, M2 at `-ub 1`): Qwen3.5 9B 0.003833 -> 0.003818, Qwen3.6 35B 0.005327 -> 0.005219, Gemma 4 0.029214
-on the chat stream with control tokens (the 6.4.4 libraries: 0.035110 on that stream), Qwen4 0.014305. The 35B's
-generation is 1-2% above the baseline in the llama-server run on R5 and 2% under it in this Ollama run. The full
-tables, with configs and the R5 llama-server run, are in [ROADMAP.md](ROADMAP.md) section 4.
+KL divergence against CPU logits (baseline at the default batch, the shipped image at `-ub 1` unless noted): Qwen3.5
+9B 0.003833 -> 0.003779 (default batch), Qwen3.6 35B 0.005327 -> 0.005219, Gemma 4 0.028398 on the chat stream with
+control tokens (the 6.4.4 libraries: 0.035110 on that stream), Qwen4 0.014305. The tables of the first parity run,
+with configs and the R5 llama-server run, are in [ROADMAP.md](ROADMAP.md) section 4; [m2.md](results/m2.md) has the
+M2 image's figures.
 
 ## What is not in the archive
 
