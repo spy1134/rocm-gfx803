@@ -42,6 +42,7 @@ tables.
 | R3 | 0008 off by default | [r3.md](results/r3.md) | Full card gate passes |
 | R4 | LLVM 0010 (mad24 for Q4_K matmul) | [r4.md](results/r4.md) | Full card gate passes; q4_K at 9-33 columns back to 6.4.4's time |
 | R5 | ROCR SDMA blit and private paged host memory in the base | [sdma.md](results/sdma.md), [hostmem.md](results/hostmem.md) | Full card gate passes; LLM parity with the baseline |
+| R6 | ROCclr producers-only slot in the base; 170 and 175 in the Ollama image (branch perf2) | [r6.md](results/r6.md) | OPEN: LLM side bit-identical and 4-20% faster generation; SDXL run2 diverged and one fp32 conv backward case is wrong, under investigation |
 | SDMA | ROCR SDMA blit for GFX7/8 | [sdma.md](results/sdma.md) | Copies overlap kernels again; Gemma 4 2k read 460.7 tok/s |
 | HOSTMEM | libhsakmt paged host memory `MAP_PRIVATE` | [hostmem.md](results/hostmem.md) | Second-long queue evictions in prompt reads 8 to 0 of 132 requests |
 | B1 | Unpatched llama.cpp b12734 | [b1.md](results/b1.md) | 21004/21004 operator tests; prompts at 5-22% of baseline speed |
