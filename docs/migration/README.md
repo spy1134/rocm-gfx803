@@ -66,6 +66,7 @@ tables.
 | HS | Host side: Ollama overhead, sampler, CPU experts; penalties sampler by id (175) | [host.md](results/host.md) | Same text; Qwen generation through Ollama 6-8% faster; not shipped yet |
 | LN | Idle time between decode kernels (ROCclr change) | [launch.md](results/launch.md) | Cache-maintenance slot only where a stale line can exist (`patches/clr`): probes pass, same text, generation +3.6-8.7%; not in an image yet |
 | MT | Speculative decoding's 2-4 token verify batch: mat-vec fusions at 2-4 columns (176), paired dots in the small-batch MoE kernel (177) | [mtok.md](results/mtok.md) | Same bits; Qwen3.5 9B with MTP +2.5%; the Gemma 4 drafter still loses after a prompt; not shipped yet |
+| MF | Patch 106's fp32 weight copy shared by all contexts (186) | [mf.md](results/mf.md) | Same bits and speed; Qwen3.5 9B with MTP peaks 443 MiB lower, so its MTP head can ship on once the run beside the desktop confirms it; not shipped yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions
