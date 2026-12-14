@@ -1,0 +1,88 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the grouped fp32
+GEMM of patches 118 and 148 takes a MUL_MAT_ID from a per-type number of
+tokens per expert instead of one threshold of 16.
+gfx803-specific: engages only on GCN4 (cc == GGML_CUDA_CC_GCN4), as 118.
+
+WHY
+---
+A chat turn of 100 to 500 new tokens gives each expert of a 128- or
+256-expert MoE 4 to 30 tokens on average. Below 16, the threshold 118 chose
+on ROCm 6.4.4, those MUL_MAT_IDs run on mmq. On ROCm 10.2 mmq's Q4_K tiles
+at 16 or more columns and its Q8_0 tiles are slower than on 6.4.4 (the Q4_K
+J16 kernels keep 164 bytes of scratch per lane; Q8_0 runs 13-20% more
+instructions in its hot loop), and the fp32 tiles overtake them much
+earlier. rocprof of 450-tokens chat prompts on mt-ollama:fin: Qwen3.6
+35B-A3B spends 407 ms of 1,523 ms in mmq's Q4_K J16 MoE kernels (gate and
+up, 256 experts, 14 tokens per expert); Qwen 4 35B-A3B 387 ms of 2.67 s;
+Gemma 4 26B-A4B at 156 tokens (10 per expert) 205 ms in Q4_K and 137 ms in
+Q5_0 and Q8_0 mmq of 1.15 s.
+
+test-backend-ops perf MUL_MAT_ID on an RX 590, the fp32 tiles forced on
+against mmq, two rounds (us per call, mmq / fp32 tiles), at the models'
+expert shapes:
+- Gemma 4 gate_up, Q4_K, 128 experts, 1408 x 2816: 6 tokens per expert
+  (96 tokens) 0.98, 8 (128) 1.19, 12 (192) 1.34, 16 (256) 1.44.
+- Gemma 4 down, Q8_0, 2816 x 704: 1 token per expert (16 tokens) 1.21,
+  4 (64) 1.26, 8 (128) 1.65, 16 (256) 2.01.
+- Gemma 4 down, Q5_0: 6 per expert 0.96, 8 1.16, 12 1.76.
+- Qwen3.6 gate/up, Q4_K, 256 experts, 512 x 2048: 6 per expert (192
+  tokens) 0.98, 8 (256) 1.19, 10 (320) 1.35, 14 (457) 1.44.
+- Qwen3.6 down, Q6_K, 2048 x 512: 1-8 per expert 0.49-0.64 (mmq twice as
+  fast), 16 (512 tokens) 0.99, 24 (768) 1.16.
+So the crossover is about one token per expert for Q8_0, eight for Q4_K and
+Q5_0, and 16 (unchanged) for Q6_K.
+
+End to end (llama-server on mt-ollama:fin with the development libraries
+mounted, the shipped settings of each model, headless, two rounds with the
+order swapped, four requests per size), prompt time with the patch over
+without: 440-465-token chat turns Qwen3.6 35B-A3B 0.95, Qwen 4 35B-A3B
+0.97, Gemma 4 26B-A4B 0.99; 159-166 tokens (Gemma 4 at 10 tokens per
+expert) and 2k reads 1.00; generation unchanged. In turns of 60 or fewer
+tokens only Gemma 4's Q8_0 down experts (3-4 tokens per expert) move to
+the fp32 tiles; the difference is within the noise.
+
+WHAT
+----
+mmid_f32_min_avg_tokens(type) replaces MMID_F32_MIN_AVG_TOKENS: 1 for Q8_0,
+8 for Q4_K and Q5_0, 16 otherwise. Below the threshold mmq keeps the call,
+as before; nothing else changes. The fp32 tiles compute with fp32
+activations where mmq rounds them to 8 bits, so the logits of such batches
+move by rounding.
+
+diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
+--- a/ggml/src/ggml-cuda/mmid-f32.cuh
++++ b/ggml/src/ggml-cuda/mmid-f32.cuh
+@@ -10,10 +10,20 @@
+ #define MMID_F32_NW 4   // waves per block, 16 tokens each
+ #define MMID_F32_KT 32  // K values per LDS stage: one Q4_K sub-block, one Q6_K scale pair, one Q5_0 or Q8_0 block
+ 
+-// Below this many tokens per expert on average most tiles hold one partly
+-// filled wave of 16 tokens, so the dequantization, done once per tile, is
+-// spread over too few multiply-adds to beat mmq.
+-#define MMID_F32_MIN_AVG_TOKENS 16
++// Below a type's number of tokens per expert on average most tiles hold one
++// partly filled wave of 16 tokens, so the dequantization, done once per tile,
++// is spread over too few multiply-adds to beat mmq. mmq's cost per product
++// differs by type on GCN4, its Q8_0 and Q4_K tiles being the slowest, so the
++// crossover differs too: the fp32 tiles win from one token per expert for
++// Q8_0, from eight for Q4_K and Q5_0, and only from about 16 for Q6_K.
++static int mmid_f32_min_avg_tokens(const ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_Q8_0: return 1;
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_0: return 8;
++        default:             return 16;
++    }
++}
+ 
+ static __device__ __forceinline__ float mmid_f32_half(const uint32_t bits) {
+     return (float) __builtin_bit_cast(_Float16, (uint16_t) bits);
+@@ -399,7 +409,7 @@
+ 
+     const int64_t n_expert_used = ids->ne[0];
+     const int64_t ne_get_rows   = ne12*n_expert_used;
+-    if (ne_get_rows < MMID_F32_MIN_AVG_TOKENS*ne02) {
++    if (ne_get_rows < mmid_f32_min_avg_tokens(src0->type)*ne02) {
+         return false;
+     }
+ 

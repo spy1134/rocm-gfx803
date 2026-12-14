@@ -97,3 +97,6 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 177	hip	ggml/src/ggml-cuda/mmvq.cu	getenv("GGML_CUDA_GCN4_MMVQ_MOE_PAIRS")	1
 175	cpu	src/llama-sampler.cpp	only the at most penalty_last_n	1
 175	hip	src/llama-sampler.cpp	only the at most penalty_last_n	1
+181	hip	ggml/src/ggml-cuda/mmid-f32.cuh	static int mmid_f32_min_avg_tokens(	1
+182	hip	ggml/src/ggml-cuda/mmq.cu	static bool ggml_cuda_mul_mat_dense_f32_wins(	1
+182	hip	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_mul_mat_dense_f32(ctx, src0, src1, dst)	1
