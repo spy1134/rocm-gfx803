@@ -75,6 +75,7 @@ tables.
 | KV4 | Qwen4 with a q4_0 KV cache; gfx803 decode attention reads q4_0 and the query as float4 (190) | [kv4.md](results/kv4.md) | Correct, q8_0 bits unchanged; Qwen4 128k q4_0 with MTP 20.4 tok/s at 127k deep (12.0 without 190); Gemma 4 level at every depth; ready to ship |
 | PROJ | OpenUncensored's Qwen4 edit as a projection of layer outputs instead of a LoRA (191) | [proj.md](results/proj.md) | KLD 0.0499 = LoRA's 0.0500; generation -1.7 to -2.7% (LoRA -26 to -35%); expert list stays on; per-request scale; scale 0 = stock bits |
 | CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
+| B27 | No slot behind the mat-vec kernels: MTYPE_NC descriptors (168), proved by the runtime's code scan (`patches/clr`) | [b27.md](results/b27.md) | Same bits; generation +0-2.7% (Qwen3.6 35B +2.6% after a prompt, Gemma 4 +1.4-1.8%, Qwen4 and 9B ~1%); in the R7 base and image (r7.md) |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions

@@ -27,12 +27,35 @@ rocm-gfx803:rocm10.2) plus tcprod.hip, written for this change.
     while KFD evicted and restored the process's queues (34-35 s of
     evictions per run); control 300 of 300.
   * tools/gate/runtime: loadpaths 1,000 trials 0 stale in all cells (control:
-    buffer loads with NV clear 299 of 300, scalar buffer loads 296 of 300);
+    buffer loads with MTYPE_NC_NV 299 of 300, scalar buffer loads 296 of 300);
     splitk 0 of 5,529,600 elements wrong; tcgraph (direct launches and graph
     replays, multi-stream) 0 of 1,000 each; tccross (host copies and a
     kernel reader on a second stream after an event, 4 KiB to 1 MiB) 0.
   The two ways a queue leaves its hardware queue (idle release to the pool,
   and the switch of a HIP graph stream) have no probe of their own.
+
+  The proof of MTYPE_NC descriptors, 2026-12-13, scratch libamdhip64 md5
+  936bb9f2 mounted over rocm-gfx803:rocm10.2-r6 and mt-ollama:fin:
+  * the decoder agrees with llvm-objdump on instruction boundaries and
+    written SGPRs over 8.2 M instructions (the gfx803 code objects of
+    libggml-hip.so and rocBLAS); 34 assembled test kernels (definitions on
+    one of two paths, overwrites by SALU, SMEM, readlane, VOPC and VOP3b
+    carry-outs, s_movreld, loops, 32- and 64-bit copies, MTYPE 2, stores,
+    atomics, format loads, tbuffer, s_buffer_load, calls, scratch) give the
+    expected answer, 34 of 34. With llama.cpp patch 168 all 59 mat-vec
+    kernels are cleared; without it they stay counted.
+  * tcprod: buffer loads through an MTYPE_NC literal descriptor (ncload),
+    the page rewritten by the host or the GPU, read back by a flat-load
+    kernel: 0 of 2,000 stale on each of the five allocation kinds, with
+    CLR_GFX8_TC_INVALIDATE=0 too; the same with the MTYPE_NC_NV keeper
+    instead of ncload (control): 300 of 300. Cross-stream (xqnc, xqlnc):
+    0 of 200,000 on 8 streams, also under queue eviction (32 s), and 0 of
+    20,000 with the fix off; control 300 of 300. All earlier cells,
+    loadpaths, splitk, tcgraph and tccross as above.
+  * llama.cpp with patch 168: test-backend-ops and KL divergence carry the
+    digits of the build without it; generation through Ollama +1.4-1.8%
+    (Gemma 4), +2.6-2.7% after a prompt (Qwen3.6 35B), +0.6-1.1% (Qwen4,
+    Qwen3.5 9B), greedy texts identical (patch 168's header).
 
   End to end, llama-server in rocm-gfx803-ollama:latest (bbd643ebf304) with
   the Ollama tags' arguments, hot expert lists and three prefetch slots, two
@@ -56,28 +79,46 @@ per token, so the slot is 5 to 12 percent of every token.
 
 The slot is needed only where a stale line can exist. The lines that survive
 a dispatch boundary on gfx8 are the ones a buffer instruction (MUBUF, MTBUF,
-scalar buffer load) fetched or stored through a descriptor with word3 bit 27
-(NV) clear. Flat and global loads, flat stores and atomics, and s_load leave
-no line that a later dispatch can read stale (tools/tc-staleness/loadpaths.hip
-and the tcprod cells above, each with the fix switched off as the control),
-although any later load, a flat one too, can hit a line that a buffer
-instruction left. A kernel whose code has no buffer instruction cannot leave
-such a line, so a dispatch that follows only kernels like that needs no
-slot. In llama.cpp decode the only kernels with buffer instructions are the
-gfx803 mat-vec kernels (about a quarter of the dispatches), so most
-dispatches lose the slot.
+scalar buffer load) fetched or stored through a descriptor whose MTYPE
+(word3 bits 29:27) is 0, MTYPE_NC_NV: non-volatile lines, which the
+volatile-only invalidate (buffer_wbinvl1_vol) keeps. Flat and global loads
+(the aperture's MTYPE_NC), buffer loads through a descriptor with MTYPE 1
+(MTYPE_NC), flat stores and atomics, and s_load leave no line that a later
+dispatch can read stale (tools/tc-staleness/loadpaths.hip and the tcprod
+cells above, each with the fix switched off as the control), although any
+later load, a flat one too, can hit a line that an MTYPE_NC_NV instruction
+left. A kernel whose code has no buffer instruction, or only buffer loads
+through MTYPE_NC descriptors, cannot leave such a line, so a dispatch that
+follows only kernels like that needs no slot. In llama.cpp decode the gfx803
+mat-vec kernels are the only kernels with buffer instructions; with
+patches/ollama/llama-cpp/168-* their descriptors carry MTYPE_NC, so decode
+dispatches need no slot at all.
 
 WHAT
 ----
-  * Program::setKernels scans each gfx8 code object once. A kernel counts as
-    able to keep lines if its code has a MUBUF (other than buffer_wbinvl1 and
-    buffer_wbinvl1_vol, which only invalidate and which LLVM emits for every
-    acquire), MTBUF or MIMG instruction, a scalar buffer load, a scalar store
-    or s_dcache_wb, or a call (s_setpc_b64, s_swappc_b64), since a call hides
-    its callee. Every dword is tested, so a literal or the second dword of a
-    64-bit instruction can only make a kernel count as able, never hide an
-    instruction. Kernels that were not scanned (no .symtab, a file-descriptor
-    load, a compressed bundle) count as able.
+  * Program::setKernels scans each gfx8 code object once. Each function is
+    decoded from its first instruction. A kernel counts as able to keep lines
+    if its code has a MUBUF store or atomic, a MUBUF format load, an MTBUF or
+    MIMG instruction, a scalar buffer load, a scalar store or s_dcache_wb, or
+    a call (s_setpc_b64, s_swappc_b64), since a call hides its callee. A MUBUF
+    load (buffer_load_ubyte to buffer_load_dwordx4) does not count only if the
+    scan proves the SGPR that holds word3 of its descriptor to be a constant
+    with MTYPE_NC on every path from the kernel entry to the load: the
+    control-flow graph comes from the scalar branches, and walking back from
+    the load the SGPR must be set by an s_mov_b32 of a literal with MTYPE 1,
+    possibly through s_mov_b32 / s_mov_b64 copies, with no other instruction
+    that may write it in between (each instruction's written SGPRs are taken
+    as a superset; a relative move s_movreld counts as writing all of them).
+    A descriptor from the kernel arguments, from memory or from a VALU result,
+    as for scratch, is not proven. buffer_wbinvl1 and buffer_wbinvl1_vol only
+    invalidate and do not count. A function the decoder cannot follow (an
+    unknown encoding, s_cbranch_join or the fork instructions, s_rfe, a branch
+    out of the function) falls back to testing every dword for these
+    encodings, where a literal or the second dword of a 64-bit instruction can
+    only make a kernel count as able, never hide an instruction. Kernels that
+    were not scanned (no .symtab, a file-descriptor load, a compressed bundle)
+    count as able. AMD_LOG_LEVEL=3 with the code log mask (16384) prints the
+    counts per code object.
   * When a kernel that can keep lines is dispatched, its queue is listed on
     the device. The next slot on that queue (ahead of its next kernel, in
     releaseGpuMemoryFence() or at an event record) lands after the kernel in
@@ -253,15 +294,17 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocmemory.cpp b/projects/clr/rocclr/d
 diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/device/rocm/rocprogram.cpp
 --- a/projects/clr/rocclr/device/rocm/rocprogram.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocprogram.cpp
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,9 @@
  #include <string>
  #include <vector>
  #include <cstring>
 +#include <unordered_map>
++#include <initializer_list>
++#include <utility>
  #include <fstream>
  #include <sstream>
  #include <iostream>
-@@ -220,6 +221,82 @@
+@@ -220,6 +223,292 @@
    return true;
  }
  
@@ -277,11 +320,217 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
 +constexpr uint8_t kSttFunc = 2;
 +}  // namespace
 +
-+// gfx8 encodings. A kernel keeps cache lines past its dispatch through a MUBUF/MTBUF load or an
-+// SMEM buffer load whose descriptor has word3 bit 27 clear (tools/tc-staleness/loadpaths.hip).
-+// Image instructions and scalar stores have no probe behind them, so they count as well; a call
-+// hides its callee's code. Every instruction starts on a dword, so testing every dword can only
-+// add false positives (a VOP3 second dword or a literal), never miss an instruction.
++// gfx8 (GCN3) encodings. Lines outlive a dispatch only when a buffer instruction moves them through a
++// descriptor whose MTYPE (word3 bits 29:27) is MTYPE_NC_NV, non-volatile: buffer_wbinvl1_vol keeps them.
++// Flat loads (the aperture's MTYPE_NC) and buffer loads with MTYPE_NC leave no line a later dispatch
++// can hit (tools/tc-staleness/loadpaths.hip, tools/gate/runtime/tcprod.hip). So a kernel counts as
++// unable to keep lines when it has no buffer, typed-buffer, image or scalar-buffer instruction and no
++// scalar store or call, except buffer loads through a descriptor whose word3 the scan proves to be a
++// constant with MTYPE_NC: every path from the kernel entry to the load defines that SGPR by an s_mov
++// of such a literal, directly or through s_mov copies. Anything the scan cannot follow (an encoding it
++// does not know, indirect control flow, an SGPR written by a load, a VALU result or a relative move)
++// leaves the kernel counted as able to keep lines.
++namespace gfx8scan {
++
++constexpr uint32_t kSgprs = 102;  // s0..s101; flat_scratch, xnack_mask and vcc follow
++constexpr uint32_t kMtypeNc = 1;
++
++enum : uint8_t { kOther, kMovLit, kMovSgpr, kMov64Sgpr, kBufLoad };
++
++struct Insn {
++  uint32_t off;        // dword offset in the function
++  uint8_t ndw;         // dwords
++  uint8_t kind;
++  bool keeps;          // may keep lines whatever its operands
++  bool unknown;        // the scan cannot follow it
++  bool fall;           // control may reach the next instruction
++  bool all;            // may write any SGPR
++  uint8_t wlo, wcnt;   // SGPRs written: [wlo, wlo + wcnt), a superset
++  uint8_t dst, src;    // kMovLit/kMovSgpr/kMov64Sgpr: destination, source SGPR; kBufLoad: srsrc base
++  uint32_t lit;        // kMovLit literal
++  bool branch;         // may jump to target
++  int32_t target;      // branch target, in dwords from this instruction
++};
++
++static bool InList(uint32_t op, std::initializer_list<uint32_t> l) {
++  for (uint32_t v : l) if (v == op) return true;
++  return false;
++}
++
++// One instruction at w[0], n dwords left. Returns false for an encoding the scan does not know.
++static bool Decode(const uint32_t* w, size_t n, Insn& in) {
++  const uint32_t a = w[0];
++  in.ndw = 1; in.kind = kOther; in.keeps = false; in.unknown = false; in.fall = true;
++  in.all = false; in.wlo = 0; in.wcnt = 0; in.dst = in.src = 0; in.lit = 0; in.branch = false; in.target = 0;
++  auto writes = [&](uint32_t lo, uint32_t cnt) { in.wlo = uint8_t(lo); in.wcnt = uint8_t(cnt); };
++  const uint32_t top6 = a >> 26;
++  if ((a >> 23) == 0x17Du) {                                             // SOP1
++    const uint32_t op = (a >> 8) & 0xFF, sdst = (a >> 16) & 0x7F, s0 = a & 0xFF;
++    in.ndw = 1 + (s0 == 255);
++    if (op == 0x1D || op == 0x1E) { in.keeps = true; in.fall = false; }  // s_setpc_b64, s_swappc_b64
++    if (op == 0x1F || op == 0x2E) in.unknown = true;                     // s_rfe_b64, s_cbranch_join
++    if (op == 0x2C || op == 0x2D) in.all = true;                         // s_movreld_b32/b64
++    // s_mov_b32, s_not_b32, s_brev_b32, s_bcnt1_i32_b32/b64, s_ff1_i32_b64, s_abs_i32 have 32-bit
++    // results; every other opcode counts as writing an SGPR pair
++    writes(sdst, InList(op, {0x00, 0x04, 0x08, 0x0C, 0x0D, 0x11, 0x30}) ? 1 : 2);
++    if (op == 0x00) {
++      in.dst = uint8_t(sdst);
++      if (s0 == 255 && n >= 2) { in.kind = kMovLit; in.lit = w[1]; }
++      else if (s0 < kSgprs) { in.kind = kMovSgpr; in.src = uint8_t(s0); }
++    } else if (op == 0x01 && s0 < kSgprs && (s0 & 1) == 0 && (sdst & 1) == 0) {
++      in.kind = kMov64Sgpr; in.dst = uint8_t(sdst); in.src = uint8_t(s0);
++    }
++  } else if ((a >> 23) == 0x17Eu) {                                      // SOPC
++    in.ndw = 1 + ((a & 0xFF) == 255 || ((a >> 8) & 0xFF) == 255);
++  } else if ((a >> 23) == 0x17Fu) {                                      // SOPP
++    const uint32_t op = (a >> 16) & 0x7F;
++    const int64_t simm = int16_t(a & 0xFFFF);
++    if (op == 0x01) in.fall = false;                                     // s_endpgm
++    if (op == 0x02) in.fall = false;                                     // s_branch
++    if (op == 0x02 || (op >= 0x04 && op <= 0x09) || (op >= 0x17 && op <= 0x1A)) {
++      in.branch = true;
++      in.target = int32_t(simm + 1);
++    }
++  } else if ((a >> 28) == 0xBu) {                                        // SOPK
++    const uint32_t op = (a >> 23) & 0x1F, sdst = (a >> 16) & 0x7F;
++    in.ndw = 1 + (op == 0x14);                                           // s_setreg_imm32_b32
++    if (op == 0x10) in.unknown = true;                                   // s_cbranch_i_fork
++    writes(sdst, InList(op, {0x00, 0x0E, 0x0F, 0x11}) ? 1 : 2);        // s_movk, s_addk, s_mulk, s_getreg
++  } else if ((a >> 30) == 2u) {                                          // SOP2
++    const uint32_t op = (a >> 23) & 0x7F, sdst = (a >> 16) & 0x7F;
++    in.ndw = 1 + ((a & 0xFF) == 255 || ((a >> 8) & 0xFF) == 255);
++    if (op == 0x29 || op == 0x2B) in.unknown = true;                     // s_cbranch_g_fork, s_rfe_restore
++    // add/sub/addc/subb, min/max, cselect, and/or/xor/andn2, shifts, mul_i32, bfe_u32 (all _b32,
++    // _i32, _u32); every other opcode counts as writing an SGPR pair
++    writes(sdst, InList(op, {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
++                             0x0E, 0x10, 0x12, 0x1C, 0x1E, 0x20, 0x24, 0x25}) ? 1 : 2);
++  } else if ((a >> 25) == 0x3Fu || (a >> 25) == 0x3Eu || (a >> 31) == 0u) {  // VOP1, VOPC, VOP2
++    const uint32_t s0 = a & 0x1FF;
++    bool extra = s0 == 255 || s0 == 0xF9 || s0 == 0xFA;                  // literal, SDWA, DPP
++    if ((a >> 25) == 0x3Fu) {
++      if (((a >> 9) & 0xFF) == 0x02) writes((a >> 17) & 0xFF, 1);        // v_readfirstlane_b32
++    } else if ((a >> 25) != 0x3Eu) {
++      // v_madmk/v_madak (f32, f16) carry a literal after the instruction
++      extra = extra || InList((a >> 25) & 0x3F, {0x17, 0x18, 0x24, 0x25});
++    }
++    in.ndw = 1 + extra;
++  } else if (top6 == 0x34u) {                                            // VOP3
++    in.ndw = 2;
++    const uint32_t op = (a >> 16) & 0x3FF;
++    if (op < 0x100) writes(a & 0xFF, 2);                                 // VOPC: SGPR pair result
++    else if (InList(op, {0x119, 0x11A, 0x11B, 0x11C, 0x11D, 0x11E, 0x1E0, 0x1E1, 0x1E8, 0x1E9}))
++      writes((a >> 8) & 0x7F, 2);                                        // carry or flag result
++    else if (op == 0x289 || op == 0x142) writes(a & 0xFF, 1);            // v_readlane, readfirstlane
++  } else if (top6 == 0x35u) {                                            // VINTRP
++  } else if (top6 == 0x36u || top6 == 0x37u || top6 == 0x31u) {          // DS, FLAT, EXP
++    in.ndw = 2;
++  } else if (top6 == 0x30u) {                                            // SMEM
++    in.ndw = 2;
++    const uint32_t op = (a >> 18) & 0xFF, sdata = (a >> 6) & 0x7F;
++    if (op <= 4) writes(sdata, 1u << op);                                // s_load_dword..x16
++    else if (op >= 8 && op <= 12) { writes(sdata, 1u << (op - 8)); in.keeps = true; }
++    else if ((op >= 16 && op <= 31) || op == 33 || op == 35) in.keeps = true;  // stores, s_dcache_wb
++    else if (op == 32 || op == 34) { }                                   // s_dcache_inv(_vol)
++    else writes(sdata, 16);
++  } else if (top6 == 0x38u) {                                            // MUBUF
++    in.ndw = 2;
++    const uint32_t op = (a >> 18) & 0x7F;
++    if (n >= 2 && op >= 0x10 && op <= 0x17) {                            // buffer_load_ubyte..dwordx4
++      in.kind = kBufLoad; in.src = uint8_t(((w[1] >> 16) & 0x1F) * 4);
++    } else if (op != 0x3E && op != 0x3F) {                               // buffer_wbinvl1(_vol)
++      in.keeps = true;
++    }
++  } else if (top6 == 0x3Au || top6 == 0x3Cu) {                           // MTBUF, MIMG
++    in.ndw = 2; in.keeps = true;
++  } else {
++    return false;
++  }
++  if (in.wlo + in.wcnt > kSgprs) {
++    in.wcnt = in.wlo < kSgprs ? uint8_t(kSgprs - in.wlo) : 0;
++  }
++  return in.ndw <= n;
++}
++
++// Does every path from the entry to instruction `at` define SGPR `reg` as a constant with
++// MTYPE_NC? Searches backwards over the predecessors. `seen` is all zero on entry and on return.
++static bool ProveNc(const std::vector<Insn>& ins, const std::vector<std::vector<uint32_t>>& preds,
++                    uint32_t at, uint32_t reg, std::vector<uint8_t>& seen) {
++  std::vector<std::pair<uint32_t, uint32_t>> work{{at, reg}};
++  std::vector<size_t> touched;
++  bool ok = true;
++  while (ok && !work.empty()) {
++    auto [p, r] = work.back();
++    work.pop_back();
++    if (r >= kSgprs) { ok = false; break; }
++    const size_t key = size_t(p) * kSgprs + r;
++    if (seen[key]) continue;
++    seen[key] = 1;
++    touched.push_back(key);
++    if (p == 0) { ok = false; break; }  // the value comes from the dispatch, not from this code
++    for (uint32_t q : preds[p]) {
++      const Insn& d = ins[q];
++      if (d.all) { ok = false; break; }
++      if (r < d.wlo || r >= uint32_t(d.wlo) + d.wcnt) {
++        work.push_back({q, r});
++      } else if (d.kind == kMovLit && d.dst == r) {
++        if (((d.lit >> 27) & 7) != kMtypeNc) { ok = false; break; }
++      } else if (d.kind == kMovSgpr && d.dst == r) {
++        work.push_back({q, d.src});
++      } else if (d.kind == kMov64Sgpr && (r == d.dst || r == d.dst + 1u)) {
++        work.push_back({q, d.src + (r - d.dst)});
++      } else {
++        ok = false;
++        break;
++      }
++    }
++  }
++  for (size_t key : touched) seen[key] = 0;
++  return ok;
++}
++
++// Result for one function's code (n dwords): 1 = may keep lines, 0 = cannot, -1 = not decodable.
++static int FunctionMayKeepCacheLines(const uint32_t* w, size_t n, std::vector<Insn>* dump = nullptr) {
++  std::vector<Insn> ins;
++  std::vector<int32_t> index(n + 1, -1);
++  for (size_t i = 0; i < n;) {
++    Insn in;
++    if (!Decode(w + i, n - i, in)) return -1;
++    in.off = uint32_t(i);
++    index[i] = int32_t(ins.size());
++    ins.push_back(in);
++    i += in.ndw;
++    if (dump == nullptr && in.keeps) return 1;
++  }
++  if (dump != nullptr) *dump = ins;
++  bool loads = false;
++  for (const Insn& in : ins) {
++    if (in.keeps) return 1;
++    if (in.unknown) return -1;
++    loads = loads || in.kind == kBufLoad;
++  }
++  if (!loads) return 0;
++  std::vector<std::vector<uint32_t>> preds(ins.size());
++  for (size_t k = 0; k < ins.size(); ++k) {
++    if (ins[k].fall && k + 1 < ins.size()) preds[k + 1].push_back(uint32_t(k));
++    if (ins[k].branch) {
++      const int64_t t = int64_t(ins[k].off) + ins[k].target;
++      if (t < 0 || t >= int64_t(n) || index[t] < 0) return -1;
++      preds[index[t]].push_back(uint32_t(k));
++    }
++  }
++  std::vector<uint8_t> seen(ins.size() * kSgprs);
++  for (size_t k = 0; k < ins.size(); ++k) {
++    if (ins[k].kind == kBufLoad && !ProveNc(ins, preds, uint32_t(k), ins[k].src + 3u, seen)) return 1;
++  }
++  return 0;
++}
++
++}  // namespace gfx8scan
++
++// The rule for code the scan above cannot decode: a dword that could be a buffer, typed-buffer,
++// image or scalar-buffer instruction, a scalar store or a call. Every instruction starts on a
++// dword, so testing every dword can only add false positives (a VOP3 second dword or a literal),
++// never miss an instruction.
 +static bool Gfx8DwordMayKeepCacheLines(uint32_t w) {
 +  const uint32_t top6 = w >> 26;
 +  if (top6 == 0x38u) {  // MUBUF
@@ -304,8 +553,10 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
 +
 +// Names missing from the result (binary not in memory, not ELF64, no .symtab, symbol without
 +// size) keep the kernel's default, which assumes it may keep lines.
-+static std::unordered_map<std::string, bool> Gfx8ScanCodeObject(const void* binary, size_t size) {
++static std::unordered_map<std::string, bool> Gfx8ScanCodeObject(const void* binary, size_t size,
++                                                                size_t (*counts)[2]) {
 +  std::unordered_map<std::string, bool> result;
++  std::vector<uint32_t> code;
 +  const auto* base = static_cast<const uint8_t*>(binary);
 +  if (base == nullptr || size < sizeof(ScanEhdr)) return result;
 +  const auto* eh = reinterpret_cast<const ScanEhdr*>(base);
@@ -329,13 +580,15 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
 +      if (off + sym[j].size > size || (off & 3) != 0) continue;
 +      const char* name = reinterpret_cast<const char*>(base + str.offset + sym[j].name);
 +      if (strnlen(name, str.size - sym[j].name) == str.size - sym[j].name) continue;
-+      bool keeps = false;
-+      for (uint64_t k = 0; k + 4 <= sym[j].size && !keeps; k += 4) {
-+        uint32_t w;
-+        memcpy(&w, base + off + k, 4);
-+        keeps = Gfx8DwordMayKeepCacheLines(w);
++      code.resize(sym[j].size / 4);
++      memcpy(code.data(), base + off, code.size() * 4);
++      const int scan = gfx8scan::FunctionMayKeepCacheLines(code.data(), code.size());
++      bool keeps = scan > 0;
++      for (size_t k = 0; scan < 0 && k < code.size() && !keeps; ++k) {
++        keeps = Gfx8DwordMayKeepCacheLines(code[k]);
 +      }
 +      result[name] = keeps;
++      ++(*counts)[keeps ? 0 : 1];
 +    }
 +  }
 +  return result;
@@ -344,13 +597,16 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
  bool Program::setKernels(void* binary, size_t binSize, amd::Os::FileDesc fdesc,
                           size_t foffset, std::string uri) {
    // Stop compilation if it is an offline device - HSA runtime does not
-@@ -285,11 +362,19 @@
+@@ -285,11 +574,22 @@
    UriLocator::recordCodeObjects(hsaExecutable_);
  #endif
  
 +  std::unordered_map<std::string, bool> keeps;
 +  if (rocDevice().isa().versionMajor() == 8) {
-+    keeps = Gfx8ScanCodeObject(binary, binSize);
++    size_t counts[2] = {0, 0};
++    keeps = Gfx8ScanCodeObject(binary, binSize, &counts);
++    ClPrint(amd::LOG_INFO, amd::LOG_CODE, "gfx8 code scan: %zu functions may keep cache lines, %zu cannot",
++            counts[0], counts[1]);
 +  }
    for (auto& kit : kernels()) {
      Kernel* kernel = static_cast<Kernel*>(kit.second);
