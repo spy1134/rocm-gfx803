@@ -1,0 +1,254 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+181): a plain MUL_MAT with a Q4_K, Q5_0, Q8_0 or Q6_K weight runs on the
+fp32 tiles of patches 118/148 (mmid-f32.cuh) for batches of 16 to 512
+columns where they beat mmq and the dequantize + SGEMM path of patch 106:
+the attention, shared-expert and dense FFN projections of every model,
+mostly during chat-length prompts. gfx803-specific: engages only on GCN4
+(cc == GGML_CUDA_CC_GCN4), as 118.
+
+WHY
+---
+Between the one-token decode kernels and the 128-column bound of patch
+106 a dense product runs on mmq, which on GCN4 emulates its int8 dot
+products at about three VALU instructions each, and on ROCm 10.2 keeps
+scratch in its Q4_K J16 tiles. From 128 columns patch 106 dequantizes the
+whole weight to fp32 first and then runs the shim's SGEMM, whose tiles are
+64 or 128 columns wide, so a width that is not a multiple of 64 either
+pays for a partly empty tile or falls to the shim's general kernel. The
+fp32 tiles of the grouped MoE GEMM dequantize inside the GEMM, read the
+weight once per 64 columns, accept any column count and split K across
+the waves when a tile holds few columns: on a dense weight they are the
+same GEMM with one expert.
+
+test-backend-ops perf MUL_MAT on an RX 590, fp32 tiles against the
+current route (mmq below 128 columns, dequantize + shim from 128), mean of
+two rounds, time ratio (< 1 = the tiles are faster), at the dense weight
+shapes (rows x K) of Qwen3.5 9B, Gemma 4 26B-A4B, Qwen3.6 35B-A3B and
+Qwen 4 35B-A3B:
+
+  columns              16    32    64    96   127   200   300   457   512
+  Q4_K 12288x4096    0.77  0.66  0.58  0.60  0.57  0.66  0.80  0.78  0.94
+  Q4_K 4096x4096     0.77  0.69  0.54  0.57  0.54  0.65  0.84  0.80  0.96
+  Q4_K 4096x2816     0.73  0.68  0.53  0.57  0.54  0.64  0.81  0.77  0.93
+  Q4_K 4096x2048     0.66  0.62  0.62  0.58  0.54  0.68  0.85  0.80  0.94
+  Q4_K 2816x8192     1.20  1.04  0.92  0.78  0.78  0.70  0.87  0.83  0.84
+  Q4_K 2048x4096     1.23  1.15  0.99  0.68  0.67  0.73  0.96  0.84  0.87
+  Q4_K 2048x2048     1.00  1.00  0.95  0.65  0.89  0.83  1.08  1.05  0.97
+  Q4_K 1024x4096     1.92  2.02  1.61  1.21  1.05  0.94  1.03  0.85  0.87
+  Q4_K 512x2048      1.90  2.40  2.18  1.70  1.08  0.89  0.88  1.43  1.94
+  Q4_K 2048x512      0.66  0.97  0.80  0.60  0.72  0.80  1.40  1.43  1.48
+  Q5_0 2816x2112     0.86  0.91  0.73  0.56  0.68  0.69  0.84  0.80  0.81
+  Q8_0 2816x2112     0.81  0.88  0.73  0.66  0.53  0.67  0.82  0.79  0.79
+  Q6_K 4096x12288    1.06  0.93  0.71  0.63  0.56  0.87  1.17  1.20  1.42
+  Q6_K 12288x2048    1.29  0.90  0.70  0.79  0.64  0.85  0.97  1.03  1.17
+  Q6_K 2048x2816     1.95  1.66  1.19  0.81  0.67  0.78  0.95  0.89  0.90
+  Q6_K 512x2048      3.50  2.81  2.70  1.96  1.76  0.95  1.12  1.58  2.07
+
+The tiles lose where the grid is small: a block computes 128 rows x 64
+columns, and below 32 blocks (two per compute unit, 36 units) the card is
+not full while mmq's smaller tiles still fill it (2816 rows at 16-64
+columns, 1024 or 512 rows below ~200 columns). From 256 columns a short K
+with few rows (2048x2048, 2048x512, 512x2048) is better served by the
+shim's larger tiles. Q6_K, the costliest dequantization per value, wins
+only from about 48 to 255 columns. From 1024 columns the shim is level or
+ahead on every shape.
+
+End to end (llama-server on mt-ollama:fin with the development libraries
+mounted, the shipped settings of each model, headless, two rounds with the
+order swapped; prompt time with patch 181 alone -> with 181 and 182,
+mean of four requests per chat size and two per read):
+
+  prompt tokens        35-68     159-166   440-465     2k     8k
+  Qwen3.5 9B           586->333  960->715  1947->1704  0.965  0.965
+  Qwen3.6 35B-A3B      0.94      0.97      0.99        1.00   1.00
+  Qwen 4 35B-A3B       0.97      0.98      0.96        1.00   1.00
+  Gemma 4 26B-A4B      0.97      1.00      0.98        1.00   1.00
+
+(ratios are the time with 182 over the time without). The dense model
+gains most, every product of its prompt being dense: chat turns read 1.3
+to 1.8 times faster. In the MoE models the routed experts dominate and
+their uploads to the card at these sizes, so the dense projections give
+2-6%. Generation speed is unchanged (within 0.3%).
+
+WHAT
+----
+mmid_f32_gemm gets a dense template flag: tile nt is src1 columns
+nt*64.. in order, from the one weight matrix, written to the same dst
+columns, so no id lists and no mm_ids_helper launch are needed.
+ggml_cuda_mul_mat_dense_f32 (mmq.cu) launches it from ggml_cuda_mul_mat
+after the mat-vec and few-row mmq paths and before patch 106's dequantize +
+GEMM, when ggml_cuda_mul_mat_dense_f32_wins accepts the shape: a grid of at
+least 32 blocks, and Q4_K, Q5_0 or Q8_0 at 16 to 512 columns (from 256
+columns only with K >= 2816 or 4096 rows or more), or Q6_K at 48 to 255
+columns. Other types, shapes, batched or broadcast products and fused
+epilogues keep their current kernels. The tiles compute with fp32
+activations where mmq rounds them to 8 bits, and in another order than
+the shim's GEMM, so the logits of such batches move by rounding.
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2362,6 +2362,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+         return scale_fold;
+     }
++    if (!scale_fold && ggml_cuda_mul_mat_dense_f32(ctx, src0, src1, dst)) {
++        return false;
++    }
+     if (cc == GGML_CUDA_CC_GCN4 && ne11 >= GCN4_CUBLAS_MIN_BATCH && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+             (uint64_t) (ne00 + 16) * ne01 * sizeof(float) <= GCN4_CUBLAS_MAX_SRC0_BYTES &&
+             ggml_is_contiguous(src0) && ggml_get_to_fp32_ld_cuda(src0->type, ne00) != nullptr) {
+diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
+--- a/ggml/src/ggml-cuda/mmid-f32.cuh
++++ b/ggml/src/ggml-cuda/mmid-f32.cuh
+@@ -229,14 +229,15 @@ template <int VPT> struct mmid_f32_wq<GGML_TYPE_Q8_0, VPT> {
+ // get fewer tokens than a tile holds; then the waves of a token group split
+ // each stage's K range (ns slices) and add their sums through LDS at the end,
+ // so that every SIMD keeps working instead of one wave per tile. Each row is
+-// dequantized by NW/2 threads, VPT values each.
+-template <ggml_type type>
++// dequantized by NW/2 threads, VPT values each. With dense a plain MUL_MAT
++// runs: one weight matrix, tile nt = src1 columns nt*BN.. in order.
++template <ggml_type type, bool dense = false>
+ static __global__ void __launch_bounds__(64*MMID_F32_NW, 2) mmid_f32_gemm(
+         const char * __restrict__ x, const int64_t nb01, const int64_t nb02,
+         const char * __restrict__ y, const int64_t nb11,
+         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tiles,
+-        float * __restrict__ dst, const int64_t s1, const int K, const int m_tiles) {
++        float * __restrict__ dst, const int64_t s1, const int K, const int m_tiles, const int ncols) {
+     constexpr int NW  = MMID_F32_NW;
+     constexpr int BM  = MMID_F32_BM;
+     constexpr int BN  = 16*NW;
+@@ -249,7 +250,14 @@ static __global__ void __launch_bounds__(64*MMID_F32_NW, 2) mmid_f32_gemm(
+ 
+     const int nt = blockIdx.x / m_tiles;
+     const int mt = blockIdx.x - nt*m_tiles;
+-    const ggml_cuda_mm_id_tile_spec tile = tiles[nt];
++    ggml_cuda_mm_id_tile_spec tile;
++    if constexpr (dense) {
++        tile.expert   = 0;
++        tile.col_low  = nt*BN;
++        tile.col_high = min(nt*BN + BN, ncols);
++    } else {
++        tile = tiles[nt];
++    }
+     const int nj = tile.col_high - tile.col_low;
+     if (nj <= 0) {
+         return;
+@@ -262,7 +270,8 @@ static __global__ void __launch_bounds__(64*MMID_F32_NW, 2) mmid_f32_gemm(
+     const int kg   = tid / BN;
+     const char * xr = x + tile.expert*nb02 + (int64_t) (mt*BM + row)*nb01;
+     // Columns past nj read a valid row; their outputs are never stored.
+-    const float * yr = (const float *) (y + (int64_t) ids_src1[tile.col_low + min(tok, nj - 1)]*nb11) + 8*kg;
++    const int     src_col = tile.col_low + min(tok, nj - 1);
++    const float * yr = (const float *) (y + (int64_t) (dense ? src_col : ids_src1[src_col])*nb11) + 8*kg;
+ 
+     const int ngroups = nj <= 16 ? 1 : nj <= 32 ? 2 : 4;
+     const int ns      = NW/ngroups;
+@@ -387,7 +396,7 @@ static __global__ void __launch_bounds__(64*MMID_F32_NW, 2) mmid_f32_gemm(
+     for (int j = 0; j < 4; ++j) {
+         const int t = 16*tg + 4*tc + j;
+         if (t < nj) {
+-            float * d = dst + (int64_t) ids_dst[tile.col_low + t]*s1 + mt*BM;
++            float * d = dst + (int64_t) (dense ? tile.col_low + t : ids_dst[tile.col_low + t])*s1 + mt*BM;
+             *(float4 *) (d +      4*tr) = make_float4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+             *(float4 *) (d + 64 + 4*tr) = make_float4(acc[4][j], acc[5][j], acc[6][j], acc[7][j]);
+         }
+@@ -456,7 +465,7 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+     const int64_t s1 = nb1 / sizeof(float);
+     auto launch = [&](auto kernel) {
+         kernel<<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, nb02, y, nb11,
+-            ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles);
++            ids_src1.get(), ids_dst.get(), tiles.get(), d, s1, ne00, m_tiles, 0);
+     };
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: launch(mmid_f32_gemm<GGML_TYPE_Q4_K>); break;
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -556,3 +556,72 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+     return tiles_efficiency_percent >= 90;
+ }
++
++// The same tiles for a plain MUL_MAT with a quantized weight on GCN4. From 16 to
++// 127 src1 columns mmq would run, from 128 the dequantization to fp32 plus the
++// shim's GEMM; these tiles dequantize inside the GEMM, read the weight once per
++// 64 columns and take the column count as it is, and so beat both in this range
++// as long as the grid fills the card: from 32 blocks (36 CUs, two blocks each),
++// on 4096 x 2816 Q4_K 0.53-0.80x of the time at 16-457 columns, 0.93x at 512.
++// Below 32 blocks, or from 256 columns with a short K and few rows, the shim's
++// larger tiles win, and Q6_K, whose dequantization costs the most per value,
++// only gains from 48 to 255 columns.
++static bool ggml_cuda_mul_mat_dense_f32_wins(const ggml_type type, const int64_t m, const int64_t k, const int64_t n) {
++    const int64_t n_blocks = (n + 16*MMID_F32_NW - 1)/(16*MMID_F32_NW) * (m/MMID_F32_BM);
++    if (n_blocks < 32) {
++        return false;
++    }
++    switch (type) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_0:
++        case GGML_TYPE_Q8_0:
++            return n >= 16 && n <= 512 && (n < 256 || k >= 2816 || m >= 4096);
++        case GGML_TYPE_Q6_K:
++            return n >= 48 && n < 256;
++        default:
++            return false;
++    }
++}
++
++bool ggml_cuda_mul_mat_dense_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                                 ggml_tensor * dst) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (cc != GGML_CUDA_CC_GCN4) {
++        return false;
++    }
++
++    GGML_TENSOR_BINARY_OP_LOCALS;
++
++    const bool supported = nb00 == ggml_type_size(src0->type) && ne00 % ggml_blck_size(src0->type) == 0 &&
++        ne01 % MMID_F32_BM == 0 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne11 < INT_MAX &&
++        src1->type == GGML_TYPE_F32 && nb10 == sizeof(float) && nb11 % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
++        dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && (uintptr_t) dst->data % 16 == 0 &&
++        ggml_cuda_mul_mat_dense_f32_wins(src0->type, ne01, ne00, ne11);
++    if (!supported) {
++        return false;
++    }
++
++    cudaStream_t stream = ctx.stream();
++
++    const int     bn       = 16*MMID_F32_NW;
++    const int     m_tiles  = ne01 / MMID_F32_BM;
++    const int64_t n_blocks = (ne11 + bn - 1)/bn*m_tiles;
++    GGML_ASSERT(n_blocks < INT_MAX);
++
++    const char * x = (const char *) src0->data;
++    const char * y = (const char *) src1->data;
++    float      * d = (float *) dst->data;
++    const int64_t s1 = nb1 / sizeof(float);
++    auto launch = [&](auto kernel) {
++        kernel<<<n_blocks, 64*MMID_F32_NW, 0, stream>>>(x, nb01, 0, y, nb11,
++            nullptr, nullptr, nullptr, d, s1, ne00, m_tiles, (int) ne11);
++    };
++    switch (src0->type) {
++        case GGML_TYPE_Q4_K: launch(mmid_f32_gemm<GGML_TYPE_Q4_K, true>); break;
++        case GGML_TYPE_Q6_K: launch(mmid_f32_gemm<GGML_TYPE_Q6_K, true>); break;
++        case GGML_TYPE_Q5_0: launch(mmid_f32_gemm<GGML_TYPE_Q5_0, true>); break;
++        default:             launch(mmid_f32_gemm<GGML_TYPE_Q8_0, true>); break;
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1741,4 +1741,8 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested,
+ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
+ 
+ // prec_requested: the src1 precision requested by the fused MUL_MATs.
++// Runs a plain MUL_MAT with a quantized weight as fp32 tiles on GCN4 and returns true where
++// they beat mmq and the dequantize + GEMM path, else returns false.
++bool ggml_cuda_mul_mat_dense_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
+ bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

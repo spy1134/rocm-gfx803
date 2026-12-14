@@ -1,0 +1,42 @@
+test-backend-ops cases for patches 181 and 182
+
+MUL_MAT gains Q4_K, Q5_0, Q8_0 and Q6_K products of 4096 x 2816 and
+2048 x 4096 weights at 16, 48, 96, 127, 200, 300 and 512 columns: grids of
+at least 32 tiles of 128 rows x 64 columns at the widths where patch 182
+moves a dense product onto the fp32 tiles, and on either side of its
+bounds. MUL_MAT_ID gains Q8_0 and Q5_0 experts (128 experts, 8 used,
+256 x 704) at 1.5 and 8 tokens per expert, Q4_K at 8 tokens per expert
+(128 and 256 experts) and Q6_K at 16, the thresholds of patch 181.
+
+Apply on top of 181 and 182 in a development tree; on the RX 590 they pass
+with the rest of their groups: MUL_MAT 2901 of 2901 cases and MUL_MAT_ID
+1104 of 1104 with the 181 + 182 library. The measured image was built
+without them. To ship them, move this diff into 182 and give its marker
+lines the hip tree in markers.tsv: Dockerfile-Ollama applies llama-cpp/
+only before the HIP build, so a cpu-tree marker for these cases fails.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15954,6 +15954,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // dense products wide and tall enough for a grid of at least 32 tiles of 128 rows x 64 columns, at batch widths
++    // from a short chat turn to a prompt ubatch, and expert products at a few tokens per expert on average
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K}) {
++        for (auto [m, k] : {std::pair{4096, 2816}, std::pair{2048, 4096}}) {
++            for (int n : {16, 48, 96, 127, 200, 300, 512}) {
++                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
++            }
++        }
++    }
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, 256, 24, 704));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 128, 8, false, 256, 128, 704));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 256, 128, 512));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, 256, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 256, 512, 512));
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER
