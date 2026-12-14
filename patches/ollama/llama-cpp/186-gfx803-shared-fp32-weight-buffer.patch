@@ -1,0 +1,202 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+106): the fp32 copy of a weight that patch 106's prompt GEMM multiplies
+lives in one buffer per device, shared by every backend context, instead of
+in each context's memory pool.
+gfx803-specific: engages only on 106's GCN4 path.
+
+WHY
+---
+Patch 106 runs prompt batches of quantized matmuls (128 tokens and more) as
+fp32 GEMMs on the image's SGEMM, with the weight dequantized into an fp32
+copy first. That copy came from the backend context's memory pool. The pool
+keeps every buffer it allocates until the context is freed, and neither
+llama.cpp's fit (-fit, which Ollama's runner uses) nor the compute buffer
+reservation counts it. A whole weight is large in fp32: Qwen3.5 9B's
+12288 x 4096 feed-forward weights take 202 MiB, its 8192 x 4096 ones 135
+MiB, and the pool keeps one buffer of each size, since the smaller one is
+allocated first and cannot hold the larger.
+
+With a multi-token-prediction head (--spec-type draft-mtp) the draft runs in
+a second llama_context with its own backend context and pool, and it replays
+every prompt batch through the head. So the first prompt of 128 tokens or
+more grows two pools by the same set. Qwen3.5 9B Q4_K_M, 32k context, q8_0
+cache, 512-token batches, headless: VRAM 6,327 MiB after load; during the
+first 2k-token prompt 6,744 MiB (the target's pool: 32 MiB rocBLAS
+workspace, 134.9 + 202.4 MiB weight copies, 8.4 MiB padded activations,
+16.8 MiB padded output) and two seconds later 7,152 MiB (the draft
+context's pool: the same set again). The fit had planned 6,003 MiB. Ollama
+keeps a fixed 768 MiB margin for buffers the fit does not see; beside a
+desktop that holds ~950 MiB of VRAM this model ended with ~90 MiB of the
+card free, which is why its MTP head shipped switched off. Qwen4 with its
+MTP head grows the same way (2048-token batches: +243 MiB in the target's
+pool, +197 MiB in the draft's).
+
+Making the copy smaller instead costs speed. Dequantizing and multiplying a
+weight in blocks of rows is correct (test-backend-ops MUL_MAT passes), but
+the SGEMM takes its fast 64x128 tile only when a call has enough output
+tiles (gfx803_w2_pick_bn in the shim: 12 per CU), and a 4096-row down
+projection at 512 columns is already at that edge. llama-bench pp512 on the
+same model: 279.4 tok/s whole, 265.1 with blocks of at most 128 MiB, 240.2
+with 64 MiB, 222.9 with 32 MiB.
+
+WHAT
+----
+ggml_cuda_gcn4_weight_buffer: one buffer per device, with a mutex, an event
+and the set of backend contexts that used it. The GCN4 path in
+ggml_cuda_mul_mat_cublas_impl takes the buffer (growing it if the weight
+needs more), makes its stream wait on the event recorded after the
+previous use, dequantizes into it, runs the SGEMM, records the event on its
+stream and lets go. A context on another stream (the MTP draft context)
+therefore never overwrites a copy that a queued GEMM still reads. Growing
+the buffer waits for that event before freeing the old one. When the last
+context that used the buffer is destroyed, the buffer is freed. The values
+dequantized, the SGEMM called and its arguments are unchanged, so the
+results are the same bits.
+
+VERIFIED
+--------
+On an RX 590 with the ROCm 10.2 stack (b12973, patches 100-177, the
+mt-ollama:fin image with this library mounted), headless:
+test-backend-ops MUL_MAT 2845/2845 against the CPU backend, as without
+this patch.
+Two backend contexts on the card (a q4_K weight of 8192 x 4096 and one of
+12288 x 4096, so the buffer grows while the other context's GEMM is
+queued, 512 columns each) run the GEMM from two threads at once, 100
+times each; then the second context is destroyed while the first keeps
+running and a third one runs beside it. Every output equals bit for bit
+the output that context produced alone: 0 of 752 differ. The same test
+with the stream's wait on the event removed: 310 of 756 differ, so the wait is
+what keeps the contexts apart.
+Qwen3.5 9B Q4_K_M with its MTP head (llama-server with Ollama's runner
+arguments, 32k context, q8_0 cache, 512-token batches): peak VRAM over a
+short, a 2k and an 8k prompt 7,152 -> 6,709 MiB. The hipMalloc trace shows
+the weight copies once (134.7 MiB, then 202.1 MiB replacing it) and none
+in the draft context. llama-bench pp512 / pp2048, two rounds: 278.5 /
+278.3 and 278.4 / 278.0 tok/s without this patch, 279.2 / 278.6 and
+279.9 / 279.6 with it.
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a74fce566..0cff7f789 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -89,6 +89,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -992,10 +993,76 @@ static std::mutex ggml_cuda_lock;
+ static std::condition_variable ggml_cuda_lock_cv;
+ static std::atomic<int> ggml_cuda_lock_counter;
+ 
++// The fp32 copy of a weight that the GCN4 prompt GEMM in ggml_cuda_mul_mat_cublas_impl multiplies. One buffer per
++// device, shared by every backend context on it. From a context's pool it would stay allocated as long as the context,
++// next to the compute buffer that the fit plans, and be counted by nothing: a whole 12288x4096 weight takes 202 MiB.
++// A second context (the draft context of an MTP head, which replays every prompt batch through the head) would hold a
++// second copy. The contexts run on their own streams, so each use waits on the event recorded after the previous one.
++struct ggml_cuda_gcn4_weight_buffer {
++    std::mutex                                  mutex;
++    void *                                      ptr  = nullptr;
++    size_t                                      size = 0;
++    cudaEvent_t                                 done = nullptr;
++    std::set<const ggml_backend_cuda_context *> users;
++};
++
++static ggml_cuda_gcn4_weight_buffer ggml_cuda_gcn4_weight_buffers[GGML_CUDA_MAX_DEVICES];
++
++// Holds the device's buffer (through lock) until ggml_cuda_gcn4_weight_buffer_release, with at least size bytes, and
++// orders stream after the previous holder's last use.
++static float * ggml_cuda_gcn4_weight_buffer_acquire(ggml_backend_cuda_context & ctx, size_t size, cudaStream_t stream,
++        std::unique_lock<std::mutex> & lock) {
++    ggml_cuda_gcn4_weight_buffer & b = ggml_cuda_gcn4_weight_buffers[ctx.device];
++    lock = std::unique_lock<std::mutex>(b.mutex);
++    b.users.insert(&ctx);
++    if (b.done == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming));
++    }
++    if (b.size < size) {
++        if (b.ptr != nullptr) {
++            CUDA_CHECK(cudaEventSynchronize(b.done));
++            CUDA_CHECK(cudaFree(b.ptr));
++            b.ptr  = nullptr;
++            b.size = 0;
++        }
++        CUDA_CHECK(ggml_cuda_device_malloc(&b.ptr, size, ctx.device));
++        b.size = size;
++    } else {
++        CUDA_CHECK(cudaStreamWaitEvent(stream, b.done, 0));
++    }
++    return (float *) b.ptr;
++}
++
++static void ggml_cuda_gcn4_weight_buffer_release(int device, cudaStream_t stream, std::unique_lock<std::mutex> & lock) {
++    CUDA_CHECK(cudaEventRecord(ggml_cuda_gcn4_weight_buffers[device].done, stream));
++    lock.unlock();
++}
++
++static void ggml_cuda_gcn4_weight_buffer_forget(const ggml_backend_cuda_context * ctx) {
++    for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
++        ggml_cuda_gcn4_weight_buffer & b = ggml_cuda_gcn4_weight_buffers[device];
++        std::lock_guard<std::mutex> lock(b.mutex);
++        if (b.users.erase(ctx) == 0 || !b.users.empty()) {
++            continue;
++        }
++        ggml_cuda_set_device(device);
++        if (b.ptr != nullptr) {
++            CUDA_CHECK(cudaEventSynchronize(b.done));
++            CUDA_CHECK(cudaFree(b.ptr));
++        }
++        CUDA_CHECK(cudaEventDestroy(b.done));
++        b.ptr  = nullptr;
++        b.size = 0;
++        b.done = nullptr;
++    }
++}
++
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+ 
++    ggml_cuda_gcn4_weight_buffer_forget(this);
++
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
+@@ -1958,6 +2025,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     // padding. Weights are dequantized straight into padded rows; src1 gets
+     // a padded copy, which costs little next to the weight.
+     to_fp32_ld_cuda_t gcn4_to_fp32_ld = nullptr;
++    std::unique_lock<std::mutex> gcn4_weight_lock;
+     ggml_cuda_pool_alloc<cuda_t> src1_pad(ctx.pool());
+     if constexpr (compute_type == GGML_TYPE_F32) {
+         if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GCN4 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+@@ -1970,13 +2038,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+         src0_ptr = (const cuda_t *) src0->data;
+     } else if (gcn4_to_fp32_ld != nullptr) {
+         const int64_t ld = ne00 + 16;
+-        src0_alloc.alloc(ld*ne01);
+-        gcn4_to_fp32_ld(src0->data, (float *) src0_alloc.get(), ne00, ne01, ld, main_stream);
++        float * w = ggml_cuda_gcn4_weight_buffer_acquire(ctx, ld*ne01*sizeof(float), main_stream, gcn4_weight_lock);
++        gcn4_to_fp32_ld(src0->data, w, ne00, ne01, ld, main_stream);
+         CUDA_CHECK(cudaGetLastError());
+         s01 = ld;
+         s02 = ld*ne01;
+         s03 = s02;
+-        src0_ptr = src0_alloc.get();
++        src0_ptr = (const cuda_t *) w;
+     } else {
+         src0_alloc.alloc(ggml_nelements(src0));
+ 
+@@ -2191,6 +2259,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+     }
+ 
++    if (gcn4_weight_lock.owns_lock()) {
++        ggml_cuda_gcn4_weight_buffer_release(ctx.device, main_stream, gcn4_weight_lock);
++    }
++
+     // Convert output back to F32 if needed
+     if (cu_data_type != CUDA_R_32F) {
+         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
