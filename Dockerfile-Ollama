@@ -71,6 +71,8 @@ RUN cmake -S llama/server --preset cpu \
          || { echo "the installed libraries lack 140-moe-hot-experts.patch" >&2; exit 1; }; } \
     && { grep -q LLAMA_MTP_DRAFT_VOCAB dist/lib/ollama/libllama.so.1.* \
          || { echo "the installed libllama.so lacks 158-mtp-draft-vocab-prefix.patch" >&2; exit 1; }; } \
+    && { grep -q GGML_CPU_MMID_DYNAMIC_CHUNKS dist/lib/ollama/libggml-cpu-haswell.so \
+         || { echo "the installed CPU backends lack 187-cpu-mmid-dynamic-chunks.patch" >&2; exit 1; }; } \
     && { grep -q GGML_SCHED_HOST_READ_EVENT dist/lib/ollama/libggml-base.so.1.* \
          && grep -q GGML_SCHED_EARLY_HOST_INPUTS dist/lib/ollama/libggml-base.so.1.* \
          && grep -q GGML_SCHED_PREFETCH_SLOTS dist/lib/ollama/libggml-base.so.1.* \

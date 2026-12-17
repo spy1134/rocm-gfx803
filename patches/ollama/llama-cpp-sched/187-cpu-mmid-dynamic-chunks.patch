@@ -1,0 +1,122 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): the CPU
+MUL_MAT_ID shares small batches among its threads in 16-row chunks taken
+from the per-expert counter, instead of one fixed slice per thread. Port of
+ggml-org/llama.cpp#34600. Not gfx803-specific code; measured on this host
+(Ryzen 7 2700X + RX 590).
+
+WHY
+---
+In token generation each selected expert multiplies one token, so the
+chunk count of an expert (rows / 64) is below nth * 4 and the CPU falls
+back to a static split: thread i computes rows [i*n/nth, (i+1)*n/nth) of
+every expert and takes nothing else. The experts that the MoE models here
+keep in system RAM (Gemma 4 26B-A4B, Qwen3.6 35B-A3B, Qwen 4 35B-A3B) are
+computed this way for every generated token, and a thread that is slowed
+down (an interrupt, another process, a cache-cold page) holds up the other
+seven at the end of each MUL_MAT_ID.
+
+WHAT
+----
+When the chunk count is below nth * 4 (and the host is not NUMA), the
+expert is cut into 16 x 16 chunks and every thread, the first one
+included, takes chunks from the expert's atomic counter until none are
+left, then moves to the next expert. Every output value is still computed
+by the same vec_dot call on the same rows, so the output is bit-identical.
+Larger batches, the tiled path and the NUMA split are unchanged.
+GGML_CPU_MMID_DYNAMIC_CHUNKS=0 restores the static split, for comparison.
+
+The upstream change sets the static split only on NUMA in its else branch;
+here it also covers the case the switch turns off, so that 0 gives exactly
+the old schedule.
+
+VERIFIED
+--------
+Verified 2026-12-16 on the RX 590 host (8 threads, headless), ROCm 10.2 R6 base.
+- test-backend-ops on the card against the CPU with this patch in the image:
+  MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099 (and 2901/1104 with the extra
+  tile cases), the same counts as without it.
+- KL divergence against CPU logits, image with and without the patch, back
+  to back: identical digits (Qwen3.6 35B q8_0 cache -ub 1 0.005219; Gemma 4
+  chat text -ub 1 0.028398, -ub 2 0.029520; Qwen3.5 9B set unchanged).
+- Greedy texts: 19/19 identical with and without, on Gemma 4 64k, Qwen3.6
+  35B, Qwen 4 35B and Qwen3.5 9B, two rounds each. With the switch at 0 and
+  1 in one image, texts match whenever the fit gives the expert cache the
+  same size (Qwen 4's one mismatch came with a 1546 vs 1555 MiB cache).
+- Speed through Ollama / start-qwen4.sh, 2 rounds, image with against image
+  without (tok/s, greedy set): Gemma 4 36.46 vs 35.90 (+1.6%), after a 2k
+  prompt 41.73 vs 41.38; Qwen3.6 35B 40.95 vs 40.61 (+0.8%); Qwen 4 33.78
+  vs 33.62; Qwen3.5 9B (all on the card) 36.23 vs 36.27. Prompt reads equal.
+  The switch in one image: Gemma 36.47/36.42 vs 35.97/36.10, 35B
+  40.82/40.90 vs 40.58/40.65.
+
+b12973
+------
+Written against b12973; the upstream change was made against a later tree and
+applies with offsets.
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1690,6 +1690,17 @@
+     }
+ }
+ 
++// GGML_CPU_MMID_DYNAMIC_CHUNKS=0 restores the static one-slice-per-thread split of small MUL_MAT_ID batches.
++// Both produce the same bits, so the switch exists only to measure the scheduling difference.
++static bool ggml_cpu_mmid_dynamic_chunks(void) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char * e = getenv("GGML_CPU_MMID_DYNAMIC_CHUNKS");
++        enabled = e == NULL || atoi(e) != 0;
++    }
++    return enabled != 0;
++}
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1849,7 +1860,13 @@
+         int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
+         int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+ 
+-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
++        // few chunks (e.g. token generation): use small chunks and take all of them from the counter, so faster threads do more work
++        const bool dynamic = !disable_chunking && nchunk0 * nchunk1 < nth * 4 && ggml_cpu_mmid_dynamic_chunks();
++
++        if (dynamic) {
++            nchunk0 = (nr0 + 15) / 16;
++            nchunk1 = (nr1 + 15) / 16;
++        } else if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+             nchunk0 = nr0 > nr1 ? nth : 1;
+             nchunk1 = nr0 > nr1 ? 1 : nth;
+         }
+@@ -1857,10 +1874,13 @@
+         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+         const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+ 
+-        int current_chunk = ith;
+-
+         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+ 
++        // the counter starts at nth
++        const int chunk_base = dynamic ? nth : 0;
++
++        int current_chunk = dynamic ? atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base : ith;
++
+         while (current_chunk < nchunk0 * nchunk1) {
+             const int64_t ith0 = current_chunk % nchunk0;
+             const int64_t ith1 = current_chunk / nchunk0;
+@@ -1877,11 +1897,11 @@
+                 src0_cur, matrix_rows, row_size, src1_cont, wdata
+             );
+ 
+-            if (nth >= nchunk0 * nchunk1) {
++            if (!dynamic && nth >= nchunk0 * nchunk1) {
+                 break;
+             }
+ 
+-            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
++            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base;
+         }
+     }
+ 
