@@ -104,3 +104,5 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 186	hip	ggml/src/ggml-cuda/ggml-cuda.cu	ggml_cuda_gcn4_weight_buffer_forget(this);	1
 187	cpu	ggml/src/ggml-cpu/ggml-cpu.c	getenv("GGML_CPU_MMID_DYNAMIC_CHUNKS")	1
 187	hip	ggml/src/ggml-cpu/ggml-cpu.c	getenv("GGML_CPU_MMID_DYNAMIC_CHUNKS")	1
+189	cpu	src/llama-graph.cpp	ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train)	1
+189	hip	src/llama-graph.cpp	ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train)	1

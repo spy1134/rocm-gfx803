@@ -1,0 +1,359 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): opt-in
+calibration of the routed expert weights when a MoE model runs with fewer
+(or more) experts per token than it was trained with. Port of
+ggml-org/llama.cpp#34752 (an open draft upstream), Eq. 4 of "Watch Your
+Norms: On Test-Time Expert Reduction in Multilingual MoEs" (Ebing and
+Glavas, EMNLP 2026, arXiv 2612.13386). Not gfx803-specific code.
+
+WHY
+---
+Running a MoE model with fewer experts per token than its trained top-k
+(--override-kv <arch>.expert_used_count=int:K) saves the reads of the
+dropped experts. For the models here that keep most experts in system RAM
+(Gemma 4 26B-A4B, Qwen3.6 35B-A3B) generation is bound by those reads, so
+K 5 instead of 8 is the largest single speed lever. Models that normalize
+their routing weights over the selected experts (norm_w) then give the
+surviving experts the whole weight mass the dropped ones had, which
+inflates the MoE output in the residual stream; the paper measures the
+quality loss that follows.
+
+WHAT
+----
+With --moe-norm-cal (env LLAMA_ARG_MOE_NORM_CAL), build_moe_ffn divides
+the top-K routing probabilities by the sum of the top-k_train
+probabilities instead of the top-K sum, where k_train is the
+expert_used_count in the GGUF metadata read without --override-kv. Only
+routed experts are scaled; shared experts are untouched. The calibration
+applies only when K differs from k_train, the model normalizes its
+weights, and routing is not softmax-over-selected (SOFTMAX_WEIGHT). Off,
+and with K equal to k_train, the graph is unchanged. A GGUF whose
+metadata was edited to the reduced count records that count as k_train,
+so the calibration needs the original file and --override-kv.
+
+VERIFIED
+--------
+Verified 2026-12-16 on the RX 590 host, ROCm 10.2 R6 base. Off (the
+default), the image gives the same test-backend-ops counts, KL divergence
+digits and greedy texts as without the patch.
+KL divergence against the CPU's logits at the trained top-k (8), q8_0
+cache, list cache as shipped, -fitt as shipped, on the card:
+  Qwen3.6 35B-A3B, 2 x 2048 tokens of plain text:
+    K 8             0.005163
+    K 6  0.052773  calibrated 0.031997   (PPL 4.170 -> 4.016)
+    K 5  0.114046  calibrated 0.061924   (PPL 4.459 -> 4.153)
+  Gemma 4 26B-A4B, 6 chunks of chat text (default batch):
+    K 8  0.040932  calibrated: identical digits (k equals k_train)
+    K 6  0.127657  calibrated 0.125896
+    K 5  0.175471  calibrated 0.172394
+    K 4  0.307376  calibrated 0.314932
+On the 35B the calibration removes about 40-45% of the divergence at K 5
+and 6; on Gemma 4 it is within the error bars. The card computes the
+calibrated graph as the CPU does: Qwen3.6 35B at K 5 with calibration on
+the card against CPU logits at K 5 with calibration gives 0.008877 (same
+top token 95.8%), the same order as K 8 card against K 8 CPU (0.005163);
+uncalibrated K 5 against that reference gives 0.099349.
+
+b12973
+------
+Written against b12973. On b12973 the option also needs its field in
+common_params (common.h) and the copy into cparams in the llama_context
+constructor; both are added here.
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2782,6 +2782,13 @@
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+     add_opt(common_arg(
++        {"--moe-norm-cal"},
++        string_format("calibrate MoE routed weights with Watch Your Norms Eq. 4 (token_alpha) when expert_used_count is overridden (default: %s)", params.moe_norm_cal ? "true" : "false"),
++        [](common_params & params) {
++            params.moe_norm_cal = true;
++        }
++    ).set_env("LLAMA_ARG_MOE_NORM_CAL"));
++    add_opt(common_arg(
+         {"--moe-cache-list"}, "PATH",
+         "experts to load into the MoE cache at the start: 'layer expert' lines, most used first, or a directory holding\n"
+         "<model file name>.hot for each model; with --moe-cache-cpu-share 1 the cache then keeps these experts",
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1794,6 +1794,7 @@
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
++    cparams.moe_norm_cal        = params.moe_norm_cal;
+ 
+     cparams.moe_cache_list = params.moe_cache_list_file.empty() ? nullptr : params.moe_cache_list_file.c_str();
+ 
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -621,6 +621,7 @@
+     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+     std::string moe_cache_list;        // experts loaded into the MoE cache at the start, or a directory with <model file name>.hot per model
+     std::string moe_cache_list_file;   // the list used for the model being loaded
++    bool   moe_norm_cal        = false; // Watch Your Norms Eq. 4 (token_alpha) router calibration when expert_used_count is overridden
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -427,6 +427,7 @@
+         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
+                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
+                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
++        bool moe_norm_cal; // calibrate MoE routed weights with Watch Your Norms Eq. 4 (token_alpha) when expert_used_count is overridden [EXPERIMENTAL]
+ 
+         // [EXPERIMENTAL]
+         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -356,6 +356,11 @@
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.moe_cache_list      = params.moe_cache_list ? params.moe_cache_list : "";
++    cparams.moe_norm_cal        = params.moe_norm_cal;
++
++    if (cparams.moe_norm_cal && hparams.n_expert > 0) {
++        LLAMA_LOG_INFO("%s: MoE top-k norm calibration enabled (Watch Your Norms Eq. 4)\n", __func__);
++    }
+ 
+     // resolved after flash attention, see resolve_fused_ops()
+     {
+@@ -4508,6 +4513,7 @@
+         /*.op_offload                  =*/ true,
+         /*.swa_full                    =*/ true,
+         /*.kv_unified                  =*/ false,
++        /*.moe_norm_cal                =*/ false,
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -56,6 +56,7 @@
+     bool pipeline_parallel;
+     bool training;           // set by llama_opt_init()
+     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
++    bool moe_norm_cal;       // Watch Your Norms Eq. 4 (token_alpha) when expert_used_count is overridden
+ 
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2586,7 +2586,28 @@
+     if (norm_w) {
+         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+ 
+-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
++        const int64_t n_expert_used_train =
++            (cparams.moe_norm_cal && il >= 0 && (uint32_t) il < hparams.n_layer_all)
++                ? hparams.n_expert_used_train(il)
++                : 0;
++        const bool use_norm_cal =
++            n_expert_used_train > 0 &&
++            n_expert_used_train != n_expert_used &&
++            n_expert_used_train <= n_expert &&
++            n_expert == hparams.n_expert &&
++            selected_experts_in == nullptr &&
++            gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT;
++
++        ggml_tensor * weights_sum = nullptr;
++        if (use_norm_cal) {
++            // Watch Your Norms Eq. 4 (Ebing & Glavas, EMNLP 2026): normalize top-r weights by top-k_train mass
++            ggml_tensor * ref_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train); // [n_expert_used_train, n_tokens]
++            ggml_tensor * ref_weights = ggml_get_rows(ctx0, probs, ref_experts); // [1, n_expert_used_train, n_tokens]
++            ref_weights = ggml_reshape_2d(ctx0, ref_weights, n_expert_used_train, n_tokens);
++            weights_sum = ggml_sum_rows(ctx0, ref_weights); // [1, n_tokens]
++        } else {
++            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
++        }
+         cb(weights_sum, "ffn_moe_weights_sum", il);
+ 
+         if (arch == LLM_ARCH_DEEPSEEK41) {
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -87,6 +87,14 @@
+     GGML_ABORT("fatal error");
+ }
+ 
++uint32_t llama_hparams::n_expert_used_train(uint32_t il) const {
++    if (il < n_layer_all) {
++        return n_expert_used_train_arr[il];
++    }
++
++    GGML_ABORT("fatal error");
++}
++
+ uint32_t llama_hparams::n_expert_used_max() const {
+     uint32_t val = 0;
+     for (uint32_t il = 0; il < n_layer_all; ++il) {
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -117,6 +117,8 @@
+     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr;
+     // per-layer top-k expert routing count
+     std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_arr;
++    // per-layer trained top-k expert routing count from GGUF metadata (before kv_overrides)
++    std::array<uint32_t, LLAMA_MAX_LAYERS> n_expert_used_train_arr;
+ 
+     uint32_t n_layer_dense_lead = 0;
+     uint32_t n_lora_q           = 0;
+@@ -504,6 +506,8 @@
+ 
+     uint32_t n_expert_used(uint32_t il = 0) const;
+ 
++    uint32_t n_expert_used_train(uint32_t il = 0) const;
++
+     // return the maximum n_expert_used across all layers
+     uint32_t n_expert_used_max() const;
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -422,11 +422,12 @@
+     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
+ 
+     template<typename T>
+-    bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
+-        auto it = kv_overrides.find(key);
+-
+-        const struct llama_model_kv_override * override =
+-            it != kv_overrides.end() ? &it->second : nullptr;
++    bool llama_model_loader::get_key(const std::string & key, T & result, bool required, bool allow_override) {
++        const struct llama_model_kv_override * override = nullptr;
++        if (allow_override) {
++            auto it = kv_overrides.find(key);
++            override = it != kv_overrides.end() ? &it->second : nullptr;
++        }
+ 
+         const bool found = GGUFMeta::GKV<T>::set(metadata, key, result, override);
+ 
+@@ -438,20 +439,20 @@
+     }
+ 
+     template<typename T>
+-    bool llama_model_loader::get_key(enum llm_kv kid, T & result, bool required) {
+-        return get_key(llm_kv(kid), result, required);
++    bool llama_model_loader::get_key(enum llm_kv kid, T & result, bool required, bool allow_override) {
++        return get_key(llm_kv(kid), result, required, allow_override);
+     }
+ 
+-    template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required);
+-    template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required);
+-    template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
+-    template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required);
+-    template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required);
++    template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required, bool allow_override);
++    template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required, bool allow_override);
++    template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required, bool allow_override);
++    template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required, bool allow_override);
++    template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required, bool allow_override);
+ 
+     template<>
+-    bool llama_model_loader::get_key(enum llm_kv kid, enum llama_pooling_type & result, bool required) {
++    bool llama_model_loader::get_key(enum llm_kv kid, enum llama_pooling_type & result, bool required, bool allow_override) {
+         uint32_t tmp;
+-        const bool found = get_key(kid, tmp, required);
++        const bool found = get_key(kid, tmp, required, allow_override);
+         if (found) {
+             result = (enum llama_pooling_type) tmp;
+         } else {
+@@ -462,7 +463,7 @@
+ 
+     // get array of n <= N_MAX elements, or a single element repeated n times
+     template<typename T, size_t N_MAX>
+-    bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
++    bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required, bool allow_override) {
+         const int kid = gguf_find_key(metadata, key.c_str());
+ 
+         if (kid < 0) {
+@@ -489,7 +490,7 @@
+ 
+         T value;
+ 
+-        bool ok = get_key(key, value, required);
++        bool ok = get_key(key, value, required, allow_override);
+         if (!ok) {
+             return false;
+         }
+@@ -502,8 +503,8 @@
+     }
+ 
+     template<typename T>
+-    bool llama_model_loader::get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required) {
+-        return get_key_or_arr(llm_kv(kid), result, n, required);
++    bool llama_model_loader::get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required, bool allow_override) {
++        return get_key_or_arr(llm_kv(kid), result, n, required, allow_override);
+     }
+ 
+     bool llama_model_loader::get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required) {
+@@ -530,9 +531,9 @@
+     }
+ 
+     // TODO: this is not very clever - figure out something better
+-    template bool llama_model_loader::get_key_or_arr<std::array<int,      4>>  (enum llm_kv kid, std::array<int,      4>   & result, uint32_t n, bool required);
+-    template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
+-    template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
++    template bool llama_model_loader::get_key_or_arr<std::array<int,      4>>  (enum llm_kv kid, std::array<int,      4>   & result, uint32_t n, bool required, bool allow_override);
++    template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required, bool allow_override);
++    template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required, bool allow_override);
+ 
+ 
+ llama_model_loader::llama_model_loader(
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -205,16 +205,16 @@
+     bool get_arr(enum llm_kv kid, T & result, bool required = true);
+ 
+     template<typename T>
+-    bool get_key(const std::string & key, T & result, bool required = true);
++    bool get_key(const std::string & key, T & result, bool required = true, bool allow_override = true);
+ 
+     template<typename T>
+-    bool get_key(enum llm_kv kid, T & result, bool required = true);
++    bool get_key(enum llm_kv kid, T & result, bool required = true, bool allow_override = true);
+ 
+     template<typename T, size_t N_MAX>
+-    bool get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required = true);
++    bool get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required = true, bool allow_override = true);
+ 
+     template<typename T>
+-    bool get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required = true);
++    bool get_key_or_arr(enum llm_kv kid, T & result, uint32_t n, bool required = true, bool allow_override = true);
+ 
+     bool get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required = true);
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1624,15 +1624,18 @@
+     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
+     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
+     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
+-    std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
+-    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
++    std::fill(hparams.n_expert_used_arr.begin(),       hparams.n_expert_used_arr.end(),       0);
++    std::fill(hparams.n_expert_used_train_arr.begin(), hparams.n_expert_used_train_arr.end(), 0);
++    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr,       hparams.n_layer_all, false);
++    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_train_arr, hparams.n_layer_all, false, false);
+     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
+     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
+ 
+     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
+         if (hparams.n_expert <= 1) {
+             hparams.n_expert = 0;
+-            std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
++            std::fill(hparams.n_expert_used_arr.begin(),       hparams.n_expert_used_arr.end(),       0);
++            std::fill(hparams.n_expert_used_train_arr.begin(), hparams.n_expert_used_train_arr.end(), 0);
+         }
+     }
+ 
