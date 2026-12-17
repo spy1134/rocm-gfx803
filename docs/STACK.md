@@ -671,6 +671,8 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 181 | the grouped fp32 MoE GEMM of 118/148 starts at a tokens-per-expert count per weight type (Q8_0 from 1, Q4_K and Q5_0 from 8, Q6_K 16) | chat-length prompts ran their experts on mmq's emulated int8 dot products ([`pk.md`](migration/results/pk.md)) |
 | 182 | dense products with a Q4_K, Q5_0, Q8_0 or Q6_K weight at 16-512 columns run on the same fp32 tiles | the same, for attention, shared-expert and dense layers: Qwen3.5 9B chat turns 1.15-1.5x faster ([`pk.md`](migration/results/pk.md)) |
 | 186 | 106's fp32 weight copies live in one buffer per device, shared by every llama context | each context (an MTP head runs in a second one) kept its own copies in a pool the fit does not count: about 400 MiB unplanned ([`mf.md`](migration/results/mf.md)) |
+| 187 | the CPU's MUL_MAT_ID shares one-token expert products among its threads in 16 x 16 chunks taken from a counter (upstream #34600) | each expert was split statically, so one slowed thread held up the others at every layer; same bits, Gemma 4 generation +1.6%, Qwen3.6 35B +0.8% ([`ex2.md`](migration/results/ex2.md)) |
+| 189 | opt-in `--moe-norm-cal`: with fewer experts per token than trained, the selected routing weights are divided by the trained top-k's sum (upstream draft #34752) | renormalizing over the surviving experts inflates the MoE output; Qwen3.6 35B at 5 of 8 experts KLD 0.114 -> 0.062; off by default, graph unchanged when off ([`ex2.md`](migration/results/ex2.md)) |
 
 Patches 160-162 together: Qwen4-35B-A3B generation +18.6% under the plain fit, +22.7% with `start-qwen4.sh`'s
 settings ([`p2.md`](migration/results/p2.md)).
