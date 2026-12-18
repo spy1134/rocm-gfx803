@@ -37,13 +37,36 @@ WHAT
   GGML_CUDA_GCN4_FA_DECODE_NCOLS2=2|4|8 forces the one-token head-group
   width, for shapes the width table was not measured on.
 
-Compile level (gfx803, -O3): no scratch in any instance; VGPRs at head size
-256 for 2/4/8 query heads per block are 86/107/230 for q4_0 (87/105/245 for
-q8_0); occupancy unchanged. Instructions per 64 keys at head size 256, 4
-heads per block: q8_0 6063 -> 4806; q4_0/q4_0 5441, q8_0/q4_0 5142,
-q4_0/q8_0 5105.
+Resources in the built library (perf4 -> this patch, q8_0 cache; q4_0 in
+brackets): VGPRs at head size 256, one token, 2/4/8 query heads per block
+69/97/193 -> 88/87/245 (84/107/230); two tokens 125 -> 109 (111); head size
+512, one token 111 -> 107 (84), two tokens 129 -> 125 (125). No scratch.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE.
+VERIFIED on an RX 590 (gfx803, ROCm 10.2 stack, image built on perf4):
+- test-backend-ops FLASH_ATTN_EXT against the CPU: all cases 4466/4466;
+  gfx803 decode cases 4858/4858; q4_0 set (q4_0/q4_0, q8_0/q4_0, q4_0/q8_0,
+  head 64-512, 2-8 query heads per K/V head, 256-32768 keys, 1-2 tokens,
+  sinks) 5609/5609; with 7 fully masked rows 6517/6517 and 5609/5609.
+- KL divergence of Qwen4 35B-A3B against the CPU (512-token context, 8
+  chunks): q8_0 cache 0.012304 at -ub 1 and 0.012525 at -ub 2, the digits
+  of the image without this patch; q4_0 0.017419 / 0.017494 (without the
+  patch, through the generic kernels: 0.016883 / 0.017359, within one
+  standard error). Gemma 4 chat text at -ub 1 (one-token decode in every
+  layer, head 512 included): 0.028398, the digits without this patch.
+- Qwen3.6 35B, Gemma 4 26B and Qwen3.5 9B with a q8_0 cache: answers
+  byte-identical to the image without this patch, prompt and generation
+  speed level (short context).
+- Per attention call, 2 K/V heads x 8 query heads, head 256, 32768 keys:
+  q8_0 one token 603 -> 308 us, two tokens 577 -> 518 us; q4_0 617 -> 296
+  and 2266 -> 612 us; q8_0 K with q4_0 V 2461 -> 323 and 10884 -> 598 us.
+- Qwen4 35B-A3B, 128k q4_0 cache, -ub 1024, MTP head: generation 30.6 ->
+  30.8 tok/s empty, 21.0 -> 27.5 at 32k deep, 12.0 -> 20.4 at 127k deep.
+  64k q8_0 without MTP: 20.6 -> 22.9 tok/s at 61k deep.
+- Slower: head 512, one token, q8_0 K (Gemma 4's head-512 layers): 118.6 ->
+  143.1 us at 4096 keys, 758 -> 934 us at 32768 keys per call. Same VGPRs
+  and shared memory as before; cause not traced. Gemma 4 at 64k, q8_0
+  cache: generation 27.8 -> 27.1 tok/s at 32k deep, 26.2 -> 25.1 at 61k
+  (same text); level up to 8k.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 index 0b5f733db..dea7213b5 100644
