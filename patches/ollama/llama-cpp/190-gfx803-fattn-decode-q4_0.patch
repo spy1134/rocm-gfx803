@@ -1,0 +1,441 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+102, 144, 157 and 167): the gfx803 decode attention kernel also reads a
+q4_0 K and V cache (any mix of q8_0 and q4_0), and its K phase reads the
+query from shared memory four values at a time.
+gfx803-specific: the kernel runs only on GCN4.
+
+WHY
+---
+A q4_0 KV cache takes 18 bytes per 32 values against 34 for q8_0, so on an
+8 GB card it roughly doubles the context that fits. Patch 102's decode
+kernel accepts q8_0 only. With a q4_0 cache, one-token decode goes to the
+generic vec kernel (emulated dp4a, every K/V row read once per query head),
+and a two-token batch (an MTP or draft verify) or a mixed q8_0/q4_0 cache
+goes to the tile kernel, which first converts the whole K and V views of
+the layer to fp16, on every layer and every step.
+
+The q8_0 kernel is bound by instruction issue and shared-memory reads, not
+by memory bandwidth: at head size 256 with 4 query heads per block its K
+phase spends most of its instructions on scalar ds_read_b32 reads of the
+query, one per value and query head.
+
+WHAT
+----
+- The kernel takes the K and V types as template parameters (q8_0 or
+  q4_0), dispatched per node from the cache types.
+- q4_0 K: a pair of blocks is read as 9 whole dwords; the first block's 16
+  quant bytes straddle a 2-byte offset and are re-aligned with one shift
+  pair per dword. Low and high nibbles are masked in place; the high half
+  (16 times its value) is scaled by 1/16 once per block, and the -8 offset
+  of q4_0 is folded into a per-block sum of the query, computed once per
+  block of queries in shared memory.
+- q4_0 V: one multiply-add per value, d*n - 8*d.
+- The K phase reads the query as float4 (one ds_read_b128 per four values)
+  for both types. The products are added in the same order as before, so
+  a q8_0 cache gives the same bits as without this patch.
+- GGML_CUDA_GCN4_FA_DECODE_Q4=0 leaves q4_0 caches to the generic kernels;
+  GGML_CUDA_GCN4_FA_DECODE_NCOLS2=2|4|8 forces the one-token head-group
+  width, for shapes the width table was not measured on.
+
+Compile level (gfx803, -O3): no scratch in any instance; VGPRs at head size
+256 for 2/4/8 query heads per block are 86/107/230 for q4_0 (87/105/245 for
+q8_0); occupancy unchanged. Instructions per 64 keys at head size 256, 4
+heads per block: q8_0 6063 -> 4806; q4_0/q4_0 5441, q8_0/q4_0 5142,
+q4_0/q8_0 5105.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE.
+
+diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+index 0b5f733db..dea7213b5 100644
+--- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
++++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+@@ -1,7 +1,7 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ 
+-// Token generation with a q8_0 KV cache on gfx803 (GCN4).
++// Token generation with a q8_0 or q4_0 KV cache on gfx803 (GCN4).
+ //
+ // The generic vec kernel needs about 229 VGPRs here, so a SIMD holds one of its waves and
+ // nothing hides the latency of its K/V loads: at 8192 tokens of context it moves K/V at about
+@@ -50,7 +50,10 @@ static __device__ __forceinline__ float fattn_gcn4_wave_sum(float v) {
+ 
+ // D == head size, ncols2 == query heads per block, ncols1 == query tokens per block. A block serves its ncols1*ncols2
+ // queries as one set of columns c: token c / ncols2, head c % ncols2; every K/V row is read once for all of them.
+-template <int D, int ncols2, int ncols1 = 1>
++static_assert(QK4_0 == QK8_0, "q4_0 and q8_0 blocks cover the same number of values");
++
++// Both K and V are q8_0 (34 B per 32 values) or q4_0 (18 B). K and V types are independent.
++template <int D, int ncols2, int ncols1 = 1, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q8_0>
+ __launch_bounds__(fattn_gcn4_nwarps*fattn_gcn4_warp_size, 1)
+ static __global__ void flash_attn_gcn4_decode_q8_0(
+         const float2 * Q_ptr,
+@@ -78,9 +81,11 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         const fattn_bias_indexed bias) {
+     ggml_cuda_pdl_lc();
+ #if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
+-    constexpr int nblocks_row = D/QK8_0;                // q8_0 blocks per K/V row
++    constexpr int nblocks_row = D/QK8_0;                // blocks per K/V row
+     constexpr int dims_lane   = D/fattn_gcn4_warp_size; // output dimensions per lane
+-    static_assert(nblocks_row % 2 == 0, "K rows are read in pairs of q8_0 blocks");
++    static_assert(nblocks_row % 2 == 0, "K rows are read in pairs of blocks");
++    static_assert(type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0, "bad K type");
++    static_assert(type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0, "bad V type");
+ 
+     constexpr int ncols = ncols1*ncols2;
+ 
+@@ -102,7 +107,10 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     const char * V     = V_ptr + s23*sequence + int64_t(s22)*head_KV;
+     const half * maskh = mask_ptr + s33*(sequence % ne33);
+ 
+-    __shared__ float Q_s[ncols][D];
++    // float4 reads of Q_s: every read of four values is one ds_read_b128 whose address is a single base plus an immediate
++    __shared__ __align__(16) float Q_s[ncols][D];
++    // -8 times the sum of each 32-value block of Q: the q4_0 offset of the K values, applied once per block
++    __shared__ float Q_off_s[ncols][type_K == GGML_TYPE_Q4_0 ? nblocks_row : 1];
+     __shared__ float KQ_max_s[fattn_gcn4_nwarps][ncols];
+     __shared__ float VKQ_s[ncols][D];
+     __shared__ float KQ_sum_s[ncols];
+@@ -116,6 +124,19 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         Q_s[c][i % D] = h < nheads && j < ntok ? scale*Q_c[i % D] : 0.0f;
+     }
+     __syncthreads();
++    if constexpr (type_K == GGML_TYPE_Q4_0) {
++        for (int i = warp*fattn_gcn4_warp_size + lane; i < ncols*nblocks_row; i += fattn_gcn4_rows) {
++            const int c  = i / nblocks_row;
++            const int ib = i % nblocks_row;
++            float sum = 0.0f;
++#pragma unroll
++            for (int b = 0; b < QK4_0; ++b) {
++                sum += Q_s[c][ib*QK4_0 + b];
++            }
++            Q_off_s[c][ib] = -8.0f*sum;
++        }
++        __syncthreads();
++    }
+ 
+     float KQ_max[ncols];
+     float KQ_sum[ncols]; // this lane's share, reduced over the warp at the end
+@@ -130,10 +151,14 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         }
+     }
+ 
+-    // Each lane's V dimensions lie in one q8_0 block of the row.
++    // Each lane's V dimensions lie in one block of the row. In a q4_0 block value j of the first half is the low
++    // nibble of byte j and value j + 16 is the high nibble of the same byte; a lane's dimensions never cross the
++    // halves because dims_lane divides 16.
+     const int dim0   = lane*dims_lane;
+     const int ib_V   = dim0 / QK8_0;
+     const int iqs_V  = dim0 % QK8_0;
++    const int iqs_V4 = iqs_V % (QK4_0/2);
++    const int nib_V  = iqs_V >= QK4_0/2 ? 4 : 0;
+ 
+     const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence*gridDim.x + blockIdx.x] : ne11;
+     for (int k0 = blockIdx.y*fattn_gcn4_rows + warp*fattn_gcn4_warp_size; k0 < k_VKQ_max; k0 += gridDim.y*fattn_gcn4_rows) {
+@@ -152,41 +177,112 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+             KQ[c] = 0.0f;
+         }
+ 
+-        // A pair of q8_0 blocks is 68 bytes, so with 4-byte aligned rows each pair starts
+-        // 4-byte aligned and loads as 17 whole dwords: the first block's scale is the low
+-        // half of dword 0 and its quants start at byte 2, the second block's scale is the
+-        // high half of dword 8 and its quants are dwords 9-16.
++        // K rows are read by whole dwords: a pair of q8_0 blocks is 68 bytes (17 dwords, the first block's scale is the
++        // low half of dword 0 and its quants start at byte 2, the second block's scale is the high half of dword 8 and
++        // its quants are dwords 9-16); a pair of q4_0 blocks is 36 bytes (9 dwords, scales in the low half of dword 0
++        // and the high half of dword 4, the first block's 16 quant bytes straddle dwords 0-4 and are re-aligned, the
++        // second block's are dwords 5-8).
++        constexpr int K_dwords = type_K == GGML_TYPE_Q8_0 ? 17 : 9;
+         const int * K_row = (const int *) (K + int64_t(k)*s11);
+ #pragma unroll
+         for (int ib = 0; ib < nblocks_row; ib += 2) {
+-            int w[17];
++            int w[K_dwords];
+ #pragma unroll
+-            for (int l = 0; l < 17; ++l) {
+-                w[l] = K_row[(ib/2)*17 + l];
++            for (int l = 0; l < K_dwords; ++l) {
++                w[l] = K_row[(ib/2)*K_dwords + l];
+             }
+-            const float d0 = __half2float(__ushort_as_half(uint16_t(w[0] & 0xFFFF)));
+-            const float d1 = __half2float(__ushort_as_half(uint16_t(uint32_t(w[8]) >> 16)));
+ 
+-            float sum0[ncols];
+-            float sum1[ncols];
++            if constexpr (type_K == GGML_TYPE_Q8_0) {
++                const float d0 = __half2float(__ushort_as_half(uint16_t(w[0] & 0xFFFF)));
++                const float d1 = __half2float(__ushort_as_half(uint16_t(uint32_t(w[8]) >> 16)));
++
++                float sum0[ncols];
++                float sum1[ncols];
+ #pragma unroll
+-            for (int c = 0; c < ncols; ++c) {
+-                sum0[c] = 0.0f;
+-                sum1[c] = 0.0f;
+-            }
++                for (int c = 0; c < ncols; ++c) {
++                    sum0[c] = 0.0f;
++                    sum1[c] = 0.0f;
++                }
+ #pragma unroll
+-            for (int b = 0; b < QK8_0; ++b) {
+-                const float k0f = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
+-                const float k1f = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
++                for (int bq = 0; bq < QK8_0/4; ++bq) {
++                    float k0f[4];
++                    float k1f[4];
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) {
++                        const int b = bq*4 + e;
++                        k0f[e] = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
++                        k1f[e] = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
++                    }
++#pragma unroll
++                    for (int c = 0; c < ncols; ++c) {
++                        const float4 q0 = *(const float4 *) (Q_it + c*D +  ib     *QK8_0 + bq*4);
++                        const float4 q1 = *(const float4 *) (Q_it + c*D + (ib + 1)*QK8_0 + bq*4);
++                        sum0[c] += k0f[0]*q0.x;
++                        sum0[c] += k0f[1]*q0.y;
++                        sum0[c] += k0f[2]*q0.z;
++                        sum0[c] += k0f[3]*q0.w;
++                        sum1[c] += k1f[0]*q1.x;
++                        sum1[c] += k1f[1]*q1.y;
++                        sum1[c] += k1f[2]*q1.z;
++                        sum1[c] += k1f[3]*q1.w;
++                    }
++                }
+ #pragma unroll
+                 for (int c = 0; c < ncols; ++c) {
+-                    sum0[c] += k0f*Q_it[c*D +  ib     *QK8_0 + b];
+-                    sum1[c] += k1f*Q_it[c*D + (ib + 1)*QK8_0 + b];
++                    KQ[c] += d0*sum0[c] + d1*sum1[c];
+                 }
+-            }
++            } else {
++                const float d_blk[2] = {
++                    __half2float(__ushort_as_half(uint16_t(w[0] & 0xFFFF))),
++                    __half2float(__ushort_as_half(uint16_t(uint32_t(w[4]) >> 16))),
++                };
++                int qs[2][4];
+ #pragma unroll
+-            for (int c = 0; c < ncols; ++c) {
+-                KQ[c] += d0*sum0[c] + d1*sum1[c];
++                for (int i = 0; i < 4; ++i) {
++                    qs[0][i] = int((uint32_t(w[i]) >> 16) | (uint32_t(w[i + 1]) << 16));
++                    qs[1][i] = w[5 + i];
++                }
++#pragma unroll
++                for (int blk = 0; blk < 2; ++blk) {
++                    // The low nibbles pair with the first half of the block's queries, the high nibbles (masked in
++                    // place, so 16 times their value) with the second half; the 1/16 is applied once per block.
++                    float lo[ncols];
++                    float hi[ncols];
++#pragma unroll
++                    for (int c = 0; c < ncols; ++c) {
++                        lo[c] = Q_off_s[c][ib + blk];
++                        hi[c] = 0.0f;
++                    }
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const uint32_t ql = uint32_t(qs[blk][i]) & 0x0F0F0F0Fu;
++                        const uint32_t qh = uint32_t(qs[blk][i]) & 0xF0F0F0F0u;
++                        float kl[4];
++                        float kh[4];
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) {
++                            kl[e] = float(uint8_t(ql >> (8*e)));
++                            kh[e] = float(uint8_t(qh >> (8*e)));
++                        }
++#pragma unroll
++                        for (int c = 0; c < ncols; ++c) {
++                            const float4 ql4 = *(const float4 *) (Q_it + c*D + (ib + blk)*QK4_0 +                i*4);
++                            const float4 qh4 = *(const float4 *) (Q_it + c*D + (ib + blk)*QK4_0 + QK4_0/2 + i*4);
++                            lo[c] += kl[0]*ql4.x;
++                            lo[c] += kl[1]*ql4.y;
++                            lo[c] += kl[2]*ql4.z;
++                            lo[c] += kl[3]*ql4.w;
++                            hi[c] += kh[0]*qh4.x;
++                            hi[c] += kh[1]*qh4.y;
++                            hi[c] += kh[2]*qh4.z;
++                            hi[c] += kh[3]*qh4.w;
++                        }
++                    }
++#pragma unroll
++                    for (int c = 0; c < ncols; ++c) {
++                        KQ[c] += d_blk[blk]*(lo[c] + hi[c]*0.0625f);
++                    }
++                }
+             }
+         }
+ 
+@@ -212,18 +308,49 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+ 
+ #pragma unroll 4
+         for (int r = 0; r < fattn_gcn4_warp_size; ++r) {
+-            const block_q8_0 * V_r = (const block_q8_0 *) (V + int64_t(k0 + r)*s21) + ib_V;
+-            const float d = __half2float(V_r->d);
+-            int8_t qs[dims_lane];
+-            if constexpr (dims_lane == 1) {
+-                qs[0] = V_r->qs[iqs_V];
+-            } else {
+-                ggml_cuda_memcpy_1<dims_lane, 2>(qs, V_r->qs + iqs_V);
+-            }
++            const char * V_row = V + int64_t(k0 + r)*s21;
+             float v[dims_lane];
++            if constexpr (type_V == GGML_TYPE_Q8_0) {
++                const block_q8_0 * V_r = (const block_q8_0 *) V_row + ib_V;
++                const float d = __half2float(V_r->d);
++                int8_t qs[dims_lane];
++                if constexpr (dims_lane == 1) {
++                    qs[0] = V_r->qs[iqs_V];
++                } else {
++                    ggml_cuda_memcpy_1<dims_lane, 2>(qs, V_r->qs + iqs_V);
++                }
+ #pragma unroll
+-            for (int e = 0; e < dims_lane; ++e) {
+-                v[e] = d*float(qs[e]);
++                for (int e = 0; e < dims_lane; ++e) {
++                    v[e] = d*float(qs[e]);
++                }
++            } else {
++                // d*(n - 8) as one multiply-add per value
++                const block_q4_0 * V_r = (const block_q4_0 *) V_row + ib_V;
++                const float d  = __half2float(V_r->d);
++                const float d8 = -8.0f*d;
++                if constexpr (dims_lane % 4 == 0) {
++                    int qw[dims_lane/4];
++                    ggml_cuda_memcpy_1<dims_lane, 2>(qw, V_r->qs + iqs_V4);
++#pragma unroll
++                    for (int j = 0; j < dims_lane/4; ++j) {
++                        const uint32_t u = (uint32_t(qw[j]) >> nib_V) & 0x0F0F0F0Fu;
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) {
++                            v[4*j + e] = fmaf(float(uint8_t(u >> (8*e))), d, d8);
++                        }
++                    }
++                } else {
++                    uint8_t qs[dims_lane];
++                    if constexpr (dims_lane == 1) {
++                        qs[0] = V_r->qs[iqs_V4];
++                    } else {
++                        ggml_cuda_memcpy_1<dims_lane, 2>(qs, V_r->qs + iqs_V4);
++                    }
++#pragma unroll
++                    for (int e = 0; e < dims_lane; ++e) {
++                        v[e] = fmaf(float((qs[e] >> nib_V) & 0x0F), d, d8);
++                    }
++                }
+             }
+ #pragma unroll
+             for (int c = 0; c < ncols; ++c) {
+@@ -322,19 +449,19 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+ #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
+ }
+ 
+-template <int D, int ncols2, int ncols1 = 1>
++template <int D, int ncols2, int ncols1, ggml_type type_K, ggml_type type_V>
+ static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1>, fattn_gcn4_nwarps, 0,
++    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1, type_K, type_V>, fattn_gcn4_nwarps, 0,
+         fattn_gcn4_rows, false, false, false, false, fattn_gcn4_warp_size);
+ }
+ 
+-template <int D>
++template <int D, ggml_type type_K, ggml_type type_V>
+ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
+     if (dst->src[0]->ne[1] == 2) {
+         // Two query tokens (an MTP or draft verify pass) share every K/V row read. Blocks of two heads, four query
+         // columns, beat four heads at every shape measured (RX 590, head sizes 128-512, 2-8 heads per K/V head,
+         // 1024-16384 keys): the wider blocks held fewer waves per SIMD.
+-        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 2>(ctx, dst);
++        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 2, type_K, type_V>(ctx, dst);
+         return;
+     }
+     if constexpr (D == 512) {
+@@ -343,7 +470,7 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+         // length (RX 590, 2 K/V heads x 8 query heads, 512-32768 keys: 48-889 us against 77-1483
+         // at 4 heads and 139-1723 at 8).
+         GGML_UNUSED(gqa_ratio);
+-        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2>(ctx, dst);
++        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst);
+     } else {
+         // Wider head groups read K/V fewer times but give fewer, longer blocks, which only pays
+         // off once there are enough blocks to fill the GPU. The block counts at which a width
+@@ -352,18 +479,39 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+         auto nblocks = [&](const int ncols2) {
+             return K->ne[2]*K->ne[3]*((gqa_ratio + ncols2 - 1)/ncols2)*(K->ne[1]/fattn_gcn4_rows);
+         };
+-        if (gqa_ratio > 4 && nblocks(8) >= 128) {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 8>(ctx, dst);
+-        } else if (gqa_ratio > 2 && nblocks(4) >= 32) {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 4>(ctx, dst);
++        // GGML_CUDA_GCN4_FA_DECODE_NCOLS2=2|4|8 forces a width, for shapes the table above was not measured on
++        // (2 K/V heads x 8 query heads at 32768 keys picks 8, a block of 245 VGPRs and one wave per SIMD).
++        static const int forced = [] {
++            const char * env = getenv("GGML_CUDA_GCN4_FA_DECODE_NCOLS2");
++            return env == nullptr ? 0 : atoi(env);
++        }();
++        if (forced == 8 || (forced == 0 && gqa_ratio > 4 && nblocks(8) >= 128)) {
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 8, 1, type_K, type_V>(ctx, dst);
++        } else if (forced == 4 || (forced == 0 && gqa_ratio > 2 && nblocks(4) >= 32)) {
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 4, 1, type_K, type_V>(ctx, dst);
+         } else {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2>(ctx, dst);
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst);
+         }
+     }
+ }
+ 
++template <int D>
++static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_types(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
++    const ggml_type type_K = dst->src[1]->type;
++    const ggml_type type_V = dst->src[2]->type;
++    if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio);
++    } else if (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio);
++    } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0) {
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio);
++    } else {
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio);
++    }
++}
++
+ // Runs the kernel above and returns true if it applies to dst, else returns false.
+-// Also asked by ggml_cuda_flash_attn_ext_get_alloc_size: this kernel reads q8_0 K/V as stored, so a
++// Also asked by ggml_cuda_flash_attn_ext_get_alloc_size: this kernel reads q8_0 and q4_0 K/V as stored, so a
+ // case it takes needs no fp16 copies of K and V in dst's extra space. For one token of a 64k head-512
+ // layer those copies are 256 MiB that the compute buffer would hold and never use.
+ static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const ggml_tensor * dst) {
+@@ -393,7 +541,15 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const
+             max_bias != 0.0f || logit_softcap != 0.0f) {
+         return false;
+     }
+-    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || K->ne[0] != V->ne[0] || K->ne[1] % fattn_gcn4_rows != 0) {
++    // GGML_CUDA_GCN4_FA_DECODE_Q4=0 leaves q4_0 caches to the generic kernels, for comparison.
++    static const bool q4_0 = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_FA_DECODE_Q4");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    const auto type_ok = [&](const ggml_type type) {
++        return type == GGML_TYPE_Q8_0 || (q4_0 && type == GGML_TYPE_Q4_0);
++    };
++    if (!type_ok(K->type) || !type_ok(V->type) || K->ne[0] != V->ne[0] || K->ne[1] % fattn_gcn4_rows != 0) {
+         return false;
+     }
+     // K rows are read as whole dwords.
+@@ -417,10 +573,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+ 
+     const int gqa_ratio = dst->src[0]->ne[2] / dst->src[1]->ne[2];
+     switch (dst->src[1]->ne[0]) {
+-        case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2< 64>(ctx, dst, gqa_ratio); return true;
+-        case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<128>(ctx, dst, gqa_ratio); return true;
+-        case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<256>(ctx, dst, gqa_ratio); return true;
+-        case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<512>(ctx, dst, gqa_ratio); return true;
++        case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types< 64>(ctx, dst, gqa_ratio); return true;
++        case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<128>(ctx, dst, gqa_ratio); return true;
++        case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<256>(ctx, dst, gqa_ratio); return true;
++        case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<512>(ctx, dst, gqa_ratio); return true;
+         default:  return false;
+     }
+ }

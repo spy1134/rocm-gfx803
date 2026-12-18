@@ -33,7 +33,7 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 133	hip	ggml/src/ggml-cuda/quantize.cu	sum_q = warp_reduce_sum_impl<int, vals_per_sum/4>(sum_q);	1
 133	hip	ggml/src/ggml-cuda/topk-moe.cu	ggml_cuda_butterfly_xor<warp_size>(max_expert, mask)	2
 136	hip	ggml/src/ggml-cuda/fattn-gcn4-prompt.cuh	const int tile_z   = lin % gqa + gqa*(lin/(gqa*gridDim.x));	2
-144	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<512>	1
+144	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<512>	1
 145	hip	ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh	static void ggml_cuda_flash_attn_ext_gcn4_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {	1
 145	hip	ggml/src/ggml-cuda/fattn.cu	ggml_cuda_flash_attn_ext_gcn4_gemm_applies(device, dst)	1
 145	hip	ggml/src/ggml-cuda/fattn-gcn4-gemm.cuh	dst->src[5] || ggml_flash_attn_ext_has_bias(dst)	1
@@ -106,3 +106,5 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 187	hip	ggml/src/ggml-cpu/ggml-cpu.c	getenv("GGML_CPU_MMID_DYNAMIC_CHUNKS")	1
 189	cpu	src/llama-graph.cpp	ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train)	1
 189	hip	src/llama-graph.cpp	ggml_argsort_top_k(ctx0, selection_probs, n_expert_used_train)	1
+190	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_DECODE_Q4")	1
+190	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	if constexpr (type_K == GGML_TYPE_Q4_0) {	1
