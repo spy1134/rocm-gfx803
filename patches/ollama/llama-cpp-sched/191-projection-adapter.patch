@@ -1,0 +1,471 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973): projection
+adapters, a second adapter kind beside LoRA, for weight edits of the form
+W' = W - s B B^T W on the output rows (directional ablation). The edit is
+applied to a layer's outputs instead of to every edited weight, and it is
+loaded and switched per request like a LoRA. Wired into Qwen4-35B-A3B
+(qwen4exp). Not gfx803-specific code.
+
+WHY
+---
+A directional-ablation edit changes the output rows of every weight that
+writes into the residual stream of the edited layers. OpenUncensored's
+edit of Qwen4-35B-A3B is one: in layers 8-33 it changes attn_output (6
+layers), ssm_out (20), ffn_down_shexp (26) and ffn_down_exps (26, all 256
+experts), with one rank-2 basis B per layer, the same for all of a
+layer's weights, and strength s = 1.5. Expressed as a LoRA on the stock
+weights (lora_a = B^T W, lora_b = -s B), it costs 19% of the generation
+speed and 11% of the prompt read speed on an RX 590 at scale 1 (31.2 ->
+25.2 tok/s), without the expert list: every routed expert's down product
+gets a pair of mul_mat_id beside it, on the CPU for the experts that sit
+in system RAM. An active LoRA also turns off the MoE cache's CPU share
+(llama-moe-cache.cpp: cpu_part requires an empty LoRA set), which on this
+model drops the fixed hot-expert list and its 7-9.5%.
+
+The edit is linear in each weight's output: W'x = Wx - s B (B^T W x). When
+all the weights that write into one output of a sublayer share B and s,
+projecting that output is the same edit: y' = y - s B (B^T y). The routed
+experts commute with it because the router weights are scalars per token
+and expert, and every expert of the layer carries the same B; the shared
+expert's sigmoid gate is a scalar per token. Two projections of an
+[n_embd, n_tokens] tensor per edited layer then replace 78 LoRA pairs, the
+expert products are left as they are, and the CPU share stays in use.
+
+WHAT
+----
+- adapter.type "projection" in an adapter GGUF (general.type adapter,
+  general.architecture of the base model): the f32 key
+  adapter.projection.strength (s) and tensors blk.N.proj_attn_out and
+  blk.N.proj_ffn_out, F32 [n_embd, rank], the bases for the token
+  mixer's output and the FFN's output (shared plus routed experts, or a
+  dense MLP). tools/projection_adapter.py converts an edit stored as
+  <weight>.B / <weight>.s safetensors and refuses an edit for which one
+  projection per output is not exact.
+- The adapter is a llama_adapter_lora whose LoRA map is empty, so the
+  adapter API and llama-server's --lora, --lora-scaled,
+  --lora-init-without-apply, /lora-adapters and the per-request
+  "lora": [{"id": N, "scale": S}] work unchanged. Scale 1 is the edit as
+  published; 0 keeps the adapter out of the graph, which is then the
+  stock graph. Each basis and its transpose go to the buffer type of a
+  weight that writes into the output, so the projection runs on the
+  device that computes that output.
+- llm_graph_context::build_proj: B^T y (mul_mat), times
+  -(scale x strength), B times that (mul_mat with the transpose), added
+  to y: four nodes per output. qwen4exp calls it after the token mixer
+  and after the FFN. The loader refuses other architectures, whose
+  graphs make no such call.
+- Only adapters that carry LoRA weights turn off the MoE cache's CPU
+  share.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE.
+
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -4,6 +4,8 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ 
++#include <cinttypes>
++#include <cstdio>
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
+@@ -148,6 +150,159 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
+     return nullptr;
+ }
+ 
++// get extra buffer types of the CPU
++// TODO: a more general solution for non-CPU extra buft should be implemented in the future
++//       ref: https://github.com/ggml-org/llama.cpp/pull/12593#pullrequestreview-2718659948
++static std::vector<ggml_backend_buffer_type_t> llama_adapter_cpu_extra_bufts() {
++    std::vector<ggml_backend_buffer_type_t> buft_extra;
++    auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (!cpu_dev) {
++        throw std::runtime_error(format("%s: no CPU backend found", __func__));
++    }
++    auto * cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
++
++    auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
++        ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts");
++
++    if (ggml_backend_dev_get_extra_bufts_fn) {
++        ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(cpu_dev);
++        while (extra_bufts && *extra_bufts) {
++            buft_extra.emplace_back(*extra_bufts);
++            ++extra_bufts;
++        }
++    }
++    return buft_extra;
++}
++
++// Tensors blk.N.proj_attn_out and blk.N.proj_ffn_out, F32 [n_embd, rank]. Each basis goes to the buffer type of
++// a weight that writes into its site, so the projection runs on the device that computes the output it edits.
++static void llama_adapter_proj_init_impl(llama_model & model, gguf_context * ctx_gguf, ggml_context * ctx, llama_file & gguf_file, llama_adapter_lora & adapter) {
++    // a projection only acts where the architecture's graph calls build_proj
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        throw std::runtime_error(format("projection adapters are not supported for architecture %s", llm_arch_name(model.arch)));
++    }
++
++    const int64_t  n_embd  = model.hparams.n_embd;
++    const uint32_t n_layer = model.hparams.n_layer();
++
++    static const char * site_names[LLAMA_ADAPTER_PROJ_N_SITES] = { "proj_attn_out", "proj_ffn_out" };
++    static const std::vector<std::string> site_weights[LLAMA_ADAPTER_PROJ_N_SITES] = {
++        { "attn_output", "ssm_out" },
++        { "ffn_down_shexp", "ffn_down", "ffn_down_exps" },
++    };
++
++    const std::vector<ggml_backend_buffer_type_t> buft_extra = llama_adapter_cpu_extra_bufts();
++
++    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
++    const int n_tensors = gguf_get_n_tensors(ctx_gguf);
++    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
++        auto it = ctx_map.find(buft);
++        if (it != ctx_map.end()) {
++            return it->second;
++        }
++        ggml_init_params params = {
++            /*.mem_size   =*/ 2*n_tensors*ggml_tensor_overhead(),
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context * buft_ctx = ggml_init(params);
++        if (!buft_ctx) {
++            throw std::runtime_error("failed to create a context for the projection adapter");
++        }
++        ctx_map[buft] = buft_ctx;
++        adapter.ctxs.emplace_back(buft_ctx);
++        return buft_ctx;
++    };
++
++    adapter.proj.assign(n_layer, {});
++    std::vector<std::pair<ggml_tensor *, llama_adapter_proj_weight *>> loaded;
++
++    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
++        const std::string name(cur->name);
++        int  il = -1;
++        char rest[64] = {};
++        if (sscanf(name.c_str(), "blk.%d.%63s", &il, rest) != 2 || il < 0 || (uint32_t) il >= n_layer) {
++            throw std::runtime_error("projection tensor '" + name + "' does not name a layer of the model");
++        }
++        int site = -1;
++        for (int s = 0; s < LLAMA_ADAPTER_PROJ_N_SITES; ++s) {
++            if (strcmp(rest, site_names[s]) == 0) {
++                site = s;
++            }
++        }
++        if (site < 0) {
++            throw std::runtime_error("projection tensor '" + name + "' has an unknown site");
++        }
++        if (cur->type != GGML_TYPE_F32 || cur->ne[0] != n_embd || cur->ne[1] < 1 || cur->ne[1] > n_embd || cur->ne[2] != 1 || cur->ne[3] != 1) {
++            throw std::runtime_error(format("projection tensor '%s' must be F32 [%" PRId64 ", rank]", name.c_str(), n_embd));
++        }
++        llama_adapter_proj_weight & pw = adapter.proj[il][site];
++        if (pw.b != nullptr) {
++            throw std::runtime_error("projection tensor '" + name + "' appears twice");
++        }
++
++        const ggml_tensor * model_tensor = nullptr;
++        for (const std::string & w : site_weights[site]) {
++            model_tensor = model.get_tensor(format("blk.%d.%s.weight", il, w.c_str()).c_str());
++            if (model_tensor) {
++                break;
++            }
++        }
++        if (!model_tensor) {
++            throw std::runtime_error("projection tensor '" + name + "' targets a site that layer " + std::to_string(il) + " does not have");
++        }
++        auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
++        for (auto & ex : buft_extra) {
++            if (ex == buft) {
++                buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++                break;
++            }
++        }
++
++        ggml_context * dev_ctx = ctx_for_buft(buft);
++        pw.b  = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, n_embd, cur->ne[1]);
++        pw.bt = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, cur->ne[1], n_embd);
++        ggml_format_name(pw.b,  "%s",   name.c_str());
++        ggml_format_name(pw.bt, "%s.t", name.c_str());
++        loaded.emplace_back(cur, &pw);
++    }
++
++    for (auto & it : ctx_map) {
++        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first) };
++        if (!buf) {
++            throw std::runtime_error("failed to allocate buffer for projection adapter");
++        }
++        LLAMA_LOG_INFO("%s: %10s projection buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
++        adapter.bufs.emplace_back(std::move(buf));
++    }
++
++    std::vector<float> b;
++    std::vector<float> bt;
++    for (auto & [orig, pw] : loaded) {
++        const size_t offs = gguf_get_data_offset(ctx_gguf) + gguf_get_tensor_offset(ctx_gguf, gguf_find_tensor(ctx_gguf, orig->name));
++        const size_t size = ggml_nbytes(orig);
++        if (offs + size < offs || offs + size > gguf_file.size()) {
++            throw std::runtime_error(format("projection tensor '%s' data is not within the file bounds, file is corrupted or incomplete", orig->name));
++        }
++        const int64_t rank = orig->ne[1];
++        b.resize(n_embd*rank);
++        bt.resize(n_embd*rank);
++        gguf_file.seek(offs, SEEK_SET);
++        gguf_file.read_raw(b.data(), size);
++        for (int64_t r = 0; r < rank; ++r) {
++            for (int64_t i = 0; i < n_embd; ++i) {
++                bt[i*rank + r] = b[r*n_embd + i];
++            }
++        }
++        ggml_backend_tensor_set(pw->b,  b.data(),  0, size);
++        ggml_backend_tensor_set(pw->bt, bt.data(), 0, size);
++    }
++
++    model.loras.insert(&adapter);
++
++    LLAMA_LOG_INFO("%s: loaded %zu projection bases, strength %g\n", __func__, loaded.size(), adapter.proj_strength);
++}
++
+ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
+     ggml_context * ctx_init;
+     gguf_init_params meta_gguf_params = {
+@@ -214,8 +369,15 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         }
+ 
+         auto adapter_type = get_kv_str(llm_kv(LLM_KV_ADAPTER_TYPE));
+-        if (adapter_type != "lora") {
+-            throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
++        if (adapter_type == "projection") {
++            const int sid = gguf_find_key(gguf_ctx, llm_kv(LLM_KV_ADAPTER_PROJECTION_STRENGTH).c_str());
++            if (sid < 0 || gguf_get_kv_type(gguf_ctx, sid) != GGUF_TYPE_FLOAT32) {
++                throw std::runtime_error("projection adapter without an f32 " + llm_kv(LLM_KV_ADAPTER_PROJECTION_STRENGTH));
++            }
++            adapter.is_proj       = true;
++            adapter.proj_strength = gguf_get_val_f32(gguf_ctx, sid);
++        } else if (adapter_type != "lora") {
++            throw std::runtime_error("expect adapter.type to be 'lora' or 'projection', but got: " + adapter_type);
+         }
+ 
+         adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
+@@ -241,6 +403,11 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         }
+     }
+ 
++    if (adapter.is_proj) {
++        llama_adapter_proj_init_impl(model, ctx_gguf.get(), ctx.get(), gguf_file, adapter);
++        return;
++    }
++
+     int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
+ 
+     // contexts for each buffer type
+@@ -296,28 +463,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         }
+     }
+ 
+-    // get extra buffer types of the CPU
+-    // TODO: a more general solution for non-CPU extra buft should be implemented in the future
+-    //       ref: https://github.com/ggml-org/llama.cpp/pull/12593#pullrequestreview-2718659948
+-    std::vector<ggml_backend_buffer_type_t> buft_extra;
+-    {
+-        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+-        if (!cpu_dev) {
+-            throw std::runtime_error(format("%s: no CPU backend found", __func__));
+-        }
+-        auto * cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+-
+-        auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
+-            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts");
+-
+-        if (ggml_backend_dev_get_extra_bufts_fn) {
+-            ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(cpu_dev);
+-            while (extra_bufts && *extra_bufts) {
+-                buft_extra.emplace_back(*extra_bufts);
+-                ++extra_bufts;
+-            }
+-        }
+-    }
++    const std::vector<ggml_backend_buffer_type_t> buft_extra = llama_adapter_cpu_extra_bufts();
+ 
+     // add tensors
+     for (auto & it : ab_map) {
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml-cpp.h"
+ 
++#include <array>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -60,16 +61,36 @@ struct llama_adapter_lora_weight {
+     llama_adapter_lora_weight(ggml_tensor * a, ggml_tensor * b) : a(a), b(b) {}
+ };
+ 
++// Points in a layer where a projection adapter edits the residual-stream update: the token mixer's
++// output (attention or linear attention) and the FFN's output (shared plus routed experts).
++enum llama_adapter_proj_site {
++    LLAMA_ADAPTER_PROJ_ATTN_OUT = 0,
++    LLAMA_ADAPTER_PROJ_FFN_OUT  = 1,
++    LLAMA_ADAPTER_PROJ_N_SITES,
++};
++
++// y' = y - strength * B (B^T y). An edit W' = W - s B B^T W on the output rows of every weight that writes
++// into a site is linear in that site's output, so one projection of the output is the same edit.
++struct llama_adapter_proj_weight {
++    ggml_tensor * b  = nullptr; // [n_embd, rank]: B^T y is one mul_mat
++    ggml_tensor * bt = nullptr; // [rank, n_embd]: the same values transposed, for B (B^T y)
++};
++
+ struct llama_adapter_lora {
+     llama_model * model = nullptr;
+ 
++    // adapter.type "projection": no LoRA pairs (ab_map stays empty), a basis per layer and site instead
++    bool  is_proj       = false;
++    float proj_strength = 0.0f;
++    std::vector<std::array<llama_adapter_proj_weight, LLAMA_ADAPTER_PROJ_N_SITES>> proj; // per layer
++
+     // map tensor name to lora_a_b
+     std::unordered_map<std::string, llama_adapter_lora_weight> ab_map;
+ 
+     std::vector<ggml_context_ptr> ctxs;
+     std::vector<ggml_backend_buffer_ptr> bufs;
+ 
+-    float alpha;
++    float alpha = 0.0f;
+ 
+     // gguf metadata
+     std::unordered_map<std::string, std::string> gguf_kv;
+@@ -82,8 +103,22 @@ struct llama_adapter_lora {
+ 
+     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
+ 
++    const llama_adapter_proj_weight * get_proj(int il, llama_adapter_proj_site site) const {
++        if (il < 0 || (size_t) il >= proj.size() || proj[il][site].b == nullptr) {
++            return nullptr;
++        }
++        return &proj[il][site];
++    }
++
+     uint32_t get_n_nodes() const {
+-        return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat
++        uint32_t n_proj = 0;
++        for (const auto & sites : proj) {
++            for (const auto & pw : sites) {
++                n_proj += pw.b != nullptr;
++            }
++        }
++        return ab_map.size() * 6u  // a, b, scale, add, 2 x mul_mat
++             + n_proj * 4u;        // 2 x mul_mat, scale, add
+     }
+ };
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -522,6 +522,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ADAPTER_LORA_TASK_NAME,          "adapter.lora.task_name"     },
+     { LLM_KV_ADAPTER_LORA_PROMPT_PREFIX,      "adapter.lora.prompt_prefix" },
+     { LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS, "adapter.alora.invocation_tokens" },
++    { LLM_KV_ADAPTER_PROJECTION_STRENGTH,     "adapter.projection.strength" },
+ 
+     { LLM_KV_XIELU_ALPHA_N,         "xielu.alpha_n"         },
+     { LLM_KV_XIELU_ALPHA_P,         "xielu.alpha_p"         },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -482,6 +482,7 @@ enum llm_kv {
+     LLM_KV_ADAPTER_LORA_TASK_NAME,
+     LLM_KV_ADAPTER_LORA_PROMPT_PREFIX,
+     LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS,
++    LLM_KV_ADAPTER_PROJECTION_STRENGTH,
+ 
+     LLM_KV_POSNET_EMBEDDING_LENGTH,
+     LLM_KV_POSNET_BLOCK_COUNT,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1905,6 +1905,26 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+     return s;
+ }
+ 
++ggml_tensor * llm_graph_context::build_proj(
++          ggml_tensor * cur,
++  llama_adapter_proj_site   site,
++                  int   il) const {
++    for (const auto & lora : *loras) {
++        const llama_adapter_proj_weight * pw = lora.first->get_proj(il, site);
++        if (pw == nullptr) {
++            continue;
++        }
++
++        // the scale goes on the [rank, n_tokens] coefficients, the smallest tensor of the three products
++        ggml_tensor * coef = ggml_mul_mat(ctx0, pw->b, cur);
++        coef = ggml_scale(ctx0, coef, -lora.second * lora.first->proj_strength);
++        cur  = ggml_add(ctx0, cur, ggml_mul_mat(ctx0, pw->bt, coef));
++        cb(cur, site == LLAMA_ADAPTER_PROJ_ATTN_OUT ? "proj_attn_out" : "proj_ffn_out", il);
++    }
++
++    return cur;
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur) const {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1223,6 +1223,12 @@ struct llm_graph_context {
+     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
+     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+ 
++    // apply the active projection adapters at one of a layer's output sites (see llama_adapter_proj_site)
++    ggml_tensor * build_proj(
++              ggml_tensor * cur,
++  llama_adapter_proj_site   site,
++                      int   il) const;
++
+     // do mat_mul, while optionally apply lora and the weight scale
+     ggml_tensor * build_lora_mm(
+               ggml_tensor * w,
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1169,8 +1169,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     const int32_t il = layer.il;
+     ggml_context * ctx0 = g.ctx0;
+ 
+-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
+-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
++    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts;
++    // a projection adapter edits only the layer's output, after the expert sum, and leaves the expert products alone
++    bool lora_weights = false;
++    for (const auto & lora : *g.loras) {
++        lora_weights = lora_weights || !lora.first->ab_map.empty();
++    }
++    bool cpu_part = !layer.weight_before_ffn && !lora_weights;
+     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+     }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -531,6 +531,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         } else {
+             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+         }
++        cur = build_proj(cur, LLAMA_ADAPTER_PROJ_ATTN_OUT, il);
+ 
+         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+             // everything below is per token, so drop the rows that produce no output
+@@ -554,6 +555,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         cur = ffn_mix.cur;
+ 
+         cur = build_layer_ffn(cur, il);
++        cur = build_proj(cur, LLAMA_ADAPTER_PROJ_FFN_OUT, il);
+         cb(cur, "ffn_out", il);
+ 
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);

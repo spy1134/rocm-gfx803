@@ -51,6 +51,7 @@ checks need `--device=/dev/kfd --device=/dev/dri --group-add video`.
 | tool | what it does | runs in |
 | --- | --- | --- |
 | `moe_hot_calibrate.py` | chooses the hot experts of an Ollama MoE model (patch 140's list) from transcripts of `moe_hot_prompts.json` (chat; `--prompts moe_hot_prompts_code.json` for a coding model) | host, starts the Ollama image's llama.cpp programs |
+| `projection_adapter.py` | converts a directional-ablation edit (`<weight>.B` / `<weight>.s` safetensors, W' = W - s B B^T W) into a projection adapter for llama-server (patch 191): one basis per layer output, loaded with `--lora` and switched per request | host (numpy, gguf-py of a llama.cpp checkout) |
 
 ## Stable Diffusion kernels
 
