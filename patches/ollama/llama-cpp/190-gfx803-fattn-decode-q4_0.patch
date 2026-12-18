@@ -31,7 +31,9 @@ WHAT
   block of queries in shared memory.
 - q4_0 V: one multiply-add per value, d*n - 8*d.
 - The K phase reads the query as float4 (one ds_read_b128 per four values)
-  for both types. The products are added in the same order as before, so
+  for both types, except in the q8_0 block of head size 512 with two query
+  columns (one token, two heads), which keeps scalar reads: float4 reads
+  made that block 20% slower per call at the same VGPR count. The products are added in the same order as before, so
   a q8_0 cache gives the same bits as without this patch.
 - GGML_CUDA_GCN4_FA_DECODE_Q4=0 leaves q4_0 caches to the generic kernels;
   GGML_CUDA_GCN4_FA_DECODE_NCOLS2=2|4|8 forces the one-token head-group
@@ -40,7 +42,7 @@ WHAT
 Resources in the built library (perf4 -> this patch, q8_0 cache; q4_0 in
 brackets): VGPRs at head size 256, one token, 2/4/8 query heads per block
 69/97/193 -> 88/87/245 (84/107/230); two tokens 125 -> 109 (111); head size
-512, one token 111 -> 107 (84), two tokens 129 -> 125 (125). No scratch.
+512, one token 111 -> 111 (84), two tokens 129 -> 125 (125). No scratch.
 
 VERIFIED on an RX 590 (gfx803, ROCm 10.2 stack, image built on perf4):
 - test-backend-ops FLASH_ATTN_EXT against the CPU: all cases 4466/4466;
@@ -62,14 +64,13 @@ VERIFIED on an RX 590 (gfx803, ROCm 10.2 stack, image built on perf4):
 - Qwen4 35B-A3B, 128k q4_0 cache, -ub 1024, MTP head: generation 30.6 ->
   30.8 tok/s empty, 21.0 -> 27.5 at 32k deep, 12.0 -> 20.4 at 127k deep.
   64k q8_0 without MTP: 20.6 -> 22.9 tok/s at 61k deep.
-- Slower: head 512, one token, q8_0 K (Gemma 4's head-512 layers): 118.6 ->
-  143.1 us at 4096 keys, 758 -> 934 us at 32768 keys per call. Same VGPRs
-  and shared memory as before; cause not traced. Gemma 4 at 64k, q8_0
-  cache: generation 27.8 -> 27.1 tok/s at 32k deep, 26.2 -> 25.1 at 61k
-  (same text); level up to 8k.
+- Gemma 4 26B at 64k, q8_0 cache, generation deep in the context: 33.4 ->
+  33.6 tok/s empty, 30.6 -> 30.7 at 8k, 27.7 -> 27.8 at 32k, 26.0 -> 26.3 at
+  61k, same answers. Head 512, one token, q8_0: 118.0 -> 117.5 us per call
+  at 4096 keys, 755 -> 759 us at 32768.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
-index 0b5f733db..dea7213b5 100644
+index 0b5f733db..3bbe2565c 100644
 --- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 +++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 @@ -1,7 +1,7 @@
@@ -155,7 +156,7 @@ index 0b5f733db..dea7213b5 100644
  
      const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence*gridDim.x + blockIdx.x] : ne11;
      for (int k0 = blockIdx.y*fattn_gcn4_rows + warp*fattn_gcn4_warp_size; k0 < k_VKQ_max; k0 += gridDim.y*fattn_gcn4_rows) {
-@@ -152,41 +177,112 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+@@ -152,41 +177,127 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
              KQ[c] = 0.0f;
          }
  
@@ -200,31 +201,46 @@ index 0b5f733db..dea7213b5 100644
 +                    sum0[c] = 0.0f;
 +                    sum1[c] = 0.0f;
 +                }
++                if constexpr (D == 512 && ncols == 2) {
++                    // Scalar reads of Q here: with float4 reads this block (head 512, one token) ran 20% slower per
++                    // call on an RX 590 at the same VGPR count and shared memory.
++#pragma unroll
++                    for (int b = 0; b < QK8_0; ++b) {
++                        const float k0f = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
++                        const float k1f = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
  #pragma unroll
 -            for (int b = 0; b < QK8_0; ++b) {
 -                const float k0f = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
 -                const float k1f = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
-+                for (int bq = 0; bq < QK8_0/4; ++bq) {
-+                    float k0f[4];
-+                    float k1f[4];
-+#pragma unroll
-+                    for (int e = 0; e < 4; ++e) {
-+                        const int b = bq*4 + e;
-+                        k0f[e] = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
-+                        k1f[e] = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
++                        for (int c = 0; c < ncols; ++c) {
++                            sum0[c] += k0f*Q_it[c*D +  ib     *QK8_0 + b];
++                            sum1[c] += k1f*Q_it[c*D + (ib + 1)*QK8_0 + b];
++                        }
 +                    }
++                } else {
 +#pragma unroll
-+                    for (int c = 0; c < ncols; ++c) {
-+                        const float4 q0 = *(const float4 *) (Q_it + c*D +  ib     *QK8_0 + bq*4);
-+                        const float4 q1 = *(const float4 *) (Q_it + c*D + (ib + 1)*QK8_0 + bq*4);
-+                        sum0[c] += k0f[0]*q0.x;
-+                        sum0[c] += k0f[1]*q0.y;
-+                        sum0[c] += k0f[2]*q0.z;
-+                        sum0[c] += k0f[3]*q0.w;
-+                        sum1[c] += k1f[0]*q1.x;
-+                        sum1[c] += k1f[1]*q1.y;
-+                        sum1[c] += k1f[2]*q1.z;
-+                        sum1[c] += k1f[3]*q1.w;
++                    for (int bq = 0; bq < QK8_0/4; ++bq) {
++                        float k0f[4];
++                        float k1f[4];
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) {
++                            const int b = bq*4 + e;
++                            k0f[e] = float(int8_t(w[(b + 2)/4] >> (8*((b + 2) % 4))));
++                            k1f[e] = float(int8_t(w[9 + b/4]   >> (8*(b % 4))));
++                        }
++#pragma unroll
++                        for (int c = 0; c < ncols; ++c) {
++                            const float4 q0 = *(const float4 *) (Q_it + c*D +  ib     *QK8_0 + bq*4);
++                            const float4 q1 = *(const float4 *) (Q_it + c*D + (ib + 1)*QK8_0 + bq*4);
++                            sum0[c] += k0f[0]*q0.x;
++                            sum0[c] += k0f[1]*q0.y;
++                            sum0[c] += k0f[2]*q0.z;
++                            sum0[c] += k0f[3]*q0.w;
++                            sum1[c] += k1f[0]*q1.x;
++                            sum1[c] += k1f[1]*q1.y;
++                            sum1[c] += k1f[2]*q1.z;
++                            sum1[c] += k1f[3]*q1.w;
++                        }
 +                    }
 +                }
  #pragma unroll
@@ -291,7 +307,7 @@ index 0b5f733db..dea7213b5 100644
              }
          }
  
-@@ -212,18 +308,49 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+@@ -212,18 +323,49 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
  
  #pragma unroll 4
          for (int r = 0; r < fattn_gcn4_warp_size; ++r) {
@@ -351,7 +367,7 @@ index 0b5f733db..dea7213b5 100644
              }
  #pragma unroll
              for (int c = 0; c < ncols; ++c) {
-@@ -322,19 +449,19 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+@@ -322,19 +464,19 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
  #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
  }
  
@@ -375,7 +391,7 @@ index 0b5f733db..dea7213b5 100644
          return;
      }
      if constexpr (D == 512) {
-@@ -343,7 +470,7 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+@@ -343,7 +485,7 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
          // length (RX 590, 2 K/V heads x 8 query heads, 512-32768 keys: 48-889 us against 77-1483
          // at 4 heads and 139-1723 at 8).
          GGML_UNUSED(gqa_ratio);
@@ -384,7 +400,7 @@ index 0b5f733db..dea7213b5 100644
      } else {
          // Wider head groups read K/V fewer times but give fewer, longer blocks, which only pays
          // off once there are enough blocks to fill the GPU. The block counts at which a width
-@@ -352,18 +479,39 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+@@ -352,18 +494,39 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
          auto nblocks = [&](const int ncols2) {
              return K->ne[2]*K->ne[3]*((gqa_ratio + ncols2 - 1)/ncols2)*(K->ne[1]/fattn_gcn4_rows);
          };
@@ -430,7 +446,7 @@ index 0b5f733db..dea7213b5 100644
  // case it takes needs no fp16 copies of K and V in dst's extra space. For one token of a 64k head-512
  // layer those copies are 256 MiB that the compute buffer would hold and never use.
  static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const ggml_tensor * dst) {
-@@ -393,7 +541,15 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const
+@@ -393,7 +556,15 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const
              max_bias != 0.0f || logit_softcap != 0.0f) {
          return false;
      }
@@ -447,7 +463,7 @@ index 0b5f733db..dea7213b5 100644
          return false;
      }
      // K rows are read as whole dwords.
-@@ -417,10 +573,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
+@@ -417,10 +588,10 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx
  
      const int gqa_ratio = dst->src[0]->ne[2] / dst->src[1]->ne[2];
      switch (dst->src[1]->ne[0]) {
