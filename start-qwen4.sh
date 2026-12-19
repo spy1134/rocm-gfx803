@@ -27,6 +27,7 @@
 #   QWEN4_ALIAS         model name the server reports [qwen4-35b-a3b-uncensored]
 #   QWEN4_SLOT_DIR      directory where POST /slots/0?action=save|restore keeps conversation states [none]
 #   QWEN4_HOST, QWEN4_PORT   where it listens [127.0.0.1, 8092]; QWEN4_HOST=0.0.0.0 exposes it to the network
+#   QWEN4_LOAD          how the weights reach RAM: none, mmap or mmap+mlock [none]
 #   THREADS             CPU threads for the experts in system RAM: the physical core count [8]
 #   QWEN4_IMAGE         the image [rocm-gfx803-ollama:latest]
 #   QWEN4_LOG_DIR       where the log goes [workspace/logs]
@@ -49,9 +50,15 @@
 #   generation 29 tok/s empty, 26 at 32k tokens deep, 21 at 98k, 20 at 127k; a code planted in the text is still
 #   found at 127k. The q4_0 cache needs the gfx803 q4_0 decode attention kernel (patch 190); the smaller batch
 #   keeps the compute buffer, which grows with the context, from pushing layers off the card.
-# Experts and the n-gram table are read into RAM at start (-lm none -lzm off). Left memory-mapped they fall out of
-# the page cache and every token waits on the disk (4-7 tok/s instead of 27-31). Sampling is the model card's
-# thinking preset, set here so that clients need no per-model settings.
+# Experts and the n-gram table are held in RAM (-lzm off): read from disk on demand, the n-gram table makes every
+# token wait on the disk (4-7 tok/s instead of 27-31). How they get there is QWEN4_LOAD, measured headless on an HDD
+# array: none copies the file into private memory and none of it stays in the page cache, so every start reads all
+# 33.5 GiB again (170-175 s). mmap+mlock serves the experts from the page cache and locks them while the server runs
+# (the same 33 GiB of RAM as none): a restart while the file is still cached is ready in about 18 s; prompts read
+# 5% slower (9.7k tokens: 335 instead of 353 tok/s), because the experts are then not in pinned host memory;
+# generation is unchanged. mmap without the lock restarts in 9 s, but under memory pressure the kernel may evict
+# the experts and tokens wait on the disk again. Sampling is the model card's thinking preset, set here so that
+# clients need no per-model settings.
 set -euo pipefail
 
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,7 +82,7 @@ case "${1:-}" in
   --stop) stop; echo "stopped"; exit 0 ;;
   --status) if curl -sf -m 2 "http://$CHECK:$PORT/health" >/dev/null; then echo "qwen4-server: answering at :$PORT"
             else echo "qwen4-server: not answering"; exit 1; fi; exit 0 ;;
-  -h|--help) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 stop
 mkdir -p "$LOGD"
@@ -112,6 +119,13 @@ if [ -n "${QWEN4_PROJ:-}" ]; then
   # A projection adapter keeps the expert list in use; a LoRA adapter would turn it off.
   PJ=(--lora-scaled "/a/$(basename "$PROJ"):${QWEN4_PROJ_SCALE:-0}")
 fi
+# mlock locks the whole mapped expert set, far beyond Docker's default locked-memory limit.
+LM=()
+case "${QWEN4_LOAD:-none}" in
+  none|mmap) ;;
+  mmap+mlock) LM=(--ulimit memlock=-1:-1) ;;
+  *) echo "start-qwen4: unknown QWEN4_LOAD=$QWEN4_LOAD (none, mmap, mmap+mlock)" >&2; exit 1 ;;
+esac
 SL=()
 if [ -n "${QWEN4_SLOT_DIR:-}" ]; then
   mkdir -p "$QWEN4_SLOT_DIR"
@@ -124,9 +138,9 @@ fi
 # what the fit does not plan: the larger batch's scratch and the card's spill buffers.
 FITT=${FIT:-$(gfx803_fit_target "${HEADROOM:-1024}")}
 gfx803_gpu_args
-docker run -d --name "$NAME" --restart no "${GFX803_ARGS[@]}" --network host "${MOUNTS[@]}" \
+docker run -d --name "$NAME" --restart no "${GFX803_ARGS[@]}" "${LM[@]}" --network host "${MOUNTS[@]}" \
   -e LD_LIBRARY_PATH=/opt/llama/bin --entrypoint /opt/llama/bin/llama-server "$IMAGE" \
-  -m "/m/$(basename "$MODEL")" "${D[@]}" "${V[@]}" -a "$ALIAS" -fa on -c "${CTX:-32768}" -lm none -lzm off \
+  -m "/m/$(basename "$MODEL")" "${D[@]}" "${V[@]}" -a "$ALIAS" -fa on -c "${CTX:-32768}" -lm "${QWEN4_LOAD:-none}" -lzm off \
   -np 1 -t "${THREADS:-8}" --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja --no-webui --host "$HOST" --port "$PORT" \
   -fitt "$FITT" -ctk "${KV:-q8_0}" -ctv "${KV:-q8_0}" -b "${UB:-2048}" -ub "${UB:-2048}" "${L[@]}" "${PJ[@]}" "${SL[@]}" >/dev/null
 ( docker logs -f "$NAME" > "$LOG" 2>&1 & )
