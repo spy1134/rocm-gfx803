@@ -56,7 +56,41 @@ WHAT
 - Only adapters that carry LoRA weights turn off the MoE cache's CPU
   share.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE.
+VERIFIED
+--------
+Verified 2026-12-18 on the RX 590 host, ROCm 10.2 R6 base, with the stock
+Qwen4-35B-A3B (ggml-org Q4_K_M) and the OpenUncensored edit converted by
+tools/projection_adapter.py (52 bases, 0.85 MB; the same B as the LoRA
+form of the edit, bit for bit). KL divergence against the CPU logits of
+OpenUncensored's own Q4_K_M file, 8 x 512 tokens of chat text, -fitt 1536:
+
+                          default batch     -ub 1
+  stock                   0.084066          0.084779
+  projection scale 0      0.084066          0.084779   (stock digits)
+  projection scale 0.5    0.058662          0.061798
+  projection scale 1      0.049889          0.052924
+  LoRA scale 1            0.050020          0.051457
+  with the expert list and CPU share (-ub 1):
+  stock                   0.086306
+  projection scale 0      0.086306
+  projection scale 1      0.050918
+
+The projection matches the LoRA within the error bars (+-0.003); only
+rounding separates them, as the LoRA's lora_a is B^T times the dequantized
+weight. Without an adapter the image gives the digits of the image without
+the patch. Speed through llama-server with start-qwen4.sh's settings and
+the expert list, two rounds, tok/s (generation on the greedy set / after a
+2k prompt / after 8k; 2k read):
+
+  stock                   33.4 / 34.6 / 32.3; 383
+  projection scale 0      33.4 / 34.6 / 32.3; 384
+  projection scale 1      32.5 / 34.0 / 31.5; 380   (-1.7 to -2.7%)
+  LoRA scale 1            24.8 / 22.7 / 22.6; 337   (the list is off)
+
+VRAM peak +2 MiB with the projection (+139 MiB with the LoRA). Per-request
+scales on one server: scale 0 and the field left out give the same greedy
+texts, scale 1 gives the same texts on repeats, and switching scale resets
+the slot's prompt.
 
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
 --- a/src/llama-adapter.cpp
