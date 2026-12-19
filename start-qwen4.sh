@@ -9,7 +9,10 @@
 #   ./start-qwen4.sh --status   whether it runs
 #
 # Settings, as environment variables (defaults in brackets):
+#   PRESET=long         long context beside a light desktop: CTX=131072 KV=q4_0 UB=1024 (each can still be set)
 #   CTX=16384           context size [32768]
+#   KV=q4_0             KV cache type [q8_0]
+#   UB=1024             prompt batch size [2048]
 #   VISION=0            no image input [1]
 #   DRAFT=0             without the MTP drafter [1]
 #   HEADROOM=1024       VRAM kept free beyond what the desktop uses at start, in MiB [1024]
@@ -18,6 +21,9 @@
 #   QWEN4_MTP           its MTP draft head [mtp-<model file name> beside the model]
 #   QWEN4_MMPROJ        the vision projector [ollama/import/qwen4-35b-a3b/mmproj-F16.gguf]
 #   QWEN4_HOT_DIR       directory with the expert list <model file name>.hot [ollama/moe-hot]; none = no list
+#   QWEN4_PROJ          a projection adapter (tools/projection_adapter.py) loaded at strength 0: answers stay the
+#                       model's own unless a request asks for it, "lora":[{"id":0,"scale":1}] [none]
+#   QWEN4_PROJ_SCALE    the strength requests get when they do not set one [0]
 #   QWEN4_ALIAS         model name the server reports [qwen4-35b-a3b-uncensored]
 #   QWEN4_HOST, QWEN4_PORT   where it listens [127.0.0.1, 8092]; QWEN4_HOST=0.0.0.0 exposes it to the network
 #   THREADS             CPU threads for the experts in system RAM: the physical core count [8]
@@ -38,6 +44,10 @@
 #   the most-used experts of every layer and the CPU computes the others; generation +7% with 2.9 GB of them,
 #   +9.5% with 3.6 GB.
 # - the MTP drafter, one token per step: short answers 31.5 instead of 27.1 tok/s.
+# - PRESET=long, measured with 500 MiB held for a light desktop (labwc): every layer stays on the card, peak 7.7 GB;
+#   generation 29 tok/s empty, 26 at 32k tokens deep, 21 at 98k, 20 at 127k; a code planted in the text is still
+#   found at 127k. The q4_0 cache needs the gfx803 q4_0 decode attention kernel (patch 190); the smaller batch
+#   keeps the compute buffer, which grows with the context, from pushing layers off the card.
 # Experts and the n-gram table are read into RAM at start (-lm none -lzm off). Left memory-mapped they fall out of
 # the page cache and every token waits on the disk (4-7 tok/s instead of 27-31). Sampling is the model card's
 # thinking preset, set here so that clients need no per-model settings.
@@ -55,6 +65,8 @@ CHECK=$HOST; [ "$HOST" = 0.0.0.0 ] && CHECK=127.0.0.1
 IMAGE=${QWEN4_IMAGE:-rocm-gfx803-ollama:latest}
 LOGD=${QWEN4_LOG_DIR:-$R/workspace/logs}; LOG=$LOGD/qwen4-server.log
 NAME=qwen4-server
+if [ "${PRESET:-}" = long ]; then CTX=${CTX:-131072}; KV=${KV:-q4_0}; UB=${UB:-1024}
+elif [ -n "${PRESET:-}" ]; then echo "start-qwen4: unknown PRESET=$PRESET (long)" >&2; exit 1; fi
 . "$R/container-args.sh"
 
 stop() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
@@ -62,7 +74,7 @@ case "${1:-}" in
   --stop) stop; echo "stopped"; exit 0 ;;
   --status) if curl -sf -m 2 "http://$CHECK:$PORT/health" >/dev/null; then echo "qwen4-server: answering at :$PORT"
             else echo "qwen4-server: not answering"; exit 1; fi; exit 0 ;;
-  -h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 stop
 mkdir -p "$LOGD"
@@ -91,6 +103,14 @@ if [ "$HOT" != none ] && [ -f "$HOT/$(basename "$MODEL").hot" ]; then
   MOUNTS+=(-v "$(realpath "$HOT"):/hot:ro")
   L=(--moe-cache-list /hot --moe-cache-cpu-share 1)
 fi
+PJ=()
+if [ -n "${QWEN4_PROJ:-}" ]; then
+  PROJ=$(realpath -m "$QWEN4_PROJ")
+  need "$PROJ" "set QWEN4_PROJ to an existing adapter, or leave it unset"
+  MOUNTS+=(-v "$(dirname "$PROJ"):/a:ro")
+  # A projection adapter keeps the expert list in use; a LoRA adapter would turn it off.
+  PJ=(--lora-scaled "/a/$(basename "$PROJ"):${QWEN4_PROJ_SCALE:-0}")
+fi
 
 # The fit leaves the desktop in use now plus HEADROOM free (container-args.sh). With the expert list it then puts
 # every routed expert in system RAM and fills the VRAM left with listed experts, so the margin also has to hold
@@ -101,7 +121,7 @@ docker run -d --name "$NAME" --restart no "${GFX803_ARGS[@]}" --network host "${
   -e LD_LIBRARY_PATH=/opt/llama/bin --entrypoint /opt/llama/bin/llama-server "$IMAGE" \
   -m "/m/$(basename "$MODEL")" "${D[@]}" "${V[@]}" -a "$ALIAS" -fa on -c "${CTX:-32768}" -lm none -lzm off \
   -np 1 -t "${THREADS:-8}" --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja --no-webui --host "$HOST" --port "$PORT" \
-  -fitt "$FITT" -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 "${L[@]}" >/dev/null
+  -fitt "$FITT" -ctk "${KV:-q8_0}" -ctv "${KV:-q8_0}" -b "${UB:-2048}" -ub "${UB:-2048}" "${L[@]}" "${PJ[@]}" >/dev/null
 ( docker logs -f "$NAME" > "$LOG" 2>&1 & )
 alive() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
 for _ in $(seq 360); do
