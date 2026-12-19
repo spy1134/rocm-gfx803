@@ -25,6 +25,7 @@
 #                       model's own unless a request asks for it, "lora":[{"id":0,"scale":1}] [none]
 #   QWEN4_PROJ_SCALE    the strength requests get when they do not set one [0]
 #   QWEN4_ALIAS         model name the server reports [qwen4-35b-a3b-uncensored]
+#   QWEN4_SLOT_DIR      directory where POST /slots/0?action=save|restore keeps conversation states [none]
 #   QWEN4_HOST, QWEN4_PORT   where it listens [127.0.0.1, 8092]; QWEN4_HOST=0.0.0.0 exposes it to the network
 #   THREADS             CPU threads for the experts in system RAM: the physical core count [8]
 #   QWEN4_IMAGE         the image [rocm-gfx803-ollama:latest]
@@ -74,7 +75,7 @@ case "${1:-}" in
   --stop) stop; echo "stopped"; exit 0 ;;
   --status) if curl -sf -m 2 "http://$CHECK:$PORT/health" >/dev/null; then echo "qwen4-server: answering at :$PORT"
             else echo "qwen4-server: not answering"; exit 1; fi; exit 0 ;;
-  -h|--help) sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 stop
 mkdir -p "$LOGD"
@@ -111,6 +112,12 @@ if [ -n "${QWEN4_PROJ:-}" ]; then
   # A projection adapter keeps the expert list in use; a LoRA adapter would turn it off.
   PJ=(--lora-scaled "/a/$(basename "$PROJ"):${QWEN4_PROJ_SCALE:-0}")
 fi
+SL=()
+if [ -n "${QWEN4_SLOT_DIR:-}" ]; then
+  mkdir -p "$QWEN4_SLOT_DIR"
+  MOUNTS+=(-v "$(realpath "$QWEN4_SLOT_DIR"):/slots")
+  SL=(--slot-save-path /slots)
+fi
 
 # The fit leaves the desktop in use now plus HEADROOM free (container-args.sh). With the expert list it then puts
 # every routed expert in system RAM and fills the VRAM left with listed experts, so the margin also has to hold
@@ -121,7 +128,7 @@ docker run -d --name "$NAME" --restart no "${GFX803_ARGS[@]}" --network host "${
   -e LD_LIBRARY_PATH=/opt/llama/bin --entrypoint /opt/llama/bin/llama-server "$IMAGE" \
   -m "/m/$(basename "$MODEL")" "${D[@]}" "${V[@]}" -a "$ALIAS" -fa on -c "${CTX:-32768}" -lm none -lzm off \
   -np 1 -t "${THREADS:-8}" --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja --no-webui --host "$HOST" --port "$PORT" \
-  -fitt "$FITT" -ctk "${KV:-q8_0}" -ctv "${KV:-q8_0}" -b "${UB:-2048}" -ub "${UB:-2048}" "${L[@]}" "${PJ[@]}" >/dev/null
+  -fitt "$FITT" -ctk "${KV:-q8_0}" -ctv "${KV:-q8_0}" -b "${UB:-2048}" -ub "${UB:-2048}" "${L[@]}" "${PJ[@]}" "${SL[@]}" >/dev/null
 ( docker logs -f "$NAME" > "$LOG" 2>&1 & )
 alive() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
 for _ in $(seq 360); do
