@@ -115,3 +115,5 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 191	hip	src/llama-adapter.cpp	adapter.is_proj       = true;	1
 191	hip	src/models/qwen4exp.cpp	build_proj(cur, LLAMA_ADAPTER_PROJ_FFN_OUT, il)	1
 191	hip	src/llama-moe-cache.cpp	lora_weights = lora_weights || !lora.first->ab_map.empty();	1
+192	cpu	tools/server/server-context.cpp	static constexpr uint32_t SLOT_LORA_MAGIC   = 0x41524c53;	1
+192	cpu	tools/server/server-context.cpp	const size_t nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft, *slot);	1

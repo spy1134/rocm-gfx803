@@ -86,3 +86,30 @@ llama-server ... --lora-scaled qwen4-ou-edit-proj.gguf:0     # stock by default,
 ```
 
 Any scale works; 1 is the edit as published (s = 1.5), 0.5 half of it.
+
+## Slot save and restore with an adapter (patch 192)
+
+llama-server keeps, per slot, the adapter scales its cached tokens were computed with, and clears the cache when a
+request's scales differ. Slot files did not store those scales, and a restore left the slot's old list in place. With
+the projection adapter loaded at scale 0, every restored conversation was therefore read again in full on its first
+request; and a restore into a slot last used at another scale reused the file's cache under the wrong scale. Patch 192
+appends the scales and adapter paths to the slot file and gives them back to the slot on restore; a file without them,
+or saved under other adapter files, leaves the list empty, so the next request with an adapter reads the prompt again.
+
+Measured 2026-12-19, image before the patch (ebb8906eff28, now `:pre-192`) against the image with it (cc149943da2e, now
+`:latest`), stock Qwen4-35B-A3B with the projection adapter, 32k q8_0 cache, headless. A 5.4k-token conversation;
+"park + resume" = slot save, server stop, new server at the current scale, slot restore. cache_n of the next request:
+
+| Step | before | with 192 |
+|---|---|---|
+| park + resume at scale 0 | 0 (5,617 tokens read) | 5,594 (23 read) |
+| scale 0 -> 1, next request | 0 | 0 |
+| park + resume at scale 1 | 0 (5,834 read) | 5,813 (21 read) |
+| scale 1 -> 0 on the restored cache | 0 | 0 |
+| scale-1 file restored into a slot last used at scale 0, request at scale 0 | 5,813 (wrong state reused) | 0 |
+
+With the patch the last request's reply is byte-identical to the same prompt computed fresh at scale 0; before it, the
+reply differed. Replies after a reused restore are byte-identical to the old image's replies after the full re-read.
+Three fresh prompts at scale 0 and three at scale 1 on a fresh server give the same replies on both images. KL
+divergence: stock 0.084066, projection scale 1 0.049889, the digits of the table above. Resume with the 5.6k-token
+conversation: 11.0-11.2 s (server start + restore); the re-read it saves cost 21-31 s.

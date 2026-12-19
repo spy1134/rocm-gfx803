@@ -683,6 +683,7 @@ settings ([`p2.md`](migration/results/p2.md)).
 | Patch | What | Why |
 | --- | --- | --- |
 | [`090-mmproj-fit-target-device`](../patches/ollama/llama-cpp-server/090-mmproj-fit-target-device.patch) | the vision projector's fit target is indexed by the model's device list | it was indexed by registry position (generic) |
+| [`192-slot-file-adapter-state`](../patches/ollama/llama-cpp-server/192-slot-file-adapter-state.patch) | a slot file records the adapter scales its cache was computed with; restore gives them back to the slot | with an adapter loaded, every restored conversation was read again in full, and a restore into a used slot could reuse a cache under the wrong adapter scale (generic; [`proj.md`](migration/results/proj.md#slot-save-and-restore-with-an-adapter-patch-192)) |
 | [`draft-fit-pad`](../patches/ollama/ollama/draft-fit-pad.patch) | a Gemma 4 assistant drafter and a GPU vision projector count in the fit target, also when the user sets one | the fit planned without the drafter, which then overfilled the card |
 | [`tool-parameters-empty-schema`](../patches/ollama/ollama/tool-parameters-empty-schema.patch) | a tool function without parameters is marshalled as an empty object schema | any OpenAI-compatible client that declares such a tool got HTTP 400 on every request |
 
