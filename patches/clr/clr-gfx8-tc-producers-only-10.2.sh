@@ -31,6 +31,8 @@ grep -q 'static bool Gfx8DwordMayKeepCacheLines(uint32_t w) {' "$ROC/rocprogram.
     echo "FATAL: code scan missing from rocprogram.cpp" >&2; exit 1; }
 grep -q 'static int FunctionMayKeepCacheLines(const uint32_t\* w, size_t n' "$ROC/rocprogram.cpp" || {
     echo "FATAL: MTYPE_NC proof missing from rocprogram.cpp" >&2; exit 1; }
+grep -q 'if (preds\[p\].empty()) { ok = false; break; }' "$ROC/rocprogram.cpp" || {
+    echo "FATAL: the MTYPE_NC proof accepts instructions no path reaches in rocprogram.cpp" >&2; exit 1; }
 grep -q 'kernel->setMayKeepCacheLines(it->second);' "$ROC/rocprogram.cpp" || {
     echo "FATAL: setKernels does not record the scan in rocprogram.cpp" >&2; exit 1; }
 grep -q 'Hsa::queue_load_read_index_scacquire(tc_cover_queue_) > tc_cover_index_;' "$ROC/rocvirtual.cpp" || {

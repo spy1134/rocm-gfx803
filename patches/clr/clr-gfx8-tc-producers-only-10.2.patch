@@ -44,6 +44,14 @@ rocm-gfx803:rocm10.2) plus tcprod.hip, written for this change.
     atomics, format loads, tbuffer, s_buffer_load, calls, scratch) give the
     expected answer, 34 of 34. With llama.cpp patch 168 all 59 mat-vec
     kernels are cleared; without it they stay counted.
+  * The rule that an instruction no branch or fall-through reaches counts as
+    a possible entry point (2026-12-20, scan code compiled on the host):
+    the same verdict on every one of the 7,915 functions of that library as
+    without the rule, decoder against llvm-objdump 0 disagreements over
+    7.14 M instructions (libggml-hip.so) and 1.17 M (rocBLAS), and 36 of 36
+    test kernels, the two new ones (a buffer load behind an unconditional
+    branch, and one after s_endpgm, each with an MTYPE_NC literal before
+    it) counted as able to keep lines.
   * tcprod: buffer loads through an MTYPE_NC literal descriptor (ncload),
     the page rewritten by the host or the GPU, read back by a flat-load
     kernel: 0 of 2,000 stale on each of the five allocation kinds, with
@@ -110,7 +118,10 @@ WHAT
     that may write it in between (each instruction's written SGPRs are taken
     as a superset; a relative move s_movreld counts as writing all of them).
     A descriptor from the kernel arguments, from memory or from a VALU result,
-    as for scratch, is not proven. buffer_wbinvl1 and buffer_wbinvl1_vol only
+    as for scratch, is not proven. Neither is one whose walk reaches an
+    instruction that no branch or fall-through reaches: the scan does not read
+    the entry offset from the kernel descriptor, so such an instruction may be
+    an entry point, and its SGPRs come from the dispatch. buffer_wbinvl1 and buffer_wbinvl1_vol only
     invalidate and do not count. A function the decoder cannot follow (an
     unknown encoding, s_cbranch_join or the fork instructions, s_rfe, a branch
     out of the function) falls back to testing every dword for these
@@ -304,7 +315,7 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
  #include <fstream>
  #include <sstream>
  #include <iostream>
-@@ -220,6 +223,292 @@
+@@ -220,6 +223,295 @@
    return true;
  }
  
@@ -467,6 +478,9 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
 +    seen[key] = 1;
 +    touched.push_back(key);
 +    if (p == 0) { ok = false; break; }  // the value comes from the dispatch, not from this code
++    // No path from instruction 0 reaches p, yet hardware may start there (a second entry point,
++    // which this scan does not read from the kernel descriptor): its value comes from the dispatch too.
++    if (preds[p].empty()) { ok = false; break; }
 +    for (uint32_t q : preds[p]) {
 +      const Insn& d = ins[q];
 +      if (d.all) { ok = false; break; }
@@ -597,7 +611,7 @@ diff -ru a/projects/clr/rocclr/device/rocm/rocprogram.cpp b/projects/clr/rocclr/
  bool Program::setKernels(void* binary, size_t binSize, amd::Os::FileDesc fdesc,
                           size_t foffset, std::string uri) {
    // Stop compilation if it is an offline device - HSA runtime does not
-@@ -285,11 +574,22 @@
+@@ -285,11 +577,22 @@
    UriLocator::recordCodeObjects(hsaExecutable_);
  #endif
  
