@@ -109,6 +109,9 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 190	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_DECODE_Q4")	1
 190	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	if constexpr (type_K == GGML_TYPE_Q4_0) {	1
 190	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	if constexpr (D == 512 && ncols == 2) {	1
+199	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	getenv("GGML_CUDA_GCN4_FA_SPARSE")	1
+199	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	static __global__ void fattn_gcn4_sparse_list(	1
+199	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1, type_K, type_V, true>	1
 191	cpu	src/llama-adapter.cpp	adapter.is_proj       = true;	1
 191	cpu	src/models/qwen4exp.cpp	build_proj(cur, LLAMA_ADAPTER_PROJ_FFN_OUT, il)	1
 191	cpu	src/llama-moe-cache.cpp	lora_weights = lora_weights || !lora.first->ab_map.empty();	1
