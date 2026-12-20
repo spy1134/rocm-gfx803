@@ -18,14 +18,11 @@ measurements in its header. They have no port to b12973, the llama.cpp that `Doc
 was built on 114, whose recurrent-state read b12973 now does itself. Each needs a port and a new measurement
 before it can go back into `../llama-cpp/`.
 
-`163-164-test-cases.patch` adds the test-backend-ops cases for patches 163 and 164 (the fused end of a Gemma 4
-MoE layer, and the norms that read its attention output). The kernels themselves are in `../llama-cpp/`; the
-cases are kept here because the measured image was built without them. Its header says how to fold them in.
-
 `176-177-test-cases.patch` adds the test-backend-ops cases for patches 176 and 177 (mat-vec fusions at 2-4
 columns, and the paired dot products in the multi-token MoE expert kernel). The kernels are in `../llama-cpp/`;
-the cases are kept here for the same reason as 163-164's, and its header says how to fold them in.
+the cases are kept here because the measured image was built without them; its header says how to fold them
+in.
 
 `181-182-test-cases.patch` adds the test-backend-ops cases for patches 181 and 182 (the per-type token threshold
 of the grouped fp32 MoE GEMM, and dense products on the same tiles). The kernels are in `../llama-cpp/`; the cases
-are kept here for the same reason as 163-164's, and its header says how to fold them in.
+are kept here for the same reason as 176-177's, and its header says how to fold them in.
