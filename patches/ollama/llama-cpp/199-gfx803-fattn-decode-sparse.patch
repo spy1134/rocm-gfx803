@@ -1,0 +1,471 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+102, 144, 157, 167 and 190): when the graph marks a mask as sparse (an
+indexer picked the visible keys; op parameter n_kv_max), the gfx803 decode
+attention kernel lists the visible K/V rows first and reads only those.
+gfx803-specific: the kernel runs only on GCN4.
+
+WHY
+---
+Qwen4 35B-A3B attends sparsely in its full-attention layers: a lightning
+indexer picks 2,048 cells of the cache per query (512 pools of 4, plus a
+tail of up to 3 cells) and the graph passes that choice as a mask with -inf
+on every other cell, with n_kv_max = 2051 as the promise that no mask row
+has more finite entries. Patch 102's decode kernel (and 190's q4_0 variant)
+still reads every K and V row of the cache and adds -inf for most of them,
+so one decode step costs in proportion to the whole context: at 127k
+tokens one layer's attention reads 64 times the rows the model uses.
+
+Upstream's sparse path in launch_fattn lists the visible columns with one
+block per query tile, which walks the whole mask serially, and only the
+tile and vec kernels use it.
+
+WHAT
+----
+- Two small kernels list the visible rows: one block per 2,048 mask columns
+  counts them, then each block writes its rows after those of the blocks
+  before it, in ascending order. A row is listed if any token of the batch
+  sees it (one token, or two for an MTP or draft verify pass, each of
+  which keeps its own mask row in the attention kernel). The list holds at
+  most n_kv_max rows per token.
+- The decode kernel takes the row from the list instead of its position:
+  each lane of a wave reads one listed K row, and the V phase gets the row
+  of each lane by readlane. A lane past the end of the list reads the
+  wave's first listed row and scores -inf, so every load stays inside the
+  cache. The mask is read without a branch: a branch around that load
+  splits the compiler's scheduling region, after which it pulls all of the
+  query's shared-memory reads into registers and spills 200-2,000 VGPRs.
+  The next iteration's list entry is loaded one iteration ahead.
+- The blocks split the list, one 256-row tile each (9 tiles for one token,
+  17 for two), and are combined as launch_fattn combines its splits.
+- The list is used when it holds at most half the cache's rows.
+  GGML_CUDA_GCN4_FA_SPARSE=0 reads the whole cache even for a sparse mask;
+  =1 lists the rows whenever the graph marks the mask as sparse.
+- Without a sparse mask (every other model) the kernels are unchanged:
+  the dense instances compile to the same code as before this patch.
+
+Resources in the built library: the sparse instances use the VGPRs of the
+dense ones (head size 256: 81-111 for 2-4 query heads per block, 228-251
+for 8), no scratch; the list kernels 7-24 VGPRs.
+
+VERIFIED on an RX 590 (gfx803, ROCm 10.2 stack, library built on the
+image with patches up to 192):
+- test-backend-ops FLASH_ATTN_EXT against the CPU: 180 sparse decode cases
+  (head 256, 2 K/V heads x 8 query heads, budget 2051; q8_0, q4_0 and both
+  mixes; 8k-32k rows; 1 and 2 tokens; softcap, 2 sequences, budget 1) pass
+  by default, with GGML_CUDA_GCN4_FA_SPARSE=1, with pools of 4 cells as the
+  indexer picks them, with =0 and with 3 fully masked rows; all cases
+  4466/4466, gfx803 decode cases 4858/4858, q4_0 set 5609/5609, upstream's
+  set plus 40 sparse quantized cases 4506/4506, the same as without this
+  patch.
+- Qwen4 35B-A3B, llama-perplexity over one 16k chunk (8k-16k deep scored),
+  q4_0 cache: the full read gives the digits of the library without this
+  patch (KLD 0.000000); the listed read against the full read 0.016962 at
+  -ub 1, the size of the full read's own change from -ub 1 to -ub 2
+  (0.020055): at that depth any change of rounding moves the indexer's
+  choice for some tokens. q8_0 cache 0.009517.
+- Gemma 4 26B and Qwen3.6 35B (no sparse mask): answers byte-identical.
+- Per attention call, head 256, 2 K/V heads x 8 query heads, 131072 rows:
+  q4_0 one token 984 -> 88 us, two tokens 2255 -> 141 us; q8_0 988 -> 72
+  and 1882 -> 134 us. Calls without a sparse mask take the same time.
+- Qwen4 35B-A3B, 128k q4_0 cache, -ub 1024, MTP head, two rounds:
+  generation 30.8 -> 30.7 tok/s empty, 28.3 -> 29.9 at 8k deep, 23.8 ->
+  26.2 at 64k, 22.4 -> 27.0 at 98k, 20.5 -> 26.0 at 127k; prompt reads and
+  peak VRAM unchanged; a code planted at the start was found at every
+  depth.
+
+diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+index 6b4441398..5d32dd2e3 100644
+--- a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
++++ b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
+@@ -50,10 +50,15 @@ static __device__ __forceinline__ float fattn_gcn4_wave_sum(float v) {
+ 
+ // D == head size, ncols2 == query heads per block, ncols1 == query tokens per block. A block serves its ncols1*ncols2
+ // queries as one set of columns c: token c / ncols2, head c % ncols2; every K/V row is read once for all of them.
++// sparse: KV_max_ptr holds, per mask sequence, the number of K/V rows that any of the batch's tokens can see followed
++// by the rows themselves in ascending order (fattn_gcn4_sparse_write), and ne11 is the capacity of such a list; the
++// kernel reads only the listed rows. A listed row that one token of a two-token batch cannot see still gets that
++// token's -inf from the mask.
+ static_assert(QK4_0 == QK8_0, "q4_0 and q8_0 blocks cover the same number of values");
+ 
+ // Both K and V are q8_0 (34 B per 32 values) or q4_0 (18 B). K and V types are independent.
+-template <int D, int ncols2, int ncols1 = 1, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q8_0>
++template <int D, int ncols2, int ncols1 = 1, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q8_0,
++          bool sparse = false>
+ __launch_bounds__(fattn_gcn4_nwarps*fattn_gcn4_warp_size, 1)
+ static __global__ void flash_attn_gcn4_decode_q8_0(
+         const float2 * Q_ptr,
+@@ -160,9 +165,23 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+     const int iqs_V4 = iqs_V % (QK4_0/2);
+     const int nib_V  = iqs_V >= QK4_0/2 ? 4 : 0;
+ 
+-    const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence*gridDim.x + blockIdx.x] : ne11;
++    const int * KV_list = sparse ? KV_max_ptr + int64_t(sequence % ne33)*(ne11 + 1) : nullptr;
++    const int k_VKQ_max = sparse ? KV_list[0] : (KV_max_ptr ? KV_max_ptr[sequence*gridDim.x + blockIdx.x] : ne11);
++    // A lane past the end of the list reads the wave's first listed row, so every load (the mask's too) stays inside
++    // the cache, and its scores are -inf. Its loads must not be skipped by a branch: a branch in the loop body splits
++    // the scheduler's region and it then hoists all of Q's shared memory reads, which spills 200-2000 registers. The
++    // list entry of the next iteration is loaded one iteration ahead, so the K row address does not wait for it.
++    auto list_row = [&](const int k0) {
++        const int i = k0 + lane < k_VKQ_max ? k0 + lane : (k0 < k_VKQ_max ? k0 : 0);
++        return KV_list[1 + i];
++    };
++    int k_next = sparse ? list_row(blockIdx.y*fattn_gcn4_rows + warp*fattn_gcn4_warp_size) : 0;
+     for (int k0 = blockIdx.y*fattn_gcn4_rows + warp*fattn_gcn4_warp_size; k0 < k_VKQ_max; k0 += gridDim.y*fattn_gcn4_rows) {
+-        const int k = k0 + lane;
++        const bool k_valid = !sparse || k0 + lane < k_VKQ_max;
++        const int  k       = sparse ? k_next : k0 + lane;
++        if constexpr (sparse) {
++            k_next = list_row(k0 + gridDim.y*fattn_gcn4_rows);
++        }
+ 
+         // Q_s does not change inside this loop, so the compiler would otherwise hoist all
+         // ncols*D of its values into registers; an offset it cannot see through keeps them
+@@ -305,7 +324,8 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+         float mask_k[ncols1];
+ #pragma unroll
+         for (int j = 0; j < ncols1; ++j) {
+-            mask_k[j] = __half2float(maskh[int64_t(s31)*(col0 + min(j, ntok - 1)) + k]);
++            const float m = __half2float(maskh[int64_t(s31)*(col0 + min(j, ntok - 1)) + k]);
++            mask_k[j] = k_valid ? m : -INFINITY;
+         }
+ #pragma unroll
+         for (int c = 0; c < ncols; ++c) {
+@@ -323,7 +343,8 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+ 
+ #pragma unroll 4
+         for (int r = 0; r < fattn_gcn4_warp_size; ++r) {
+-            const char * V_row = V + int64_t(k0 + r)*s21;
++            const int    k_r   = sparse ? __builtin_amdgcn_readlane(k, r) : k0 + r;
++            const char * V_row = V + int64_t(k_r)*s21;
+             float v[dims_lane];
+             if constexpr (type_V == GGML_TYPE_Q8_0) {
+                 const block_q8_0 * V_r = (const block_q8_0 *) V_row + ib_V;
+@@ -464,19 +485,219 @@ static __global__ void flash_attn_gcn4_decode_q8_0(
+ #endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
+ }
+ 
++// Sparse attention (an indexer picks the keys, the mask has -inf everywhere else; Qwen4's QSA picks 2048 cells of
++// any context) leaves only a few K/V rows per token visible, but the kernel above would still read every row of the
++// cache. The two kernels below list the visible rows first: a column is listed if any token of the batch can see it,
++// in ascending order, so the result does not depend on scheduling. One block covers fattn_gcn4_sparse_chunk columns;
++// the first pass counts per block, the second writes each block's columns after those of the blocks before it. A
++// single block walking the whole mask (what launch_fattn's sparse path does) takes a serial pass over 128k columns.
++static constexpr int fattn_gcn4_sparse_block = 256;
++static constexpr int fattn_gcn4_sparse_chunk = 8*fattn_gcn4_sparse_block;
++
++template <int ntok, bool write>
++__launch_bounds__(fattn_gcn4_sparse_block, 1)
++static __global__ void fattn_gcn4_sparse_list(
++        const half * mask_ptr, int * counts, int * lists, const int n_kv, const int s31, const int64_t s33, const int cap) {
++#if defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
++    constexpr int per_thread = fattn_gcn4_sparse_chunk/fattn_gcn4_sparse_block;
++    constexpr int nwaves     = fattn_gcn4_sparse_block/fattn_gcn4_warp_size;
++
++    const int tid      = threadIdx.x;
++    const int lane     = tid % fattn_gcn4_warp_size;
++    const int warp     = tid / fattn_gcn4_warp_size;
++    const int chunk    = blockIdx.x;
++    const int n_chunks = gridDim.x;
++    const int sequence = blockIdx.y;
++    const int i0       = chunk*fattn_gcn4_sparse_chunk;
++
++    const uint16_t * mask = (const uint16_t *) mask_ptr + s33*sequence;
++
++    // A value with all exponent bits set (-inf) hides the column, any finite value is added to the score.
++    uint32_t visible = 0;
++#pragma unroll
++    for (int r = 0; r < per_thread; ++r) {
++        const int i = i0 + r*fattn_gcn4_sparse_block + tid;
++        bool v = false;
++        if (i < n_kv) {
++#pragma unroll
++            for (int q = 0; q < ntok; ++q) {
++                v |= (mask[int64_t(q)*s31 + i] & 0x7C00) != 0x7C00;
++            }
++        }
++        visible |= uint32_t(v) << r;
++    }
++
++    __shared__ int wave_count[nwaves];
++    __shared__ int chunk_offset;
++
++    if constexpr (!write) {
++        int count = 0;
++#pragma unroll
++        for (int r = 0; r < per_thread; ++r) {
++            count += __popcll(__ballot((visible >> r) & 1));
++        }
++        if (lane == 0) {
++            wave_count[warp] = count;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int total = 0;
++#pragma unroll
++            for (int w = 0; w < nwaves; ++w) {
++                total += wave_count[w];
++            }
++            counts[sequence*n_chunks + chunk] = total;
++        }
++        return;
++    }
++
++    if (tid == 0) {
++        chunk_offset = 0;
++    }
++    __syncthreads();
++    int before = 0;
++    for (int c = tid; c < chunk; c += fattn_gcn4_sparse_block) {
++        before += counts[sequence*n_chunks + c];
++    }
++    if (before != 0) {
++        atomicAdd(&chunk_offset, before);
++    }
++    __syncthreads();
++    int offset = chunk_offset;
++
++    int * list = lists + int64_t(sequence)*(cap + 1);
++    const uint64_t lanes_below = (uint64_t(1) << lane) - 1;
++#pragma unroll
++    for (int r = 0; r < per_thread; ++r) {
++        const bool     v    = (visible >> r) & 1;
++        const uint64_t bits = __ballot(v);
++        if (lane == 0) {
++            wave_count[warp] = __popcll(bits);
++        }
++        __syncthreads();
++        int dst   = offset;
++        int total = 0;
++#pragma unroll
++        for (int w = 0; w < nwaves; ++w) {
++            dst   += w < warp ? wave_count[w] : 0;
++            total += wave_count[w];
++        }
++        dst += __popcll(bits & lanes_below);
++        if (v && dst < cap) {
++            list[1 + dst] = i0 + r*fattn_gcn4_sparse_block + tid;
++        }
++        offset += total;
++        __syncthreads();
++    }
++    if (chunk == n_chunks - 1 && tid == 0) {
++        list[0] = min(offset, cap);
++    }
++#else
++    GGML_UNUSED_VARS(mask_ptr, counts, lists, n_kv, s31, s33, cap);
++    NO_DEVICE_CODE;
++#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GCN4)
++}
++
++// n_list > 0: list the visible rows (at most n_list per mask sequence) and attend to those only.
+ template <int D, int ncols2, int ncols1, ggml_type type_K, ggml_type type_V>
+-static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1, type_K, type_V>, fattn_gcn4_nwarps, 0,
+-        fattn_gcn4_rows, false, false, false, false, fattn_gcn4_warp_size);
++static void ggml_cuda_flash_attn_ext_gcn4_decode_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int64_t n_list) {
++    if (n_list == 0) {
++        launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1, type_K, type_V>, fattn_gcn4_nwarps, 0,
++            fattn_gcn4_rows, false, false, false, false, fattn_gcn4_warp_size);
++        return;
++    }
++
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++
++    const int     n_kv     = K->ne[1];
++    const int     n_chunks = (n_kv + fattn_gcn4_sparse_chunk - 1)/fattn_gcn4_sparse_chunk;
++    const int64_t n_lists  = mask->ne[3];
++    const int     s31      = mask->nb[1]/sizeof(half);
++    const int64_t s33      = mask->nb[3]/sizeof(half);
++
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool_alloc<int> counts(ctx.pool(), n_chunks*n_lists);
++    ggml_cuda_pool_alloc<int> lists(ctx.pool(), (n_list + 1)*n_lists);
++
++    const dim3 blocks(n_chunks, n_lists, 1);
++    const dim3 threads(fattn_gcn4_sparse_block, 1, 1);
++    const ggml_cuda_kernel_launch_params params(blocks, threads, 0, stream);
++    GGML_ASSERT(Q->ne[1] == 1 || Q->ne[1] == 2);
++    if (Q->ne[1] == 1) {
++        ggml_cuda_kernel_launch(fattn_gcn4_sparse_list<1, false>, params, (const half *) mask->data, counts.ptr, lists.ptr, n_kv, s31, s33, int(n_list));
++        ggml_cuda_kernel_launch(fattn_gcn4_sparse_list<1, true>,  params, (const half *) mask->data, counts.ptr, lists.ptr, n_kv, s31, s33, int(n_list));
++    } else {
++        ggml_cuda_kernel_launch(fattn_gcn4_sparse_list<2, false>, params, (const half *) mask->data, counts.ptr, lists.ptr, n_kv, s31, s33, int(n_list));
++        ggml_cuda_kernel_launch(fattn_gcn4_sparse_list<2, true>,  params, (const half *) mask->data, counts.ptr, lists.ptr, n_kv, s31, s33, int(n_list));
++    }
++    CUDA_CHECK(cudaGetLastError());
++
++    // launch_fattn sizes its split of the K/V range by the cache length; here one block takes one 256-row tile of
++    // the list, so the few listed rows spread over as many CUs as they can fill.
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * sinks = dst->src[4];
++
++    const int ntiles_x        = (Q->ne[1] + ncols1 - 1)/ncols1;
++    const int gqa_ratio       = Q->ne[2]/K->ne[2];
++    const int ntiles_z_gqa    = (gqa_ratio + ncols2 - 1)/ncols2;
++    const int parallel_blocks = (n_list + fattn_gcn4_rows - 1)/fattn_gcn4_rows;
++
++    ggml_cuda_pool_alloc<float>  dst_tmp(ctx.pool());
++    ggml_cuda_pool_alloc<float2> dst_tmp_meta(ctx.pool());
++    if (parallel_blocks > 1) {
++        dst_tmp.alloc(parallel_blocks*ggml_nelements(dst));
++        dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(dst));
++    }
++
++    float scale;
++    float max_bias;
++    float logit_softcap;
++    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    GGML_ASSERT(max_bias == 0.0f && logit_softcap == 0.0f);
++
++    const uint32_t n_head      = Q->ne[2];
++    const uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
++
++    const dim3 blocks_attn(ntiles_x, parallel_blocks, ntiles_z_gqa*K->ne[2]*Q->ne[3]);
++    const dim3 threads_attn(fattn_gcn4_warp_size, fattn_gcn4_nwarps, 1);
++    ggml_cuda_kernel_launch(flash_attn_gcn4_decode_q8_0<D, ncols2, ncols1, type_K, type_V, true>,
++        ggml_cuda_kernel_launch_params(blocks_attn, threads_attn, 0, stream),
++        (const float2 *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data,
++        sinks ? (const float *) sinks->data : nullptr, (const int *) lists.ptr, (const int *) nullptr,
++        parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data, dst_tmp_meta.ptr,
++        scale, max_bias, 1.0f, 1.0f, n_head_log2, logit_softcap,
++        int32_t(Q->ne[0]), init_fastdiv_values(Q->ne[1]), int32_t(Q->ne[2]), int32_t(Q->ne[3]),
++        int32_t(Q->nb[1]/sizeof(float2)), int32_t(Q->nb[2]/sizeof(float2)), int32_t(Q->nb[3]/sizeof(float2)),
++        int32_t(K->ne[0]), int32_t(n_list), int32_t(K->ne[2]), int32_t(K->ne[3]),
++        int32_t(K->nb[1]), int32_t(K->nb[2]), int64_t(K->nb[3]),
++        int32_t(V->nb[1]), int32_t(V->nb[2]), int64_t(V->nb[3]),
++        int32_t(mask->ne[1]), int32_t(mask->ne[2]), int32_t(mask->ne[3]),
++        int32_t(mask->nb[1]/sizeof(half)), int64_t(mask->nb[2]/sizeof(half)), int64_t(mask->nb[3]/sizeof(half)),
++        fattn_bias_indexed{nullptr, nullptr, 0, 0, 0});
++    CUDA_CHECK(cudaGetLastError());
++
++    if (parallel_blocks > 1) {
++        const dim3 blocks_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
++        const dim3 threads_combine(D, 1, 1);
++        ggml_cuda_kernel_launch(flash_attn_combine_results<D>,
++            ggml_cuda_kernel_launch_params(blocks_combine, threads_combine, parallel_blocks*sizeof(float2), stream),
++            (const float *) dst_tmp.ptr, (const float2 *) dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
++        CUDA_CHECK(cudaGetLastError());
++    }
+ }
+ 
+ template <int D, ggml_type type_K, ggml_type type_V>
+-static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
++static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio,
++        const int64_t n_list) {
+     if (dst->src[0]->ne[1] == 2) {
+         // Two query tokens (an MTP or draft verify pass) share every K/V row read. Blocks of two heads, four query
+         // columns, beat four heads at every shape measured (RX 590, head sizes 128-512, 2-8 heads per K/V head,
+         // 1024-16384 keys): the wider blocks held fewer waves per SIMD.
+-        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 2, type_K, type_V>(ctx, dst);
++        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 2, type_K, type_V>(ctx, dst, n_list);
+         return;
+     }
+     if constexpr (D == 512) {
+@@ -485,14 +706,16 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+         // length (RX 590, 2 K/V heads x 8 query heads, 512-32768 keys: 48-889 us against 77-1483
+         // at 4 heads and 139-1723 at 8).
+         GGML_UNUSED(gqa_ratio);
+-        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst);
++        ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst, n_list);
+     } else {
+         // Wider head groups read K/V fewer times but give fewer, longer blocks, which only pays
+         // off once there are enough blocks to fill the GPU. The block counts at which a width
+-        // starts to win were measured on an RX 590 (36 CUs) with 4 and 8 K/V heads.
++        // starts to win were measured on an RX 590 (36 CUs) with 4 and 8 K/V heads. With a row list the blocks
++        // split the list, not the cache.
+         const ggml_tensor * K = dst->src[1];
++        const int64_t n_rows = n_list > 0 ? n_list : K->ne[1];
+         auto nblocks = [&](const int ncols2) {
+-            return K->ne[2]*K->ne[3]*((gqa_ratio + ncols2 - 1)/ncols2)*(K->ne[1]/fattn_gcn4_rows);
++            return K->ne[2]*K->ne[3]*((gqa_ratio + ncols2 - 1)/ncols2)*((n_rows + fattn_gcn4_rows - 1)/fattn_gcn4_rows);
+         };
+         // GGML_CUDA_GCN4_FA_DECODE_NCOLS2=2|4|8 forces a width, for shapes the table above was not measured on
+         // (2 K/V heads x 8 query heads at 32768 keys picks 8, a block of 245 VGPRs and one wave per SIMD).
+@@ -501,27 +724,28 @@ static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2(ggml_backend_cuda
+             return env == nullptr ? 0 : atoi(env);
+         }();
+         if (forced == 8 || (forced == 0 && gqa_ratio > 4 && nblocks(8) >= 128)) {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 8, 1, type_K, type_V>(ctx, dst);
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 8, 1, type_K, type_V>(ctx, dst, n_list);
+         } else if (forced == 4 || (forced == 0 && gqa_ratio > 2 && nblocks(4) >= 32)) {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 4, 1, type_K, type_V>(ctx, dst);
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 4, 1, type_K, type_V>(ctx, dst, n_list);
+         } else {
+-            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst);
++            ggml_cuda_flash_attn_ext_gcn4_decode_case<D, 2, 1, type_K, type_V>(ctx, dst, n_list);
+         }
+     }
+ }
+ 
+ template <int D>
+-static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_types(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio) {
++static void ggml_cuda_flash_attn_ext_gcn4_decode_switch_types(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int gqa_ratio,
++        const int64_t n_list) {
+     const ggml_type type_K = dst->src[1]->type;
+     const ggml_type type_V = dst->src[2]->type;
+     if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+-        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio);
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio, n_list);
+     } else if (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
+-        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio);
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio, n_list);
+     } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0) {
+-        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio);
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst, gqa_ratio, n_list);
+     } else {
+-        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio);
++        ggml_cuda_flash_attn_ext_gcn4_decode_switch_ncols2<D, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst, gqa_ratio, n_list);
+     }
+ }
+ 
+@@ -581,17 +805,42 @@ static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(const int device, const
+     }
+ }
+ 
++// Capacity of the row list for dst (the most rows any token batch can see), or 0 to read the whole cache. The graph
++// promises with op param 4 (n_kv_max) that no mask row has more finite entries; a two-token batch sees at most the
++// union of its rows.
++static int64_t ggml_cuda_flash_attn_ext_gcn4_decode_n_list(const ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++
++    // GGML_CUDA_GCN4_FA_SPARSE=0 reads the whole cache even when the graph marks the mask as sparse, for comparison;
++    // =1 lists the rows whenever it does.
++    static const int mode = [] {
++        const char * env = getenv("GGML_CUDA_GCN4_FA_SPARSE");
++        return env == nullptr ? -1 : atoi(env);
++    }();
++    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
++    if (mode == 0 || n_kv_max <= 0) {
++        return 0;
++    }
++    const int64_t n_list = std::min<int64_t>(K->ne[1], Q->ne[1]*int64_t(n_kv_max));
++    if (mode != 1 && 2*n_list > K->ne[1]) {
++        return 0;
++    }
++    return n_list;
++}
++
+ static bool ggml_cuda_flash_attn_ext_gcn4_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     if (!ggml_cuda_flash_attn_ext_gcn4_decode_applies(ggml_cuda_get_device(), dst)) {
+         return false;
+     }
+ 
+     const int gqa_ratio = dst->src[0]->ne[2] / dst->src[1]->ne[2];
++    const int64_t n_list = ggml_cuda_flash_attn_ext_gcn4_decode_n_list(dst);
+     switch (dst->src[1]->ne[0]) {
+-        case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types< 64>(ctx, dst, gqa_ratio); return true;
+-        case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<128>(ctx, dst, gqa_ratio); return true;
+-        case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<256>(ctx, dst, gqa_ratio); return true;
+-        case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<512>(ctx, dst, gqa_ratio); return true;
++        case  64: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types< 64>(ctx, dst, gqa_ratio, n_list); return true;
++        case 128: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<128>(ctx, dst, gqa_ratio, n_list); return true;
++        case 256: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<256>(ctx, dst, gqa_ratio, n_list); return true;
++        case 512: ggml_cuda_flash_attn_ext_gcn4_decode_switch_types<512>(ctx, dst, gqa_ratio, n_list); return true;
+         default:  return false;
+     }
+ }

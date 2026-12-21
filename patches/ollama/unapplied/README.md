@@ -31,3 +31,7 @@ are kept here for the same reason as 176-177's, and its header says how to fold 
 skipped slots, id -1, at 5 to 100 tokens on the MMQ and fp32-tile paths). The kernels are in `../llama-cpp/`;
 the cases are kept here for the same reason as 176-177's. They run only with `GGML_TBO_SKIPIDS=1`, and only
 on a build with 193: without it the skipped slots make the matmul read rows chosen by stale memory.
+
+`199-test-cases.patch` adds the test-backend-ops cases for patch 199 (decode attention through a sparse mask with a
+quantized cache, in Qwen4 35B-A3B's shape). The kernel is in `../llama-cpp/`; the cases are kept here for the same
+reason as 176-177's, and its header says how to fold them in.

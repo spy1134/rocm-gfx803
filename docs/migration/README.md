@@ -76,6 +76,7 @@ tables.
 | PROJ | OpenUncensored's Qwen4 edit as a projection of layer outputs instead of a LoRA (191) | [proj.md](results/proj.md) | KLD 0.0499 = LoRA's 0.0500; generation -1.7 to -2.7% (LoRA -26 to -35%); expert list stays on; per-request scale; scale 0 = stock bits |
 | SP | Short prompts: MUL_MAT_ID on MMQ and the fp32 tiles skips id -1 (193), the list cache's fixed tables for every batch below the offload threshold (194) | [sp.md](results/sp.md) | Skipped-id tests 1612/1612; 16-31 token prompts 10-27% faster on the three MoE models, the rest and generation level, KLD at -ub 16 not worse |
 | DV | The fused decode norms (116, 163, 164) for the 2-4 token verify batch (196) | [dv.md](results/dv.md) | Same bits; Gemma 4 with its drafter +2.7-3.5%, verify step 1,318 -> 1,028 kernels; the drafter wins 11 of 12 rule cells and still ships off (64k beside a desktop, after 2k: -2.0%); candidate image, not shipped |
+| SD | Qwen4 sparse attention: gfx803 decode reads only the rows the indexer keeps (199) | [sd.md](results/sd.md) | Correct, full read unchanged bit for bit; Qwen4 128k q4_0 with MTP 20.5 -> 26.0 tok/s at 127k deep, +21% at 98k, +10% at 64k; other models untouched |
 | CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
