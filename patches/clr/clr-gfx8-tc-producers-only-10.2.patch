@@ -64,6 +64,14 @@ rocm-gfx803:rocm10.2) plus tcprod.hip, written for this change.
     digits of the build without it; generation through Ollama +1.4-1.8%
     (Gemma 4), +2.6-2.7% after a prompt (Qwen3.6 35B), +0.6-1.1% (Qwen4,
     Qwen3.5 9B), greedy texts identical (patch 168's header).
+  * Built into the base image rocm-gfx803:rocm10.2-r7 (libamdhip64 md5
+    12b0946b), 2026-12-20, headless, no library mounted: every tcprod cell
+    above again, same answers (keeper cells with CLR_GFX8_TC_INVALIDATE=0
+    300 of 300 stale; ncload cells 0 of 2,000 with the fix on or off;
+    default cells 0 of 2,000; xq/xql/xqnc/xqlnc on 8 streams 0 of 200,000,
+    also under 31-32 s of queue eviction); loadpaths 0 (control: scalar
+    buffer loads 296 of 300), splitk, tcgraph 0 of 1,000, tccross 0. With
+    AMD_LOG_LEVEL=3 the library logs its scan of each loaded code object.
 
   End to end, llama-server in rocm-gfx803-ollama:latest (bbd643ebf304) with
   the Ollama tags' arguments, hot expert lists and three prefetch slots, two
