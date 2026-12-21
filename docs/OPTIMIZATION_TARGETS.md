@@ -174,33 +174,34 @@ do not depend on the precision):
 
 ### LLMs on the shipped image
 
-`rocm-gfx803-ollama:latest` (llama.cpp b12973 with patches 090-186, Ollama
-0.40.21, on the 10.2 base with the ROCclr producers-only slot), through Ollama
-with the shipped Modelfiles and `start-ollama.sh` (q8_0 KV cache, hot-expert
-lists through llama.cpp's MoE cache, three prefetch slots), Qwen4 through
-`start-qwen4.sh` on llama-server; headless, one round, measured 2026-12-14
-([`perf3.md`](migration/results/perf3.md)). The prompt set is
+`rocm-gfx803-ollama:latest` (llama.cpp b12973 with patches 090-199, Ollama
+0.40.21, on the R7 base: the ROCclr producers-only slot with its MTYPE_NC
+proof), through Ollama with the shipped Modelfiles and `start-ollama.sh` (q8_0
+KV cache, hot-expert lists through llama.cpp's MoE cache, three prefetch
+slots), Qwen4 through `start-qwen4.sh` on llama-server; headless, mean of two
+rounds, measured 2026-12-21 ([`m3.md`](migration/results/m3.md)). The prompt set is
 `tools/llm-bench/` (six short greedy prompts, then a ~2k and a ~8k prompt);
 tok/s, "gen after 2k" is generation after the 2k prompt.
 
 | Model and configuration | Short set gen | 2k read | Gen after 2k | 8k read | Gen after 8k | Peak VRAM MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k context | 36.07 | 450.5 | 41.35 | 410.6 | 39.70 | 7,587 |
-| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 40.58 | 602.8 | 45.63 | 572.5 | 44.21 | 7,594 |
-| Qwen3.5-9B-Heretic-Q4_K_M (dense, all on the card) | 36.14 | 281.4 | 35.65 | 273.8 | 34.80 | 6,215 |
-| same, MTP head with one drafted token (shipped off) | 49.48 | 260.7 | 44.55 | 254.0 | 50.03 | 6,762 |
-| Qwen4-35B-A3B-Uncensored-Q4_K_M, MTP head with one drafted token (shipped on) | 33.64 | 363.1 | 36.31 | 352.9 | 32.69 | 7,818 |
+| Gemma 4 26B-A4B heretic-ara Q4_K_M, 64k context | 37.09 | 462.1 | 42.73 | 413.5 | 41.32 | 7,593 |
+| Qwen3.6 35B-A3B heretic Q4_K_M, 32k | 41.53 | 601.1 | 47.18 | 571.6 | 45.86 | 7,598 |
+| Qwen3.5-9B-Heretic-Q4_K_M (dense, all on the card; perf3 image) | 36.14 | 281.4 | 35.65 | 273.8 | 34.80 | 6,215 |
+| same, MTP head with one drafted token (shipped off) | 50.20 | 259.6 | 45.19 | 253.0 | 50.61 | 6,755 |
+| Qwen4-35B-A3B-Uncensored-Q4_K_M, MTP head with one drafted token (shipped on) | 33.64 | 348.1 | 34.19 | 362.7 | 34.33 | 7,759 |
 
-Gemma 4 with its drafter and at 32k context, and Qwen4 without its MTP head,
-were last measured before patches 170-186 and the runtime change
-([`m2.md`](migration/results/m2.md), [`mtok.md`](migration/results/mtok.md)).
+Qwen4's 2k read includes one slow read (332.7; the other round 363.4). Gemma 4
+with its drafter and at 32k context were last measured on the DV candidate
+([`dv.md`](migration/results/dv.md)), Qwen4 without its MTP head before
+patches 170-199 ([`m2.md`](migration/results/m2.md)), the plain 9B on perf3.
 
 The 6.4.4 baseline on the same prompts (Gemma 4 and the 35B through Ollama
 0.35.1, the 9B through llama-server; [`BASELINE.md`](migration/BASELINE.md)):
 Gemma 4 31.32 / 450.6 / 398.5-414.0, Qwen3.6 35B 36.19 / 596.9 / 568.3, Qwen3.5
 9B 31.41 / 263.7 / 254.7 (short set / 2k read / 8k read). With 950 MiB of VRAM
-held for a desktop every model still fits, the tightest Qwen4 with 374 MiB free:
-generation 0-6% lower, reads unchanged ([`perf3.md`](migration/results/perf3.md)).
+held for a desktop every model still fits, the tightest Qwen4 with 437 MiB free:
+generation 0-7% lower, reads unchanged ([`m3.md`](migration/results/m3.md)).
 KL divergence against the CPU backend: 9B 0.003779, Qwen3.6 35B 0.005219, Qwen4
 0.0143 (in its shipped configuration), Gemma 4 0.028-0.030 on the chat-token
 stream (LLM-14 explains which Gemma figures compare).
@@ -238,13 +239,13 @@ configurations.
 
 | Target | Area | On 10.2 | Status |
 | --- | --- | --- | --- |
-| LLM-16 | Qwen4-35B-A3B on HIP | shipped configuration: 33.64 tok/s generation with its MTP head (27.09 without, before patches 170-186), 2k read 363.1 tok/s (400.6 without the head); stock mainline HIP read at 32.8 and generated 18.31, the Vulkan build 171.7 and 20.35 | Open: CPU expert wait and gaps between kernels (~16 and ~7.5 ms of a 49 ms token, profiled before patches 160-162) |
-| LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s; 176-177 (adds and 122's group at 2-4 columns, paired dots in the small-batch MoE kernel, shipped) another +2.5% through Ollama, same bits ([`mtok.md`](migration/results/mtok.md)) | Open: the DeltaNet replay graph, 163/164 and the MoE tail at two tokens |
+| LLM-16 | Qwen4-35B-A3B on HIP | shipped configuration: 33.64 tok/s generation with its MTP head (27.09 without, before patches 170-199), 2k read 363 tok/s (400.6 without the head); `PRESET=long` 26.6 at 127k tokens deep (patches 190, 199); stock mainline HIP read at 32.8 and generated 18.31, the Vulkan build 171.7 and 20.35 | Open: CPU expert wait and gaps between kernels (~16 and ~7.5 ms of a 49 ms token, profiled before patches 160-162) |
+| LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s; 176-177 (adds and 122's group at 2-4 columns, paired dots in the small-batch MoE kernel, shipped) another +2.5% through Ollama, same bits ([`mtok.md`](migration/results/mtok.md)) | Open: the DeltaNet replay graph (196 took 116, 163 and 164 to 2-4 tokens, shipped) |
 | LLM-18 | Patch 116 on llama.cpp b12973 | fires on 39 of 40 Qwen3.6 35B layers in the shipped list configuration; with experts in system RAM 31.7 of 40, 38.7 with patch 165 | Done; the last layer stays open |
 | LLM-19 | Gemma 4's dispatch count | patches 163-166: 1,308 -> 958 dispatches per token, generation +7-9% at every depth, same bits ([`gfuse.md`](migration/results/gfuse.md)) | Shipped; open: Hadamard and cache-write fusion |
 | LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held; with 176-177 (two rounds, headless): +6.4% short, -4.5% after 2k, -0.7% after 8k; with 196 (the fused norms at 2-4 tokens): wins 11 of 12 rule cells (+1.0 to +10.9%), -2.0% at 64k after 2k with 950 MiB held | Shipped off; open: the fit pad's cost to the 64k expert list beside a desktop |
-| LLM-21 | Qwen3.5 9B's MTP head through Ollama | +37% short, +25-44% after long prompts, prompt reads -7%; with patch 186 it fits beside a desktop (565 MiB free with 950 MiB held) | Measured; shipped off, a user setting |
-| LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement | Open: card experts plus CPU misses for small batches (est. -25-30% at 16-48 tokens) |
+| LLM-21 | Qwen3.5 9B's MTP head through Ollama | +37% short, +25-44% after long prompts, prompt reads -7%; with patch 186 it fits beside a desktop (563 MiB free with 950 MiB held) | Measured; shipped off, a user setting |
+| LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement; patches 193-194 (shipped): 16-31 token prompts 0.74-0.89x the time ([`m3.md`](migration/results/m3.md)) | Open: card experts plus CPU misses from 32 tokens up (`LLAMA_MOE_FIXED_MAX_OFFLOAD`: gains at 40-128 tokens, loses beyond) |
 | LLM-23 | Residual queue evictions | 9 of 132 benchmark requests with >= 0.5 s on 10.2; 6.4.4 stalls too | Open in ROCR/KFD; host sysctls mitigate (not shipped) |
 | LLVM-1 | Decode attention, head 256, short context | 23% slower than 6.4.4 at 6 query heads per K/V head and 1k keys; 15-22% faster at 8k-32k | Open |
 | LLVM-2 | Attention tile kernels, head 256/512, under LLVM 24 | doubled scratch under the stock 10.2 compiler; the shipped llama.cpp build compiles with LLVM 0008's rule, which brings the code back to 6.4.4's | Fixed at compile level; the tile kernels' fallback shapes not timed alone |
@@ -253,9 +254,9 @@ configurations.
 | LLVM-5 | Smaller compiler leftovers | mmid_f32_gemm +5% instructions, Q8_0 J96-128 +13%, Q6_K mmvq at 3-6 columns one wave less, patch 100's Q2_K/Q4_K caps | Not timed |
 | RT-2 | Base image leftovers | two OpenMP runtimes per torch process, rocFFT compiles its kernels at first use, the shim timed on few shapes, the shim's 64x128 tile at k >= 12288 | Open |
 | LLM-6 | MoE prompts | Gemma 4 2k / 8k reads 450.5-460.9 / 410.6-412.5 tok/s, Qwen3.6 35B 602.8-604.1 / 572.5-575.1 (6.4.4: 450.6 / 398.5-414.0 and 596.9 / 568.3) | At parity; left: patch 154 uploads 57% more bytes than llama.cpp's filtered copy |
-| RT-1 | Cost of the vector-L1 invalidate slot | 4.80 against 3.36 us per back-to-back dispatch on 10.2; the slot now runs only behind kernels that can leave a stale line: Gemma 4 +5.8-6.0%, Qwen3.6 35B +8.2-8.7%, Qwen3.5 9B +3.6% ([`launch.md`](migration/results/launch.md)) | Shipped; left: the slots behind patch 156's kernels (1.7-3.5%) |
+| RT-1 | Cost of the vector-L1 invalidate slot | 4.80 against 3.36 us per back-to-back dispatch on 10.2; the slot now runs only behind kernels that can leave a stale line: Gemma 4 +5.8-6.0%, Qwen3.6 35B +8.2-8.7%, Qwen3.5 9B +3.6% ([`launch.md`](migration/results/launch.md)); patch 168 and the runtime's MTYPE_NC proof drop the slots behind patch 156's mat-vecs too, +0.7-2.6% ([`b27.md`](migration/results/b27.md), [`r7.md`](migration/results/r7.md)) | Shipped |
 | LLM-5 | Dense decode above the bandwidth bound | not re-measured on 10.2 (Qwen3.5 9B, all on the card: 36.14 tok/s, no breakdown) | Open, 6.4.4 figures |
-| LLM-8 | MoE generation with experts in system RAM | Qwen3.6 35B 40.58 tok/s short set through Ollama, 45.63 after 2k (6.4.4: 36.19, 37.97); no breakdown on 10.2 | Open, 6.4.4 breakdown |
+| LLM-8 | MoE generation with experts in system RAM | Qwen3.6 35B 41.53 tok/s short set through Ollama, 47.18 after 2k (6.4.4: 36.19, 37.97); no breakdown on 10.2 | Open, 6.4.4 breakdown |
 | SD-10 | fp16 GroupNorm/SiLU and GEGLU in the node | not re-measured on 10.2 | Open, unmeasured |
 | SD-11 | ComfyUI time outside the UNet | not re-measured on 10.2 | Measured on 6.4.4; a flag choice |
 | SD-12 | SDXL VAE decode at 1024 px | not re-measured on 10.2; the image keeps `--fp16-vae` | Done |
@@ -270,7 +271,7 @@ configurations.
 | PT-3 | Triton for gfx803 | PyTorch 2.15; the images build no Triton | Open, not started |
 | LLM-3 | mmvq against mmq for 9-16 tokens | 9-33 columns of q4_K back at 6.4.4's speed (LLVM 0010); the mmvq/mmq choice not measured | Open |
 | LLM-1b | SDWA losses at 2 tokens | q4_K/q5_K/q6_K at 2 columns now on patch 156's paired dot; q2_K and q8_0 not re-measured | Folded into LLM-17 |
-| LLM-14 | Gemma 4 26B-A4B | 64k: 36.07 tok/s short set, 2k / 8k reads 450.5 / 410.6 (6.4.4: 31.32, 450.6, 398.5-414.0) | Open: LLM-19, LLM-20 |
+| LLM-14 | Gemma 4 26B-A4B | 64k: 37.09 tok/s short set, 2k / 8k reads 462.1 / 413.5 (6.4.4: 31.32, 450.6, 398.5-414.0) | Open: LLM-19, LLM-20 |
 | LLM-13 | llama.cpp's expert cache | adopted as the carrier of the hot list: the image fills the cache from the calibrated list | Done on 10.2 |
 | LLM-24 | One-token mat-vec rows shorter than two waves cover (patch 170) | MoE expert down kernels 12-35% faster, generation up to 1%, same bits ([`mv.md`](migration/results/mv.md)) | Shipped |
 | LLM-25 | The repetition-penalty sampler over the whole vocabulary (patch 175) | 1.6 ms per token on the 2700X; Qwen generation through Ollama +5-8%, Gemma 4 (no penalty) level, same text ([`host.md`](migration/results/host.md)) | Shipped |
@@ -615,7 +616,7 @@ drafter ships off (`draft_num_predict 0` in both Gemma Modelfiles). Open:
 extend 163's and 164's fused kernels to 2-4-token batches (the verify ubatch),
 then measure the drafter again at every depth, headless and with a desktop.
 
-Patch 196 ([`dv.md`](migration/results/dv.md)) does that: 116, 163 and 164
+Patch 196 ([`dv.md`](migration/results/dv.md), shipped in M3) does that: 116, 163 and 164
 take 1-4 rows, one block per row, same bits. A Gemma verify step launches
 1,028 kernels instead of 1,318 (a plain token 967), and generation with the
 drafter on is 2.7-3.5% faster. Rule cells, drafter off / on (short / after 2k
@@ -942,12 +943,17 @@ on 10.2: 4.80 us apart with a slot ahead of every dispatch, 3.36 us with none,
 Qwen3.6 35B +8.2-8.7%, Qwen3.5 9B +3.6%, prompt reads level, the same text; the
 stale-cache probes pass with it and fail with the fix off
 ([`launch.md`](migration/results/launch.md), [`r6.md`](migration/results/r6.md)).
-In llama.cpp decode the kernels that still get a slot behind them are the
-gfx803 mat-vecs that load through buffer descriptors (patch 156's paired dots
-and the kernels built on them), whose descriptors leave word3 bit 27 clear;
-a test build that sets the bit there and drops every slot generates another
-1.7-3.5% faster with the same text (launch.md's "slot off" column). It is not
-shipped.
+The gfx803 mat-vecs that load through buffer descriptors (patch 156's paired
+dots and the kernels built on them, 21-27% of a MoE model's decode dispatches)
+were the last decode kernels that got a slot. Patch 168 sets word3 bit 27
+(MTYPE_NC, the memory type of flat loads) in their descriptors, and since R7
+the scan proves for every plain buffer load that its descriptor's word3 is an
+MTYPE_NC constant on all paths from the kernel entry, counting a kernel
+without the slot only when every such load is proven. Generation +0.7-2.6%,
+the same bits ([`b27.md`](migration/results/b27.md),
+[`r7.md`](migration/results/r7.md), [`m3.md`](migration/results/m3.md)).
+Unlike setting the bit everywhere (below), a kernel the scan cannot prove keeps
+its slot.
 
 The rest of this section was measured on the 6.4.4 stack, where the slot went
 ahead of every dispatch.

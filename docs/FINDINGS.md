@@ -1225,7 +1225,14 @@ retired, and after the runtime allocates or maps memory
 (`CLR_GFX8_TC_PRODUCERS_ONLY=0` restores a slot ahead of every dispatch). The
 stale-cache probes and the base image's full gate pass with it; LLM generation
 gains 3.6-8.7% with the same text ([launch.md](migration/results/launch.md),
-[r6.md](migration/results/r6.md)).
+[r6.md](migration/results/r6.md)). A buffer load leaves no such line when its
+descriptor's memory type is MTYPE_NC, the type flat loads use (bit 27 set), so
+the scan does not count a kernel whose every plain buffer load it can trace, on
+all paths from the kernel entry, to an MTYPE_NC constant in the descriptor's
+word3. llama.cpp patch 168 gives the gfx803 mat-vec kernels such descriptors,
+which drops the slot from 21-27% of a MoE model's decode dispatches: generation
+another 0.7-2.6%, same bits ([b27.md](migration/results/b27.md),
+[r7.md](migration/results/r7.md)).
 
 ### Device printf and assert() hang: no-return atomics on host memory
 
