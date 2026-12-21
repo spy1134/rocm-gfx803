@@ -7,9 +7,15 @@
 // events recorded with hipEventDisableSystemFence, which carry no slot. A host write is the one
 // exception: HIP only promises it to a later kernel after a stream synchronisation.
 //
-// Cells (keeper = reader with buffer loads through a descriptor with word3 bit 27 clear, flat =
+// Cells (keeper = reader with buffer loads through a descriptor whose MTYPE, word3 bits 29:27, is
+// MTYPE_NC_NV (0), ncload = the same loads through a constant descriptor with MTYPE_NC (1), the
+// form patch 168 gives llama.cpp's mat-vec kernels and the runtime's code scan accepts, flat =
 // reader with flat loads, nk = a tiny kernel that touches nothing):
 //   kind-<mem>   : keeper, host or GPU rewrite, keeper            (mem = dev, host, hostnc, reg, managed)
+//   kf-<mem>     : keeper, host or GPU rewrite, flat reader       (mem as above)
+//   nc-<mem>     : ncload, host or GPU rewrite, flat reader       (mem as above)
+// A keeper as the last reader would itself leave lines that the next trial's first kernel reads, so
+// the nc cells read with flat loads, which hit the lines a buffer instruction left (kf, k-nk-flat).
 //   k-nk-flat    : keeper, nk, rewrite, flat reader
 //   flat-nk-k    : flat reader, nk, rewrite, keeper               (no keeper ahead: no slot at all)
 //   st-nk-k      : flat stores of the old value, nk, rewrite, keeper
@@ -20,6 +26,8 @@
 //                  A and B rotate over all of them.
 //   xql          : the same, but B's work is enqueued only after the host saw A's keeper finish, so
 //                  A's slot (ahead of nk) may or may not have retired when B's dispatches decide.
+//   xqkf, xqlkf  : xq and xql with a flat reader in place of B's keeper.
+//   xqnc, xqlnc  : xqkf and xqlkf with ncload in place of A's keeper.
 // GPU rewrites (device pages) are a flat writer on a second stream after an event recorded with
 // hipEventDisableSystemFence; host pages are rewritten by the CPU.
 //
@@ -62,6 +70,18 @@ __global__ void keeper(const float* p, float v, Rep* r, unsigned tk) {
     int32x4_t rsrc = make_rsrc(p, kN * 4);
     unsigned wrong = 0;
     for (int i = threadIdx.x; i < kN; i += blockDim.x) wrong += raw_buffer_load_f32(rsrc, i * 4, 0, 0) != v;
+    report(wrong, r, tk);
+}
+// The descriptor of patch 168's gcn4_rsrc: a uniform base, and word3 a literal the code scan can
+// follow to the load. DATA_FORMAT_32 with MTYPE_NC.
+__global__ void ncload(const float* p, float v, Rep* r, unsigned tk) {
+    const unsigned long long a = (unsigned long long)p;
+    const unsigned long long u = ((unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane((int)(a >> 32)) << 32) |
+                                 (unsigned)__builtin_amdgcn_readfirstlane((int)a);
+    const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc((void*)u, (short)0, kN * 4, 0x08020000);
+    unsigned wrong = 0;
+    for (int i = threadIdx.x; i < kN; i += blockDim.x)
+        wrong += __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(rsrc, i * 4, 0, 0)) != v;
     report(wrong, r, tk);
 }
 __global__ void flat_reader(const float* p, float v, Rep* r, unsigned tk) {
@@ -128,6 +148,7 @@ int main(int argc, char** argv) {
 
     std::string mem = "dev";
     if (cell.rfind("kind-", 0) == 0) mem = cell.substr(5);
+    if (cell.rfind("nc-", 0) == 0 || cell.rfind("kf-", 0) == 0) mem = cell.substr(3);
     float* p = nullptr;
     float* hostp = nullptr;  // CPU view for host pages
     bool host_page = true;
@@ -193,33 +214,40 @@ int main(int argc, char** argv) {
         float old_v = (float)(2 * (t % 97) + 1), new_v = old_v + 1.f;
         hipStream_t A = s[t % ns], B = s[(t + 1) % ns];
         rewrite(A, B, old_v);
-        if (cell == "xq" || cell == "xql") {
-            keeper<<<kBlocks, kThreads, 0, A>>>(p, old_v, &rep[R_SETUP], tk(R_SETUP));
+        const bool xflat = cell == "xqkf" || cell == "xqlkf" || cell == "xqnc" || cell == "xqlnc";
+        const bool xlate = cell == "xql" || cell == "xqlkf" || cell == "xqlnc";
+        if (cell == "xq" || cell == "xql" || xflat) {
+            if (cell == "xqnc" || cell == "xqlnc") ncload<<<kBlocks, kThreads, 0, A>>>(p, old_v, &rep[R_SETUP], tk(R_SETUP));
+            else keeper<<<kBlocks, kThreads, 0, A>>>(p, old_v, &rep[R_SETUP], tk(R_SETUP));
             CK(hipEventRecord(ev, A));
             nk<<<1, 64, 0, A>>>(&rep[R_NK], tk(R_NK));
-            if (cell == "xql") setup += wait_role(R_SETUP, kBlocks) != 0;
+            if (xlate) setup += wait_role(R_SETUP, kBlocks) != 0;
             CK(hipStreamWaitEvent(B, ev, 0));
             writer<<<kBlocks, kThreads, 0, B>>>(p, new_v, &rep[R_WRITE], tk(R_WRITE));
-            keeper<<<kBlocks, kThreads, 0, B>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
+            if (xflat) flat_reader<<<kBlocks, kThreads, 0, B>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
+            else keeper<<<kBlocks, kThreads, 0, B>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
             stale += wait_role(R_CELL, kBlocks) != 0;
-            if (cell == "xq") setup += wait_role(R_SETUP, kBlocks) != 0;
+            if (!xlate) setup += wait_role(R_SETUP, kBlocks) != 0;
             wait_role(R_NK, 1);
             wait_role(R_WRITE, kBlocks);
             continue;
         }
         // Step 1: leave lines of old_v.
         Rep* r0 = &rep[R_SETUP];
-        if (cell.rfind("kind-", 0) == 0 || cell == "k-nk-flat") keeper<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
+        const bool nc_cell = cell.rfind("nc-", 0) == 0;
+        if (nc_cell) ncload<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
+        else if (cell.rfind("kind-", 0) == 0 || cell.rfind("kf-", 0) == 0 || cell == "k-nk-flat") keeper<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
         else if (cell == "flat-nk-k") flat_reader<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
         else if (cell == "st-nk-k") flat_store<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
         else if (cell == "at-nk-k") flat_atomic<<<kBlocks, kThreads, 0, A>>>(p, r0, tk(R_SETUP));
         else if (cell == "bst-nk-k") buffer_store<<<kBlocks, kThreads, 0, A>>>(p, old_v, r0, tk(R_SETUP));
         else { printf("unknown cell %s\n", cell.c_str()); return 2; }
         setup += wait_role(R_SETUP, kBlocks) != 0;
-        if (cell.rfind("kind-", 0) != 0) { nk<<<1, 64, 0, A>>>(&rep[R_NK], tk(R_NK)); wait_role(R_NK, 1); }
+        const bool mem_cell = cell.rfind("kind-", 0) == 0 || cell.rfind("kf-", 0) == 0 || nc_cell;
+        if (!mem_cell) { nk<<<1, 64, 0, A>>>(&rep[R_NK], tk(R_NK)); wait_role(R_NK, 1); }
         // Step 2: rewrite without a slot, step 3: read again.
         rewrite(A, B, new_v);
-        if (cell == "k-nk-flat") flat_reader<<<kBlocks, kThreads, 0, A>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
+        if (cell == "k-nk-flat" || cell.rfind("kf-", 0) == 0 || nc_cell) flat_reader<<<kBlocks, kThreads, 0, A>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
         else keeper<<<kBlocks, kThreads, 0, A>>>(p, new_v, &rep[R_CELL], tk(R_CELL));
         stale += wait_role(R_CELL, kBlocks) != 0;
     }

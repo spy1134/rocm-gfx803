@@ -1,0 +1,89 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+156): the buffer resources of the gfx803 mat-vec kernels (patch 156, and
+176 and 177, which reuse them) use MTYPE_NC instead of MTYPE_NC_NV, the
+memory type that flat loads have. Their loads no longer leave lines in the
+vector L1 that outlive the kernel, and the runtime's code scan
+(patches/clr/clr-gfx8-tc-producers-only-10.2.patch) proves that from the
+descriptor constant, so these kernels no longer need the cache-maintenance
+slot behind them. gfx803-specific: GCN4 only (GGML_CUDA_CC_GCN4).
+
+WHY
+---
+On gfx8 the command processor does not invalidate the vector L1 at a
+dispatch boundary, so the runtime puts a cache-maintenance slot (a PM4
+wait and invalidate, about 1.6 us of idle card) ahead of a dispatch when
+an earlier kernel can have left a line that outlives it
+(patches/clr/clr-gfx8-tc-invalidate-10.2.patch and
+clr-gfx8-tc-producers-only-10.2.patch). The lines that outlive a dispatch
+are the ones a buffer instruction fetched through a descriptor whose
+MTYPE (word3 bits 29:27) is 0, MTYPE_NC_NV: non-volatile lines, which the
+volatile-only invalidate buffer_wbinvl1_vol keeps. Flat loads use the
+aperture's MTYPE_NC and leave none; buffer loads through an MTYPE_NC
+descriptor leave none either (tools/gate/runtime/tcprod.hip, cells nc-*,
+xqnc and xqlnc with the slot switched off: 0 stale reads, against 300 of
+300 for the same rewrite after an MTYPE_NC_NV kernel).
+
+Patch 156 built its descriptors with word3 0x00020000, MTYPE 0, so every
+paired-dot mat-vec kernel could leave lines, and the runtime put the slot
+behind each of them: 21-27% of the decode dispatches of the MoE models,
+and they are the only kernels in decode that need one. The mat-vec reads
+each weight once, so a line kept across the dispatch buys nothing.
+
+Measured on an RX 590 (test-backend-ops perf, kernel time, one column,
+mean of 2 rounds): MUL_MAT q4_K/q5_K/q6_K/q8_0 at 4096x14336, 14336x4096
+and the Qwen 4096-wide shapes, and MUL_MAT_ID q4_K/q6_K/q8_0 at 768 and
+1792 rows x 2048, change by -0.3% to +0.7% per shape, +0.08% in sum
+(1518.1 against 1519.2 us): MTYPE_NC costs no bandwidth.
+
+WHAT
+----
+gcn4_rsrc builds word3 of the descriptor as 0x08020000 instead of
+0x00020000: DATA_FORMAT_32 as before, and MTYPE (bits 29:27) 1 = MTYPE_NC
+instead of 0 = MTYPE_NC_NV. The word stays a compile-time constant, which
+the compiler materialises with one s_mov_b32 of a literal; the runtime's
+scan follows that literal to every buffer load. The loads, offsets and
+arithmetic are unchanged, so the results are bit-identical.
+
+VERIFIED
+--------
+RX 590, headless, 2026-12-13. Scratch libggml-hip.so built with this
+patch on the patch set of perf-mtok (d1f858c) and a scratch libamdhip64
+with the extended clr-gfx8-tc-producers-only-10.2.patch, both mounted over
+mt-ollama:fin (the same patch set without this patch):
+the runtime's scan clears all 59 mat-vec kernels of mmvq.cu (48
+mul_mat_vec_q, 6 MoE, 5 grouped), which it counted before;
+test-backend-ops against the CPU MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099,
+FLASH_ATTN_EXT 4466/4466 and 4858/4858, new cases of 163-177 363/363. KL
+divergence against the CPU, chat format, q8_0 cache, the digits of the
+image without the patch: Qwen3.6 35B 0.005219 (-ub 1), Gemma 4 26B
+0.028398 (-ub 1) and 0.029520 (-ub 2), Qwen4 35B 0.014737 (cache pinned
+at 4600 MiB), Qwen3.5 9B 0.003779 and 0.003792 (-ub 2). Greedy texts
+through Ollama, start-qwen4.sh and llama-server identical to the image
+without the patch (11 of 11 per model and round, 2 rounds). Generation
+through Ollama, headless, mean of 2 rounds (short set / after a 2k prompt
+/ after 8k, tok/s), without -> with: Gemma 4 64k 36.14 -> 36.66 / 41.58
+-> 42.32 / 40.27 -> 40.99; Qwen3.6 35B 40.55 -> 40.57 / 45.55 -> 46.79 /
+44.19 -> 45.33; Qwen4 33.22 -> 33.42 / 35.74 -> 36.11 / 33.41 -> 33.69;
+Qwen3.5 9B (llama-server, short set) 36.11 -> 36.51, with MTP 50.11 ->
+50.62. Prompt reads unchanged. With a runtime that does not scan the
+descriptor (the clr patch before this change), the patch changes nothing
+but the memory type, at no cost.
+
+diff --git a/ggml/src/ggml-cuda/mmvq-gcn4.cuh b/ggml/src/ggml-cuda/mmvq-gcn4.cuh
+index 7e32dd567..8f2b16496 100644
+--- a/ggml/src/ggml-cuda/mmvq-gcn4.cuh
++++ b/ggml/src/ggml-cuda/mmvq-gcn4.cuh
+@@ -84,8 +84,11 @@ static __device__ __forceinline__ __amdgpu_buffer_rsrc_t gcn4_rsrc(const void *
+     const uint64_t u = ((uint64_t) (uint32_t) __builtin_amdgcn_readfirstlane((int) (a >> 32)) << 32) |
+                        (uint32_t) __builtin_amdgcn_readfirstlane((int) a);
+     // num_records = 2^32-1: the offsets stay inside the tensors, as the flat addresses did. Dword 3 carries
+-    // DATA_FORMAT_32 as the compiler's own gfx8 descriptors do; a zero data format is invalid on gfx8.
+-    return __builtin_amdgcn_make_buffer_rsrc((void *) u, (short) 0, -1, 0x00020000);
++    // DATA_FORMAT_32 as the compiler's own gfx8 descriptors do; a zero data format is invalid on gfx8. Bits 29:27
++    // are the MTYPE: 0 (MTYPE_NC_NV) marks the lines non-volatile, so they outlive the dispatch and the runtime
++    // has to invalidate the vector L1 after this kernel; 1 (MTYPE_NC), the type of flat loads, does not. The
++    // runtime proves the MTYPE from this literal, so it has to stay a constant.
++    return __builtin_amdgcn_make_buffer_rsrc((void *) u, (short) 0, -1, 0x08020000);
+ }
+ 
+ static __device__ __forceinline__ int gcn4_ld32(const __amdgpu_buffer_rsrc_t r, const uint32_t off) {

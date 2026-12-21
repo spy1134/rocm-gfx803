@@ -4,8 +4,9 @@
 # gives the reason and the change.
 #
 # The slot from the first patch then goes only where a line that outlives a dispatch can exist:
-# behind kernels whose code has buffer, image or scalar-buffer instructions or calls, on every
-# queue until that slot has retired, and after the runtime made or mapped new memory.
+# behind kernels whose code has buffer, image or scalar-buffer instructions or calls (buffer loads
+# through a descriptor the scan proves to be MTYPE_NC do not count), on every queue until that slot
+# has retired, and after the runtime made or mapped new memory.
 #
 # Uses patch -p1: the tree is a sparse checkout of monorepo subdirectories, where git apply can
 # report success without changing anything.
@@ -28,6 +29,10 @@ patch -p1 -d "$SRC" < "$PATCH"
 
 grep -q 'static bool Gfx8DwordMayKeepCacheLines(uint32_t w) {' "$ROC/rocprogram.cpp" || {
     echo "FATAL: code scan missing from rocprogram.cpp" >&2; exit 1; }
+grep -q 'static int FunctionMayKeepCacheLines(const uint32_t\* w, size_t n' "$ROC/rocprogram.cpp" || {
+    echo "FATAL: MTYPE_NC proof missing from rocprogram.cpp" >&2; exit 1; }
+grep -q 'if (preds\[p\].empty()) { ok = false; break; }' "$ROC/rocprogram.cpp" || {
+    echo "FATAL: the MTYPE_NC proof accepts instructions no path reaches in rocprogram.cpp" >&2; exit 1; }
 grep -q 'kernel->setMayKeepCacheLines(it->second);' "$ROC/rocprogram.cpp" || {
     echo "FATAL: setKernels does not record the scan in rocprogram.cpp" >&2; exit 1; }
 grep -q 'Hsa::queue_load_read_index_scacquire(tc_cover_queue_) > tc_cover_index_;' "$ROC/rocvirtual.cpp" || {
@@ -42,4 +47,4 @@ grep -q 'tc_next_may_keep_ = gpuKernel.MayKeepCacheLines();' "$ROC/rocvirtual.cp
     echo "FATAL: expected the interop and IPC sites with the epoch in rocmemory.cpp" >&2; exit 1; }
 grep -q 'CLR_GFX8_TC_PRODUCERS_ONLY' "$FLAGS" || {
     echo "FATAL: CLR_GFX8_TC_PRODUCERS_ONLY missing from $FLAGS" >&2; exit 1; }
-echo "gfx8 slot-only-where-needed patch applied and verified (scan, retire test, queue leave, epoch sites)"
+echo "gfx8 slot-only-where-needed patch applied and verified (scan, MTYPE_NC proof, retire test, queue leave, epoch sites)"

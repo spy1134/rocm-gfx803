@@ -78,6 +78,7 @@ tables.
 | DV | The fused decode norms (116, 163, 164) for the 2-4 token verify batch (196) | [dv.md](results/dv.md) | Same bits; Gemma 4 with its drafter +2.7-3.5%, verify step 1,318 -> 1,028 kernels; the drafter wins 11 of 12 rule cells and still ships off (64k beside a desktop, after 2k: -2.0%); candidate image, not shipped |
 | SD | Qwen4 sparse attention: gfx803 decode reads only the rows the indexer keeps (199) | [sd.md](results/sd.md) | Correct, full read unchanged bit for bit; Qwen4 128k q4_0 with MTP 20.5 -> 26.0 tok/s at 127k deep, +21% at 98k, +10% at 64k; other models untouched |
 | CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
+| B27 | No slot behind the mat-vec kernels: MTYPE_NC descriptors (168), proved by the runtime's code scan (`patches/clr`) | [b27.md](results/b27.md) | Same bits; generation +0-2.7% (Qwen3.6 35B +2.6% after a prompt, Gemma 4 +1.4-1.8%, Qwen4 and 9B ~1%); in the R7 base and image (r7.md) |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 
 ## Decisions

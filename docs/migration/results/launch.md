@@ -45,8 +45,8 @@ In a kernel-trace profile of the same decode (127 tokens, with an earlier build 
 of them now fall in a bucket with a mean of 3.45 us instead of about 5.7 us. Kernel busy time is unchanged.
 
 "Slot off" for Gemma and the 35B is not the plain `CLR_GFX8_TC_INVALIDATE=0` run: that run decodes garbage from the
-first token. The figure comes from a test build in which patch 156's descriptors set word3 bit 27 (see below),
-which gives coherent text identical to the stock run.
+first token. The figure comes from a test build in which patch 156's descriptors use MTYPE_NC (see below), which
+gives coherent text identical to the stock run.
 
 ## Where the gap comes from
 
@@ -95,21 +95,23 @@ Levers tried and dropped:
 `clr-gfx8-tc-invalidate-10.2.patch` exists because, on gfx803 with MEC firmware 730, the command processor does not
 invalidate the vector L1 and scalar cache at a dispatch boundary. `tools/tc-staleness/loadpaths.hip` and the
 `tcprod` cells show which lines survive: only lines fetched or stored by a MUBUF/MTBUF instruction or a scalar
-buffer load through a descriptor whose word3 bit 27 is clear. Flat loads, flat stores, flat atomics and `s_load`
-leave none, although any later load, a flat one too, can hit a line a buffer instruction left. A kernel with no
-buffer instruction cannot leave a stale line behind.
+buffer load through a descriptor whose MTYPE (word3 bits 29:27) is 0, MTYPE_NC_NV, the non-volatile type that the
+volatile-only invalidate keeps. Flat loads, flat stores, flat atomics, `s_load` and buffer loads through an MTYPE_NC
+descriptor leave none ([b27.md](b27.md)), although any later load, a flat one too, can hit a line an MTYPE_NC_NV
+instruction left. A kernel with no such instruction cannot leave a stale line behind.
 
 In llama.cpp decode, the only kernels with buffer instructions are patch 156's paired-dot mat-vecs.
-`gcn4_rsrc` in `mmvq-gcn4.cuh` builds their descriptors with word3 0x00020000 (bit 27 clear). Disassembly of the
-145 gfx803 code objects in `libggml-hip.so` shows no other buffer instruction. Two test builds confirm it:
+`gcn4_rsrc` in `mmvq-gcn4.cuh` built their descriptors with word3 0x00020000 (MTYPE 0). Disassembly of the 145
+gfx803 code objects in `libggml-hip.so` shows no other buffer instruction. Two test builds confirm it:
 
-- with word3 0x08020000 (bit 27 set) in `gcn4_rsrc` and the fix on, speed and text are those of the stock build
+- with word3 0x08020000 (MTYPE_NC) in `gcn4_rsrc` and the fix on, speed and text are those of the stock build
   (Gemma 37.52, 35B 40.41, 9B 34.57);
 - the same build with `CLR_GFX8_TC_INVALIDATE=0` decodes text identical to the stock run at 40.33 / 45.52 / 36.35
   tok/s (+7.3 / +12.8 / +5.2%).
 
 So patch 156's descriptors are the only source of stale lines in decode for these models, and only the dispatches
-that follow one of its kernels need the slot. That is 21-27% of decode dispatches.
+that follow one of its kernels need the slot. That is 21-27% of decode dispatches. Patch 168 gives them MTYPE_NC
+and the scan below proves it from the descriptor constant, so decode then needs no slot at all ([b27.md](b27.md)).
 
 ## The change
 
@@ -117,10 +119,12 @@ that follow one of its kernels need the slot. That is 21-27% of decode dispatche
 dispatch; the patch header has the full account):
 
 - When a gfx8 code object loads, `Program::setKernels` scans each kernel's code once. A kernel counts as able to
-  keep lines if it has a MUBUF instruction other than `buffer_wbinvl1(_vol)` (which only invalidate, and which LLVM
-  emits for every acquire), an MTBUF or MIMG instruction, a scalar buffer load, a scalar store or `s_dcache_wb`, or
-  a call (the callee's code is not scanned). Every dword is tested, so a data word can only add a false positive.
-  Kernels that were not scanned count as able.
+  keep lines if it has a MUBUF store, atomic or format load, an MTBUF or MIMG instruction, a scalar buffer load, a
+  scalar store or `s_dcache_wb`, or a call (the callee's code is not scanned); `buffer_wbinvl1(_vol)` only
+  invalidate and do not count. A MUBUF load does not count when the scan proves, over the kernel's control-flow
+  graph, that word3 of its descriptor is an MTYPE_NC constant on every path ([b27.md](b27.md)). A kernel the decoder
+  cannot follow falls back to testing every dword, where a data word can only add a false positive. Kernels that
+  were not scanned count as able.
 - A queue that dispatches such a kernel is listed on the device. It leaves the list only once a slot behind the
   kernel has retired, that is once the hardware queue's read index has passed it. While any other queue is listed,
   every kernel dispatch gets a slot. A slot that is only enqueued orders nothing for another queue, so this covers
@@ -144,12 +148,10 @@ as ours.
 
 ## What is left
 
-- Patch 156's kernels still get a slot behind them, because the code scan sees a MUBUF load and cannot see the
-  descriptor's bit 27. With bit 27 set in `gcn4_rsrc` they cannot keep lines either: the bit-27 build gives the
-  same text with the fix off, at 40.33 tok/s for Gemma and 45.52 for the 35B, that is 1.8% and 3.5% above this
-  patch. Taking that needs a contract between llama.cpp and ROCclr: the kernel would have to declare, in a form
-  the scan can read, that every buffer instruction in it goes through a descriptor with bit 27 set, and the scan
-  would have to trust it, since it cannot follow a descriptor through registers. Not built.
+- Patch 156's kernels got a slot behind them, because the scan saw a MUBUF load and could not see the descriptor's
+  MTYPE. With MTYPE_NC in `gcn4_rsrc` they cannot keep lines either: that build gives the same text with the fix
+  off, at 40.33 tok/s for Gemma and 45.52 for the 35B, 1.8% and 3.5% above this patch. [b27.md](b27.md) takes it:
+  patch 168 sets MTYPE_NC, and the scan proves the descriptor constant through the registers to every buffer load.
 - Kernel arguments in VRAM (above).
 - The remaining gap of about 3.2-3.5 us per dispatch is the command processor's own dispatch cost on this
   firmware. Fewer dispatches (fusions such as patches 163-166) are the other way to cut it.
