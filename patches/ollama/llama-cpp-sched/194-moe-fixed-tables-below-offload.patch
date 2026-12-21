@@ -1,0 +1,229 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+140, 159 and 193): a MoE cache that keeps a calibrated expert list serves
+every ubatch below the op-offload threshold through its fixed tables, not
+only ubatches of 1 to 4 tokens: the device computes the cached experts and
+the CPU only the others.
+
+WHY
+---
+With a list and a CPU share of 1 (start-ollama.sh and start-qwen4.sh use
+both) the fit puts every routed expert in system RAM and fills the VRAM
+left with the listed ones, 2-4 GB on an 8 GB card. Patch 159 let the fixed
+tables serve ubatches of up to 4 tokens, the limit of the device kernels
+that skipped an id of -1 (mul_mat_vec_q and mul_mat_vec_q_moe). An ubatch
+of 5 to 31 tokens stays below the op-offload threshold (32), so all of its
+experts ran on the CPU, read from system RAM, cached or not. Such ubatches
+are most short prompts: a chat turn of a few lines, a tool result, the
+first part of any prompt whose last 4 tokens llama-server reads separately.
+The listed experts serve 54-58% of the selections (Gemma 4 26B-A4B,
+Qwen3.6 35B-A3B, Qwen 4 35B-A3B with their calibrated lists), and the CPU
+read them anyway.
+
+Patch 193 makes MMQ and the fp32 tiles skip -1 as well, so the tables can
+serve these ubatches.
+
+WHAT
+----
+- get_cpu_map / get_slot_map return the fixed tables for every ubatch whose
+  CPU part the scheduler keeps on the CPU (no device offloads a MUL_MAT_ID
+  of that many tokens from host weights), when every expert tensor of the
+  layer is a type whose MMQ and fp32-tile paths skip -1; a layer with F16,
+  BF16 or F32 experts keeps the limit of 4 tokens (their MUL_MAT_ID path
+  needs every id valid).
+- LLAMA_MOE_FIXED_MAX_TOKENS=N lowers the limit (4 = the behaviour before
+  this patch), for measurements.
+- LLAMA_MOE_FIXED_MAX_OFFLOAD=N (default 0, off) extends the tables to
+  ubatches of up to N tokens that a device would offload, with the miss
+  branch pinned to the CPU backend.
+
+This replaces 159's constant fixed_max_tokens (4), whose marker moves here.
+
+VERIFIED ON REAL HARDWARE (RX 590, ROCm 10.2 R6 base, the Ollama image of
+patch 192 with this patch's libllama and patch 193's libggml-hip mounted;
+llama-server with Ollama's arguments, list cache, CPU share 1, q8_0 cache;
+headless, load under 4; median of 2 rounds x 2 repeats; prompt time in ms,
+without -> with this patch, for a cold prompt and for new tokens after a
+cached 1,024-token prefix):
+
+  tokens               16          24          31        40-300
+  Qwen3.6 35B cold   323 -> 275  389 -> 309  473 -> 374  unchanged (+-1%)
+              cached 368 -> 316  456 -> 354  517 -> 375  unchanged
+  Gemma 4 26B cold   402 -> 292  467 -> 358  572 -> 451  unchanged
+              cached 480 -> 399  603 -> 479  699 -> 550  unchanged
+  Qwen 4 35B  cold   641 -> 584  491 -> 429  561 -> 485  unchanged
+              cached 450 -> 405  539 -> 455  609 -> 483  unchanged
+
+  8 tokens: unchanged (one ubatch of up to 4 tokens already took the tables
+  through 159, the rest is the 4-token checkpoint ubatch). Qwen3.5 9B
+  (dense): unchanged at every size. Generation unchanged (greedy chat set,
+  tok/s within 0.5% on all three MoE models).
+  Trace of a 31-token prompt, Qwen3.6 35B, cold: device idle (host work,
+  the CPU experts) 393 -> 215 ms, device kernels 213 -> 181 ms.
+  KLD against the CPU reference at -ub 16 (every prompt ubatch takes the
+  tables): Qwen3.6 35B text, 2 x 2048: 0.005011 +- 0.000177, same top
+  96.63%, against 0.005613 +- 0.000218 (96.24%) without; Gemma 4 26B chat
+  text, 6 x 2048: 0.030214 +- 0.004431 (97.04%) against 0.031533 +-
+  0.005220 (97.04%). Greedy texts change where a prompt has an ubatch of
+  5-31 tokens (the cached experts now run on the device, another rounding)
+  and match elsewhere.
+  LLAMA_MOE_FIXED_MAX_OFFLOAD=300 (the CPU computes the misses also where
+  the device would otherwise copy the experts over PCIe) gains at 40-128
+  tokens and loses beyond, with a crossover that depends on the model:
+  Qwen3.6 35B cold 40 tokens 641 -> 437 ms, 96: 939 -> 804, 192: 1162 ->
+  1294, 300: 1354 -> 2240; Gemma 4 40 tokens 723 -> 527, 96: 885 -> 1084,
+  300: 1087 -> 3112; Qwen 4 40 tokens 912 -> 637, 192: 1461 -> 1650. It
+  stays off by default.
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 80153ec97..c0c908a93 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -399,10 +399,18 @@ struct llama_moe_cache::impl {
+     // computes them, so the host never reads the selected experts back before the device can go on
+     bool fixed = false;
+ 
+-    // the device skips an id of -1 only in mul_mat_vec_q and mul_mat_vec_q_moe; on GCN MUL_MAT_ID takes them for up to 4
+-    // tokens with every quantized expert type. A draft model's verify batch (2 tokens for one draft token) needs the
+-    // tables: without them all of its experts run on the CPU, slower than generating without the draft model
+-    static constexpr int64_t fixed_max_tokens = 4;
++    // every ubatch whose CPU part stays on the CPU (get_cpu_map) takes the tables: the cached experts run on the device
++    // instead of reading all of a short prompt's experts from system RAM on the CPU. LLAMA_MOE_FIXED_MAX_TOKENS lowers
++    // the limit, to measure against the host-expert path
++    const int64_t fixed_max_tokens = [] {
++        const char * e = getenv("LLAMA_MOE_FIXED_MAX_TOKENS");
++        return e != nullptr ? (int64_t) atoll(e) : INT64_MAX;
++    }();
++    // the same for ubatches that a device would offload from host weights (the CPU part is then pinned to the CPU)
++    const int64_t fixed_max_tokens_offload = [] {
++        const char * e = getenv("LLAMA_MOE_FIXED_MAX_OFFLOAD");
++        return e != nullptr ? (int64_t) atoll(e) : 0;
++    }();
+ 
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+@@ -943,10 +951,10 @@ struct llama_moe_cache::impl {
+         }
+         const layer & l = layers[il];
+ 
+-        // a fixed cache serves ubatches of up to fixed_max_tokens tokens; batches up to max_batch read the host experts,
+-        // which keeps the cache as loaded
++        // a fixed cache serves the ubatches whose misses the CPU computes (get_cpu_map); larger ones copy the experts
++        // they use, which keeps the cache as loaded
+         if (fixed) {
+-            return n_tokens >= 1 && n_tokens <= fixed_max_tokens && cpu_part ? l.slot_map_fixed : nullptr;
++            return cpu_part ? l.slot_map_fixed : nullptr;
+         }
+ 
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+@@ -957,9 +965,30 @@ struct llama_moe_cache::impl {
+         return cpu_part ? l.slot_map_cpu : l.slot_map;
+     }
+ 
++    // the device skips an expert id of -1 in mul_mat_vec_q and mul_mat_vec_q_moe (up to 4 tokens on GCN) for every
++    // quantized type, and beyond that in the MMQ and fp32-tile paths of these types; other expert types (F16, BF16,
++    // F32) take a MUL_MAT_ID path that needs every id valid
++    static bool skips_ids_any_batch(const layer & l) {
++        for (const ggml_tensor * t : l.experts) {
++            switch (t->type) {
++                case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0:
++                case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K:
++                case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS:
++                case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ4_NL:
++                case GGML_TYPE_MXFP4: case GGML_TYPE_NVFP4:
++                    break;
++                default:
++                    return false;
++            }
++        }
++        return true;
++    }
++
+     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
+     // nullptr if no misses of layer il are computed on the CPU for ubatches of n_tokens tokens
+-    ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens) const {
++    // pin: set when a device would offload the CPU part from the host experts; a fixed cache then keeps it on the CPU
++    ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens, bool & pin) const {
++        pin = false;
+         if (il < 0 || il >= (int32_t) layers.size() || (fixed ? layers[il].cpu_map_fixed : layers[il].cpu_map) == nullptr) {
+             return nullptr;
+         }
+@@ -971,12 +1000,22 @@ struct llama_moe_cache::impl {
+         probe.ne[1] = n_expert_used;
+         probe.ne[2] = n_tokens;
+         probe.ne[3] = 1;
++        bool offload = false;
+         for (const device & d : devices) {
+-            if (ggml_backend_offload_op(d.backend, &probe)) {
+-                return nullptr;
+-            }
++            offload = offload || ggml_backend_offload_op(d.backend, &probe);
+         }
+-        return fixed ? (n_tokens >= 1 && n_tokens <= fixed_max_tokens ? layers[il].cpu_map_fixed : nullptr) : layers[il].cpu_map;
++        if (!fixed) {
++            return offload ? nullptr : layers[il].cpu_map;
++        }
++        // up to fixed_max_tokens the CPU computes the misses, also where the device would offload them: the misses
++        // of a fixed cache are not uploaded, so reading them on the CPU beats copying them over PCIe until the batch
++        // reuses its experts often enough
++        if (n_tokens < 1 || n_tokens > (offload ? fixed_max_tokens_offload : fixed_max_tokens) ||
++            (n_tokens > 4 && !skips_ids_any_batch(layers[il]))) {
++            return nullptr;
++        }
++        pin = offload;
++        return layers[il].cpu_map_fixed;
+     }
+ 
+     ggml_tensor * get_experts(const ggml_tensor * w) const {
+@@ -1180,7 +1219,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+     }
+ 
+-    ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
++    bool cpu_pin = false;
++    ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1], cpu_pin) : nullptr;
+     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
+     if (slot_map == nullptr) {
+         return {};
+@@ -1229,7 +1269,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
+     }
+ 
+-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
++    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids, cpu_ids != nullptr && cpu_pin };
+ }
+ 
+ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+@@ -1241,7 +1281,20 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
+         // the cached experts and the misses computed from the host experts, each reads the others as zero
+         // the cached experts come first in the graph, so that they are computed while the misses are
+         ggml_build_forward_expand(g.gf, experts);
+-        experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
++        ggml_tensor * misses = build(cur, selected_experts, lookup.cpu_ids, false, user_data);
++        if (lookup.cpu_pin) {
++            const int n0 = ggml_graph_n_nodes(g.gf);
++            ggml_build_forward_expand(g.gf, misses);
++            // the whole miss branch: an op left free between two pinned matmuls would bounce to the device and back.
++            // Views stay free, they live where their source does
++            for (int i = n0; i < ggml_graph_n_nodes(g.gf); ++i) {
++                ggml_tensor * node = ggml_graph_node(g.gf, i);
++                if (node->view_src == nullptr) {
++                    ggml_backend_sched_set_tensor_backend(g.sched, node, g.backend_cpu);
++                }
++            }
++        }
++        experts = ggml_add(g.ctx0, experts, misses);
+         g.cb(experts, "ffn_moe_down_merged", lookup.il);
+     }
+ 
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index d03a38e07..4ef7b29f8 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -25,6 +25,7 @@ struct llama_moe_cache_lookup {
+     int32_t       il      = -1;
+     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
+     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
++    bool          cpu_pin = false;   // the scheduler would offload the misses' matmuls from the host experts: keep them on the CPU
+ };
+ 
+ // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]

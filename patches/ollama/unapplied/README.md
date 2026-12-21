@@ -29,3 +29,8 @@ the cases are kept here for the same reason as 163-164's, and its header says ho
 `181-182-test-cases.patch` adds the test-backend-ops cases for patches 181 and 182 (the per-type token threshold
 of the grouped fp32 MoE GEMM, and dense products on the same tiles). The kernels are in `../llama-cpp/`; the cases
 are kept here for the same reason as 163-164's, and its header says how to fold them in.
+
+`193-194-test-cases.patch` adds the test-backend-ops cases for patches 193 and 194 (quantized MUL_MAT_ID with
+skipped slots, id -1, at 5 to 100 tokens on the MMQ and fp32-tile paths). The kernels are in `../llama-cpp/`;
+the cases are kept here for the same reason as 163-164's. They run only with `GGML_TBO_SKIPIDS=1`, and only
+on a build with 193: without it the skipped slots make the matmul read rows chosen by stale memory.
