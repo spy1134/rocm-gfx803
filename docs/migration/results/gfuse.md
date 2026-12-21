@@ -113,8 +113,8 @@ because part of the GPU's time lies in the windows where it waits for the CPU's 
   which test-backend-ops graphs do not exercise): MUL_MAT 2845/2845, MUL_MAT_ID 1099/1099, FLASH_ATTN_EXT 4466/4466,
   RMS_NORM 121/121, RMS_NORM_MUL_ADD 152/152, MOE_REDUCE 6/6; new cases for 163 (MOE_TAIL_POST_NORMS:
   2816 and 2048 columns, with and without the split add, one and three tokens) 6/6 and 164 (ATTN_OUT_NORMS: zero,
-  one and two extra rows, 2816 and 1024 columns) 7/7. The new cases are in
-  `patches/ollama/unapplied/163-164-test-cases.patch` (the image was built without them).
+  one and two extra rows, 2816 and 1024 columns) 7/7. These cases now ship in patch 196, which extends them to
+  one to five tokens ([dv.md](dv.md)).
 - KL divergence against CPU logits on the M2 gate's streams, image perf-ollama:gemma, the same digits as the M2
   image ([m2.md](m2.md)) in every field (perplexity, mean and maximum KLD, same-top share):
 

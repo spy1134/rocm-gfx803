@@ -676,6 +676,7 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 189 | opt-in `--moe-norm-cal`: with fewer experts per token than trained, the selected routing weights are divided by the trained top-k's sum (upstream draft #34752) | renormalizing over the surviving experts inflates the MoE output; Qwen3.6 35B at 5 of 8 experts KLD 0.114 -> 0.062; off by default, graph unchanged when off ([`ex2.md`](migration/results/ex2.md)) |
 | 191 | projection adapters: `adapter.type = "projection"` holds one basis per layer output, and the graph applies `y - s B (B^T y)` to the token mixer's and the FFN's output (qwen4exp); loaded and switched per request like a LoRA, made by `tools/projection_adapter.py` | a directional-ablation edit as a LoRA costs Qwen4-35B-A3B 26-35% of its generation speed and turns off the expert list; as a projection 1.7-2.7%, same KL divergence ([`proj.md`](migration/results/proj.md)) |
 | 193 | MUL_MAT_ID on MMQ and the fp32 tiles skips an expert id of -1 and zeroes that slot's row | correctness: the id helper counted -1 slots but stored them nowhere, so the matmul read rows chosen by unwritten memory (generic; the HIP part of 194, [`sp.md`](migration/results/sp.md)) |
+| 196 | the fused decode norms of 116, 163 and 164 also for 2-4 tokens, one block per row (`GGML_CUDA_FUSED_NORMS_ROWS=1` off) | a speculative verify batch ran every layer's tail unfused: Gemma 4's verify step 1,318 -> 1,028 kernels, drafter-on generation +2.7-3.5%, same bits ([`dv.md`](migration/results/dv.md)) |
 
 Patches 160-162 together: Qwen4-35B-A3B generation +18.6% under the plain fit, +22.7% with `start-qwen4.sh`'s
 settings ([`p2.md`](migration/results/p2.md)).
@@ -708,9 +709,9 @@ programs open.
   that and for the desktop to grow a little. `start-qwen4.sh` keeps 1024.
 - **The Gemma 4 drafter.** `draft-fit-pad` gives the drafter a one-token batch and adds about 457 MiB to the target
   (its 434 MiB measured need with patch 167, plus a margin). The Gemma 4 Modelfiles ship with `draft_num_predict 0`
-  (drafter off): it makes short answers 4-5% faster, but loses 5% after a 2k prompt headless and 8% beside a 950 MiB
-  desktop, because the two-token verify batch does not take the one-token fused kernels of patches 163 and 164
-  ([`dft2.md`](migration/results/dft2.md)).
+  (drafter off). With patch 196 it makes short answers 7-11% faster and wins after long prompts too, except at 64k
+  beside a 950 MiB desktop, where it loses 2% after a 2k prompt: its fit pad takes VRAM from the expert list
+  ([`dv.md`](migration/results/dv.md), [`dft2.md`](migration/results/dft2.md)).
 - **Desktop VRAM.** A desktop on the card holds from a few hundred MiB to about 1 GB, depending on the compositor, the
   monitors and what is on screen. The fit counts it at the server's start, not later: a video or game opened after the
   model loaded comes out of the margin.

@@ -133,6 +133,7 @@ RUN mkdir -p /opt/llama/bin \
     && grep -q GGML_CUDA_GCN4_BF16_MMVF /opt/llama/bin/libggml-hip.so \
     && grep -q GGML_CUDA_GCN4_HC_FUSION /opt/llama/bin/libggml-hip.so \
     && grep -q GGML_CUDA_GCN4_FA_DECODE_Q4 /opt/llama/bin/libggml-hip.so \
+    && grep -q GGML_CUDA_FUSED_NORMS_ROWS /opt/llama/bin/libggml-hip.so \
     || { echo "the tools in /opt/llama/bin lack the gfx803 patches" >&2; exit 1; }
 
 # Patches to Ollama's own Go code. Applied after the llama-server builds so a
