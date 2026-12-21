@@ -74,6 +74,7 @@ tables.
 | EX2 | Upstream ports: CPU MoE dynamic chunks (187), staged HIP uploads (dropped), reduced top-k routing calibration (189) | [ex2.md](results/ex2.md) | Same bits; Gemma 4 +1.6% generation; 189 opt-in, Qwen3.6 35B at 5 experts KLD 0.114 -> 0.062; staged uploads gave nothing here; shipped in perf4 |
 | KV4 | Qwen4 with a q4_0 KV cache; gfx803 decode attention reads q4_0 and the query as float4 (190) | [kv4.md](results/kv4.md) | Correct, q8_0 bits unchanged; Qwen4 128k q4_0 with MTP 20.4 tok/s at 127k deep (12.0 without 190); Gemma 4 level at every depth; ready to ship |
 | PROJ | OpenUncensored's Qwen4 edit as a projection of layer outputs instead of a LoRA (191) | [proj.md](results/proj.md) | KLD 0.0499 = LoRA's 0.0500; generation -1.7 to -2.7% (LoRA -26 to -35%); expert list stays on; per-request scale; scale 0 = stock bits |
+| SD | Qwen4 sparse attention: gfx803 decode reads only the rows the indexer keeps (199) | [sd.md](results/sd.md) | Correct, full read unchanged bit for bit; Qwen4 128k q4_0 with MTP 20.5 -> 26.0 tok/s at 127k deep, +21% at 98k, +10% at 64k; other models untouched |
 | CV | Intermittent wrong input gradient, conv_check16 r2 fp32 2560 -> 1280 | [convbug.md](results/convbug.md) | Open: first call after MIOpen Find; the shim GEMM's first FMA group after an LDS wait; no fix yet |
 | A9 | MIGraphX and ONNX Runtime | | Not done (optional) |
 

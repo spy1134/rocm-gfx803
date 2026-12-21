@@ -1,0 +1,43 @@
+test-backend-ops cases for patch 199
+
+FLASH_ATTN_EXT gains decode cases through a sparse mask with a quantized
+cache, in Qwen4 35B-A3B's shape (head 256, 16 query heads on 2 K/V heads,
+n_kv_max 2051 = 512 pools of 4 plus a 3-cell tail): q8_0, q4_0 and both
+mixes, 8k and 32k cache rows, one token and two (an MTP verify pass, whose
+two mask rows see different cells), plus logit softcap, two sequences, and
+a budget of 1 row. Upstream's own sparse cases do not cover this shape (8
+query heads per K/V head, two tokens, mixed cache types).
+
+Apply on top of 199 in a development tree; on the RX 590 they pass with
+the rest of the upstream set: 4506 of 4506 cases with the 199 library and
+with the shipped one. The measured image was built without them. To ship
+them, move this diff into 199 and give its marker lines the hip tree in
+markers.tsv: Dockerfile-Ollama applies llama-cpp/ only before the HIP
+build, so a cpu-tree marker for these cases fails.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 520f314..24c42fd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15449,6 +15449,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // quantized cache, deep enough to take the sparse path
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
++    // decode through a sparse mask with a quantized cache (Qwen4 35B-A3B: 16 query heads on 2 K/V heads, budget
++    // 2051 = 512 pools of 4 + a 3-cell tail): 1 token, and 2 for an MTP verify pass, whose rows see different cells
++    for (auto [type_K, type_V] : std::vector<std::pair<ggml_type, ggml_type>>{
++            {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}}) {
++        for (int64_t kv : {8192, 32768}) {
++            for (int64_t nb : {1, 2}) {
++                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 1, 2, 3}, true, false, 2051));
++            }
++        }
++        for (int64_t nb : {1, 2}) {
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8192, nb, true, true,  0, 0, GGML_PREC_F32, type_K, type_V, {0, 1, 2, 3}, true, false, 2051));
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 1, 2, 3}, true, false, 2051));
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 1, 2, 3}, true, false, 1));
++        }
++    }
+     // single head with quantized K (MMQ on Vulkan)
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, {0, 1, 2, 3}, true, false, 512));

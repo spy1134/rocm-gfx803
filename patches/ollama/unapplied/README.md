@@ -29,3 +29,7 @@ the cases are kept here for the same reason as 163-164's, and its header says ho
 `181-182-test-cases.patch` adds the test-backend-ops cases for patches 181 and 182 (the per-type token threshold
 of the grouped fp32 MoE GEMM, and dense products on the same tiles). The kernels are in `../llama-cpp/`; the cases
 are kept here for the same reason as 163-164's, and its header says how to fold them in.
+
+`199-test-cases.patch` adds the test-backend-ops cases for patch 199 (decode attention through a sparse mask with a
+quantized cache, in Qwen4 35B-A3B's shape). The kernel is in `../llama-cpp/`; the cases are kept here for the same
+reason as 163-164's, and its header says how to fold them in.

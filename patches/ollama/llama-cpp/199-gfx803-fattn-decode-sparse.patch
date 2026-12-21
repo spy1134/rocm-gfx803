@@ -47,7 +47,31 @@ Resources in the built library: the sparse instances use the VGPRs of the
 dense ones (head size 256: 81-111 for 2-4 query heads per block, 228-251
 for 8), no scratch; the list kernels 7-24 VGPRs.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE
+VERIFIED on an RX 590 (gfx803, ROCm 10.2 stack, library built on the
+image with patches up to 192):
+- test-backend-ops FLASH_ATTN_EXT against the CPU: 180 sparse decode cases
+  (head 256, 2 K/V heads x 8 query heads, budget 2051; q8_0, q4_0 and both
+  mixes; 8k-32k rows; 1 and 2 tokens; softcap, 2 sequences, budget 1) pass
+  by default, with GGML_CUDA_GCN4_FA_SPARSE=1, with pools of 4 cells as the
+  indexer picks them, with =0 and with 3 fully masked rows; all cases
+  4466/4466, gfx803 decode cases 4858/4858, q4_0 set 5609/5609, upstream's
+  set plus 40 sparse quantized cases 4506/4506, the same as without this
+  patch.
+- Qwen4 35B-A3B, llama-perplexity over one 16k chunk (8k-16k deep scored),
+  q4_0 cache: the full read gives the digits of the library without this
+  patch (KLD 0.000000); the listed read against the full read 0.016962 at
+  -ub 1, the size of the full read's own change from -ub 1 to -ub 2
+  (0.020055): at that depth any change of rounding moves the indexer's
+  choice for some tokens. q8_0 cache 0.009517.
+- Gemma 4 26B and Qwen3.6 35B (no sparse mask): answers byte-identical.
+- Per attention call, head 256, 2 K/V heads x 8 query heads, 131072 rows:
+  q4_0 one token 984 -> 88 us, two tokens 2255 -> 141 us; q8_0 988 -> 72
+  and 1882 -> 134 us. Calls without a sparse mask take the same time.
+- Qwen4 35B-A3B, 128k q4_0 cache, -ub 1024, MTP head, two rounds:
+  generation 30.8 -> 30.7 tok/s empty, 28.3 -> 29.9 at 8k deep, 23.8 ->
+  26.2 at 64k, 22.4 -> 27.0 at 98k, 20.5 -> 26.0 at 127k; prompt reads and
+  peak VRAM unchanged; a code planted at the start was found at every
+  depth.
 
 diff --git a/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh b/ggml/src/ggml-cuda/fattn-gcn4-decode.cuh
 index 6b4441398..5d32dd2e3 100644
