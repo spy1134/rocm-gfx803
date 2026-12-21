@@ -22,7 +22,7 @@ of the MoE tail (163) and the six to ten of the attention-out norms (164)
 in all 30 layers, about 300 extra dispatches per verify step that the
 one-token decode does not pay. That is part of why the Gemma drafter won
 on short replies but lost after long prompts: the verify step cost about
-1.4x a plain token (docs/migration/results/dft2.md, mtpv).
+1.4x a plain token (docs/migration/results/dft2.md, dv.md).
 
 The kernels already worked row by row (one block, one row, float4 per
 thread); nothing in them depends on the row count except the launch and

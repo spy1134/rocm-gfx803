@@ -242,7 +242,7 @@ configurations.
 | LLM-17 | Decode batches of 2-4 tokens without an integer dot (MTP verify) | a verify pass cost 1.36-1.50x a token; patches 156-158 took the 9B's MTP from 34.1 to 45.9 tok/s; 176-177 (adds and 122's group at 2-4 columns, paired dots in the small-batch MoE kernel, shipped) another +2.5% through Ollama, same bits ([`mtok.md`](migration/results/mtok.md)) | Open: the DeltaNet replay graph, 163/164 and the MoE tail at two tokens |
 | LLM-18 | Patch 116 on llama.cpp b12973 | fires on 39 of 40 Qwen3.6 35B layers in the shipped list configuration; with experts in system RAM 31.7 of 40, 38.7 with patch 165 | Done; the last layer stays open |
 | LLM-19 | Gemma 4's dispatch count | patches 163-166: 1,308 -> 958 dispatches per token, generation +7-9% at every depth, same bits ([`gfuse.md`](migration/results/gfuse.md)) | Shipped; open: Hadamard and cache-write fusion |
-| LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held; with 176-177 (two rounds, headless): +6.4% short, -4.5% after 2k, -0.7% after 8k | Shipped off; open: 163/164's fused kernels for the 2-4-token verify batch |
+| LLM-20 | Gemma 4's MTP drafter | drafter VRAM 939 -> 434 MiB (patch 167, one-token draft batch); with 163-166 shipped, 64k: +5.4% short, -4.9% after 2k headless, -8.1% after 2k with 950 MiB held; with 176-177 (two rounds, headless): +6.4% short, -4.5% after 2k, -0.7% after 8k; with 196 (the fused norms at 2-4 tokens): wins 11 of 12 rule cells (+1.0 to +10.9%), -2.0% at 64k after 2k with 950 MiB held | Shipped off; open: the fit pad's cost to the 64k expert list beside a desktop |
 | LLM-21 | Qwen3.5 9B's MTP head through Ollama | +37% short, +25-44% after long prompts, prompt reads -7%; with patch 186 it fits beside a desktop (565 MiB free with 950 MiB held) | Measured; shipped off, a user setting |
 | LLM-22 | Chat-length prompts (2-100 tokens) on MoE models | 41-token Qwen3.6 35B prompt: 366 of ~816 ms are expert uploads; offload threshold 32 kept by measurement | Open: card experts plus CPU misses for small batches (est. -25-30% at 16-48 tokens) |
 | LLM-23 | Residual queue evictions | 9 of 132 benchmark requests with >= 0.5 s on 10.2; 6.4.4 stalls too | Open in ROCR/KFD; host sysctls mitigate (not shipped) |
@@ -614,6 +614,24 @@ path without the drafter gained 6-14% and the path with it did not. The
 drafter ships off (`draft_num_predict 0` in both Gemma Modelfiles). Open:
 extend 163's and 164's fused kernels to 2-4-token batches (the verify ubatch),
 then measure the drafter again at every depth, headless and with a desktop.
+
+Patch 196 ([`dv.md`](migration/results/dv.md)) does that: 116, 163 and 164
+take 1-4 rows, one block per row, same bits. A Gemma verify step launches
+1,028 kernels instead of 1,318 (a plain token 967), and generation with the
+drafter on is 2.7-3.5% faster. Rule cells, drafter off / on (short / after 2k
+/ after 8k), 2-4 clean rounds each:
+
+| | short | after 2k | after 8k |
+| --- | --- | --- | --- |
+| headless 64k | 36.58 / 40.45 (+10.6%) | 41.95 / 44.03 (+4.9%) | 40.69 / 43.64 (+7.3%) |
+| headless 32k | 38.45 / 42.62 (+10.9%) | 43.61 / 44.50 (+2.0%) | 42.13 / 46.60 (+10.6%) |
+| 950 MiB held, 64k | 34.46 / 37.05 (+7.5%) | 39.30 / 38.50 (-2.0%) | 38.11 / 39.67 (+4.1%) |
+| 950 MiB held, 32k | 35.70 / 39.49 (+10.6%) | 41.73 / 42.15 (+1.0%) | 40.42 / 42.98 (+6.3%) |
+
+One cell still loses, so the drafter stays off. What is left of a verify
+step's extra time is the CPU's: the union of two tokens' experts in the layers
+whose experts sit in RAM, and beside a desktop the drafter's fit pad (about
+457 MiB) comes out of the 64k tag's expert list.
 
 ### LLM-21: Qwen3.5 9B's MTP head through Ollama
 

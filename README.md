@@ -127,9 +127,9 @@ into 8 GB and troubleshooting.
 - **A desktop on the same card** slows the MoE models a little (Gemma 4 36.1 -> 33.9 tok/s with 950 MiB held), and
   very long single GPU jobs can starve the compositor; run long benchmarks or stress tests with no desktop session on
   the card.
-- **Gemma 4's drafter ships off.** It makes short answers 4-5% faster, but costs 5% after a 2,000-token prompt
-  headless and 8% with a desktop running: Gemma's fused one-token decode kernels (patches 163, 164) do not cover
-  the drafter's two-token verify batch ([`dft2.md`](docs/migration/results/dft2.md)).
+- **Gemma 4's drafter ships off.** It makes short answers 7-11% faster and wins after long prompts headless, but at
+  64k beside a desktop it still loses 2% after a 2,000-token prompt: its VRAM pad comes out of the expert list
+  ([`dv.md`](docs/migration/results/dv.md)). Turn it on per request with `draft_num_predict 1`.
 - **Qwen3.5 9B's MTP head ships off, and is yours to turn on.** It fits beside a desktop (565 MiB free at peak with
   950 MiB held) and generates 37% faster on short answers and 25-44% faster after long prompts, but reads prompts 7%
   slower. Send `draft_num_predict 1` with a request, or set it in a copy of the Modelfile
