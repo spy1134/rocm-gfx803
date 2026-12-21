@@ -69,6 +69,8 @@ RUN cmake -S llama/server --preset cpu \
     && { grep -q moe-cache-list dist/lib/ollama/libllama-common.so.1.* \
          && grep -q slot_map_fixed dist/lib/ollama/libllama.so.1.* \
          || { echo "the installed libraries lack 140-moe-hot-experts.patch" >&2; exit 1; }; } \
+    && { grep -q LLAMA_MOE_FIXED_MAX_TOKENS dist/lib/ollama/libllama.so.1.* \
+         || { echo "the installed libllama.so lacks 194-moe-fixed-tables-below-offload.patch" >&2; exit 1; }; } \
     && { grep -q LLAMA_MTP_DRAFT_VOCAB dist/lib/ollama/libllama.so.1.* \
          || { echo "the installed libllama.so lacks 158-mtp-draft-vocab-prefix.patch" >&2; exit 1; }; } \
     && { grep -q moe-norm-cal dist/lib/ollama/libllama-common.so.1.* \

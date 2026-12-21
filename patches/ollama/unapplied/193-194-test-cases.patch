@@ -1,0 +1,74 @@
+test-backend-ops cases for patches 193 and 194
+
+MUL_MAT_ID gains quantized experts with skipped slots (id -1) at the batch
+sizes of a short prompt's ubatches: Q4_K, Q5_K, Q6_K, Q8_0, Q5_0 and Q4_0
+experts, 16 and 300 of them, 8 used, 5 to 100 tokens, with the expert
+shapes of Qwen3.6 / Qwen 4 35B-A3B (k 2048 and 512) and, for the non-K
+types, Gemma 4 26B-A4B (k 2816 and 704); 16 experts reach the fp32 tiles,
+300 stand for a cache's banks. Three all-valid controls at 9, 31 and 64
+tokens run the same shapes without skipped slots.
+
+The cases only exist with GGML_TBO_SKIPIDS=1, which also lets
+backend_lacks_skipped_ids pass quantized MUL_MAT_ID nodes to the ROCm
+backend instead of reporting them unsupported. Without patch 193 a ROCm
+build must not run them: the unpatched helper leaves compact positions
+unwritten and the matmul reads rows chosen by stale memory, which can fault
+the card. With 193 on the RX 590: 1612 of 1612 cases pass, run headless
+as `GGML_TBO_SKIPIDS=1 test-backend-ops -b ROCm0 -o MUL_MAT_ID`.
+
+Apply on top of 193 in a development tree. The measured image was built
+without them. To ship them, move this diff into 193; its markers are
+hip-tree markers already.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1227,6 +1227,8 @@
+ 
+ // TODO: [TAG_MUL_MAT_ID_SKIP] see https://github.com/ggml-org/llama.cpp/pull/26631
+ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
++    // GGML_TBO_SKIPIDS: quantized MUL_MAT_ID (the expert matmuls of a MoE cache) is expected to skip -1 ids
++    const bool skipids = getenv("GGML_TBO_SKIPIDS") != nullptr;
+     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+     if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0) {
+         return false;
+@@ -1236,6 +1238,9 @@
+         if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
+             continue;
+         }
++        if (skipids && node->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(node->src[0]->type)) {
++            continue;
++        }
+         const ggml_tensor * ids = node->src[2];
+         std::vector<int32_t> row(ids->ne[0]);
+         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+@@ -13892,6 +13897,29 @@
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
+     }
+ 
++    // skipped slots (id -1) at the batch sizes of a short prompt's ubatches, expert shapes of Qwen3.6/Qwen 4 35B-A3B
++    // (k 2048 / 512) and Gemma 4 26B-A4B (k 2816 / 704); 16 experts reach the fp32 tiles, 300 stand for a cache's banks
++    if (getenv("GGML_TBO_SKIPIDS") != nullptr) {
++        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
++            for (int n_mats : {16, 300}) {
++                for (int64_t n : {5, 8, 9, 16, 17, 24, 31, 32, 48, 64, 100}) {
++                    for (bool b : {true, false}) {
++                        const bool kq = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
++                        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, n_mats, 8, b, 256, n, b ? 2048 : 512, 0, false, true));
++                        if (!kq) {
++                            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, n_mats, 8, b, 256, n, b ? 2816 : 704, 0, false, true));
++                        }
++                    }
++                }
++            }
++        }
++        // the same with every id valid, to compare the paths with and without skipped slots
++        for (int64_t n : {9, 31, 64}) {
++            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 300, 8, true, 256, n, 2048));
++            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 300, 8, false, 256, n, 704));
++        }
++    }
++
+ #if 0
+     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
+     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.

@@ -551,8 +551,8 @@ serve 20% of a chat's selections, and the same memory as a list of hot experts a
 
 Patch 140 makes llama.cpp's MoE cache keep a calibrated list (`--moe-cache-list` or `LLAMA_ARG_MOE_CACHE_LIST`, with
 `--moe-cache-cpu-share 1`): the listed experts fill the cache at load and stay, the card computes them, and the CPU
-computes the rest. Patch 141 lets the card skip the experts it does not hold, and patch 159 serves 2-4 token batches
-(speculative-decoding verify steps) the same way. The cache alone took Gemma 4 26B-A4B from 20.7 to 25.1 tok/s and
+computes the rest. Patches 141 and 193 let the card skip the experts it does not hold, and patches 159 and 194 serve
+every batch below the 32-token offload threshold the same way (speculative-decoding verify steps, short prompts). The cache alone took Gemma 4 26B-A4B from 20.7 to 25.1 tok/s and
 Qwen3.6 35B-A3B from 24.6 to 27.1 ([`b3.md`](migration/results/b3.md)); the scheduler patches raise both further
 ([speed](#speed-of-the-shipped-image)).
 
@@ -620,6 +620,7 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 159 | the list cache serves 2-4 token batches through its fixed tables | a speculative verify step read every expert from system RAM ([`m2.md`](migration/results/m2.md)) |
 | 161 | Qwen4-35B-A3B's shared expert runs on the card while the CPU computes the routed experts | as 112, for layers without a cache lookup ([`p2.md`](migration/results/p2.md)) |
 | 175 | the repetition-penalty sampler visits only the tokens it has seen while the candidate list is still the whole vocabulary | it looked up all 248,320 entries of a Qwen vocabulary in a hash map, 1.6 ms per token; Qwen generation through Ollama with presence penalty +5-8% ([`host.md`](migration/results/host.md)) |
+| 194 | the list cache serves every batch below the offload threshold (5-31 tokens) through its fixed tables, for layers with quantized experts; replaces 159's 4-token limit (`LLAMA_MOE_FIXED_MAX_TOKENS` lowers it) | a short prompt read every expert from system RAM on the CPU although half of them sit in VRAM; 16-31 token prompts 10-27% faster on Qwen3.6 35B, Gemma 4 and Qwen4-35B, longer prompts and generation level ([`sp.md`](migration/results/sp.md)) |
 
 **HIP kernels** ([`llama-cpp/`](../patches/ollama/llama-cpp/)):
 
@@ -674,6 +675,7 @@ model's experts sit in system RAM, where every layer of a token hands work from 
 | 187 | the CPU's MUL_MAT_ID shares one-token expert products among its threads in 16 x 16 chunks taken from a counter (upstream #34600) | each expert was split statically, so one slowed thread held up the others at every layer; same bits, Gemma 4 generation +1.6%, Qwen3.6 35B +0.8% ([`ex2.md`](migration/results/ex2.md)) |
 | 189 | opt-in `--moe-norm-cal`: with fewer experts per token than trained, the selected routing weights are divided by the trained top-k's sum (upstream draft #34752) | renormalizing over the surviving experts inflates the MoE output; Qwen3.6 35B at 5 of 8 experts KLD 0.114 -> 0.062; off by default, graph unchanged when off ([`ex2.md`](migration/results/ex2.md)) |
 | 191 | projection adapters: `adapter.type = "projection"` holds one basis per layer output, and the graph applies `y - s B (B^T y)` to the token mixer's and the FFN's output (qwen4exp); loaded and switched per request like a LoRA, made by `tools/projection_adapter.py` | a directional-ablation edit as a LoRA costs Qwen4-35B-A3B 26-35% of its generation speed and turns off the expert list; as a projection 1.7-2.7%, same KL divergence ([`proj.md`](migration/results/proj.md)) |
+| 193 | MUL_MAT_ID on MMQ and the fp32 tiles skips an expert id of -1 and zeroes that slot's row | correctness: the id helper counted -1 slots but stored them nowhere, so the matmul read rows chosen by unwritten memory (generic; the HIP part of 194, [`sp.md`](migration/results/sp.md)) |
 
 Patches 160-162 together: Qwen4-35B-A3B generation +18.6% under the plain fit, +22.7% with `start-qwen4.sh`'s
 settings ([`p2.md`](migration/results/p2.md)).

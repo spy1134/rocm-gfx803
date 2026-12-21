@@ -1,0 +1,230 @@
+llama.cpp (as fetched by Ollama v0.40.21, llama.cpp b12973, applied after
+141): MUL_MAT_ID on the MMQ and fp32-tile paths skips expert ids of -1, as
+ggml.h defines for every backend: the slot computes nothing and its output
+row is zero.
+
+WHY
+---
+A MoE cache with a calibrated expert list (patch 140) runs the cached
+experts on the device and the others on the CPU. The device half gets the
+selected experts' cache slots, with -1 for every expert it does not hold,
+and the CPU half the other way round; the two outputs are added. Patch 141
+taught mul_mat_vec_q and mul_mat_vec_q_moe to skip -1, which covers up to 4
+tokens on GCN, so patch 159 used the tables only for ubatches of 1-4
+tokens. Every ubatch of 5-31 tokens (the new tokens of a chat turn, most
+short prompts, the first part of a prompt whose last 4 tokens llama-server
+reads as their own ubatch) read all of its experts from system RAM on the
+CPU, although half or more of them sit in VRAM.
+
+From 5 tokens on, MUL_MAT_ID takes MMQ or, for Q4_K, Q5_0, Q6_K and Q8_0
+from 8-16 columns per expert on, the fp32 tiles of patch 118. Both build
+their per-expert column lists with mm_ids_helper, which ignored -1 in a way
+that breaks the lists: it counted the skipped slots among the columns of
+earlier experts (nex_prev) but no block stored them, so the first n_skipped
+compact positions of ids_src1 / ids_dst were never written and the seam
+tile specs between experts were built from those unwritten positions. The
+matmul then reads and writes rows chosen by stale memory. (Read from the
+source; the unpatched kernels were not run with -1 ids at these batch
+sizes, because a stray read can fault the card.) The dst rows of skipped
+slots were left as they were, too, while the CPU backend and mmvq write
+zeros there.
+
+WHAT
+----
+- mm_ids_helper: every negative id loads as -1; block 0 collects the -1
+  slots (they sort before expert 0), so every compact position has a valid
+  source and destination; the tile specs inside block 0's range are empty,
+  which the MMQ and fp32-tile kernels already skip (col_low == col_high,
+  nj <= 0). One more block per launch.
+- mm_ids_zero_skipped: one block per (token, slot), zeroes the dst row of a
+  slot with a negative id; launched after the MMQ ids branch and after the
+  fp32 tiles. A batch without -1 ids pays one small launch.
+
+VERIFIED ON REAL HARDWARE (RX 590, ROCm 10.2 R6 base, this patch's
+libggml-hip.so mounted into the Ollama image of patch 192; headless):
+  test-backend-ops MUL_MAT_ID 1099/1099, MUL_MAT 2845/2845.
+  With the cases of unapplied/193-194-test-cases.patch and
+  GGML_TBO_SKIPIDS=1 (quantized MUL_MAT_ID with -1 ids compared against
+  the CPU backend, which skips them): 1612/1612 for Q4_K, Q5_K, Q6_K,
+  Q8_0, Q5_0 and Q4_0 experts, 16 and 300 experts, 8 used, 5 to 100
+  tokens (MMQ and fp32 tiles both), and the all-valid controls. No GPU
+  message in the kernel log.
+  A batch without -1 ids takes the same tiles as before plus one empty
+  block and the zeroing launch: prompt reads of 40 to 300 tokens, whose
+  ubatches take MMQ and the fp32 tiles with every id valid, unchanged
+  within 1% on Qwen3.6 35B-A3B, Gemma 4 26B-A4B and Qwen 4 35B-A3B (patch
+  194's measurements).
+
+diff --git a/ggml/src/ggml-cuda/mmid-f32.cuh b/ggml/src/ggml-cuda/mmid-f32.cuh
+index bc93d9a5e..50a4a09e3 100644
+--- a/ggml/src/ggml-cuda/mmid-f32.cuh
++++ b/ggml/src/ggml-cuda/mmid-f32.cuh
+@@ -474,5 +474,6 @@ static bool ggml_cuda_mmid_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
+         default:             launch(mmid_f32_gemm<GGML_TYPE_Q8_0>); break;
+     }
+     CUDA_CHECK(cudaGetLastError());
++    ggml_cuda_mm_ids_zero_skipped(ids, dst, stream);
+     return true;
+ }
+diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
+index fe9458763..f12e7584c 100644
+--- a/ggml/src/ggml-cuda/mmid.cu
++++ b/ggml/src/ggml-cuda/mmid.cu
+@@ -68,6 +68,12 @@ static __device__ __forceinline__ void dump_store(
+ 
+ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
+ 
++// a negative id skips its slot (ggml.h); every negative value is one key, -1, which block 0 of mm_ids_helper collects
++static __device__ __forceinline__ int mm_ids_load(const int32_t * __restrict__ ids, const int i) {
++    const int id = ids[i];
++    return id < 0 ? -1 : id;
++}
++
+ // Helper function for mul_mat_id, converts ids to a more convenient format.
+ // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
+ // ids_dst describes the same mapping but for the dst tensor.
+@@ -84,7 +90,9 @@ static __global__ void mm_ids_helper(
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
+ 
+-    const int expert = blockIdx.x; // The expert this CUDA block handles.
++    // The expert this CUDA block handles. Block 0 takes the skipped slots (id -1): they sort before expert 0, so the
++    // compact maps stay complete and every compact row has a valid source, but no tile computes them.
++    const int expert = int(blockIdx.x) - 1;
+ 
+     extern __shared__ char data_mm_ids_helper[];
+     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
+@@ -104,7 +112,7 @@ static __global__ void mm_ids_helper(
+         for (; it < n_tokens && it_compact + max(warp_size, n_expert_used) <= ne_store; ++it) {
+             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                 const int iex = iex0 + threadIdx.x;
+-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
++                const int expert_found = iex < n_expert_used ? mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = true;
+                 constexpr bool write_to_store     = true;
+@@ -116,7 +124,7 @@ static __global__ void mm_ids_helper(
+         for (; it < n_tokens; ++it) {
+             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                 const int iex = iex0 + threadIdx.x;
+-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
++                const int expert_found = iex < n_expert_used ? mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = true;
+                 constexpr bool write_to_store     = false;
+@@ -133,7 +141,7 @@ static __global__ void mm_ids_helper(
+         for (int it = it_dumped; it < n_tokens; ++it) {
+             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                 const int iex = iex0 + threadIdx.x;
+-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
++                const int expert_found = iex < n_expert_used ? mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = false;
+                 constexpr bool write_to_store     = true;
+@@ -163,7 +171,7 @@ static __global__ void mm_ids_helper(
+             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
+                 const int it = it0 + it1 + threadIdx.x / neu_padded;
+                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+-                    ids[it*si1 + iex] : INT_MAX;
++                    mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = true;
+                 constexpr bool write_to_store     = true;
+@@ -177,7 +185,7 @@ static __global__ void mm_ids_helper(
+             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
+                 const int it = it0 + it1 + threadIdx.x / neu_padded;
+                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+-                    ids[it*si1 + iex] : INT_MAX;
++                    mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = true;
+                 constexpr bool write_to_store     = false;
+@@ -196,7 +204,7 @@ static __global__ void mm_ids_helper(
+             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
+                 const int it = it0 + it1 + threadIdx.x / neu_padded;
+                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+-                    ids[it*si1 + iex] : INT_MAX;
++                    mm_ids_load(ids, it*si1 + iex) : INT_MAX;
+ 
+                 constexpr bool increment_nex_prev = false;
+                 constexpr bool write_to_store     = true;
+@@ -219,6 +227,14 @@ static __global__ void mm_ids_helper(
+         return;
+     }
+ 
++    if (expert < 0) {
++        // the seams inside the skipped slots get empty tiles, which the matmul kernels skip
++        for (int col = 0; col < n_dumped; col += tile_width.z) {
++            tile_spec[fastdiv(col, tile_width)] = {0, 0, 0, /*padding =*/ 0};
++        }
++        return;
++    }
++
+     int col_low  = nex_prev;
+     int col_high = nex_prev + min(int(tile_width.z), n_dumped);
+ 
+@@ -252,7 +268,7 @@ static void launch_mm_ids_helper(
+ 
+     const uint3 tile_width_fd = init_fastdiv_values(tile_width);
+ 
+-    const dim3 num_blocks(n_experts, 1, 1);
++    const dim3 num_blocks(n_experts + 1, 1, 1); // + block 0 for the skipped slots
+     const dim3 block_size(warp_size, 1, 1);
+     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
+     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
+@@ -302,3 +318,32 @@ void ggml_cuda_launch_mm_ids_helper(
+             break;
+     }
+ }
++
++// mm_ids_helper gives the skipped slots no tile, so the matmul leaves their dst rows unwritten
++static __global__ void mm_ids_zero_skipped(const int32_t * __restrict__ ids, float * __restrict__ dst,
++        const int n_expert_used, const int si1, const int ne0, const int64_t s1, const int64_t s2) {
++    const int it  = blockIdx.x / n_expert_used;
++    const int iex = blockIdx.x - it*n_expert_used;
++    if (ids[it*si1 + iex] >= 0) {
++        return;
++    }
++    float * row = dst + it*s2 + iex*s1;
++    for (int i = threadIdx.x; i < ne0; i += blockDim.x) {
++        row[i] = 0.0f;
++    }
++}
++
++void ggml_cuda_mm_ids_zero_skipped(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream) {
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
++    const int n_expert_used = ids->ne[0];
++    const int n_tokens      = ids->ne[1];
++    GGML_ASSERT(dst->ne[1] == n_expert_used && dst->ne[2] == n_tokens);
++    const int64_t n_rows = (int64_t) n_tokens*n_expert_used;
++    GGML_ASSERT(n_rows < INT_MAX);
++    if (n_rows == 0) {
++        return;
++    }
++    mm_ids_zero_skipped<<<(int) n_rows, 256, 0, stream>>>((const int32_t *) ids->data, (float *) dst->data,
++        n_expert_used, ids->nb[1]/sizeof(int32_t), dst->ne[0], dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
++}
+diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
+index dc878a71c..807f99ca3 100644
+--- a/ggml/src/ggml-cuda/mmid.cuh
++++ b/ggml/src/ggml-cuda/mmid.cuh
+@@ -14,3 +14,6 @@ void ggml_cuda_launch_mm_ids_helper(
+         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
+         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream);
++
++// zeroes the dst rows of MUL_MAT_ID slots with a negative id (ggml.h: such a slot is skipped and its row is zero)
++void ggml_cuda_mm_ids_zero_skipped(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream);
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index dac35deb7..24d77d22f 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -400,6 +400,7 @@ void ggml_cuda_mul_mat_q(
+         ntj, J_best, fusion_device};
+ 
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
++    ggml_cuda_mm_ids_zero_skipped(ids, dst, stream);
+ }
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

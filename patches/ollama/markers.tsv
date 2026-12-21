@@ -75,8 +75,6 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 167	hip	ggml/src/ggml-cuda/fattn-gcn4-decode.cuh	static bool ggml_cuda_flash_attn_ext_gcn4_decode_applies(	1
 158	cpu	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
 158	hip	src/llama-graph.cpp	getenv("LLAMA_MTP_DRAFT_VOCAB")	1
-159	cpu	src/llama-moe-cache.cpp	static constexpr int64_t fixed_max_tokens = 4;	1
-159	hip	src/llama-moe-cache.cpp	static constexpr int64_t fixed_max_tokens = 4;	1
 160	hip	ggml/src/ggml-cuda/mmvf.cu	getenv("GGML_CUDA_GCN4_BF16_MMVF")	1
 160	hip	ggml/src/ggml-cuda/mmvf.cuh	struct ggml_cuda_mmvf_gcn4_epilogue {	1
 161	cpu	src/models/qwen4exp.cpp	moe_overlap = ffn_shexp;	1
@@ -117,3 +115,11 @@ perplexity-sed	cpu	tools/perplexity/perplexity.cpp	common_tokenize(ctx, params.p
 191	hip	src/llama-moe-cache.cpp	lora_weights = lora_weights || !lora.first->ab_map.empty();	1
 192	cpu	tools/server/server-context.cpp	static constexpr uint32_t SLOT_LORA_MAGIC   = 0x41524c53;	1
 192	cpu	tools/server/server-context.cpp	const size_t nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft, *slot);	1
+193	hip	ggml/src/ggml-cuda/mmid.cu	const int expert = int(blockIdx.x) - 1;	1
+193	hip	ggml/src/ggml-cuda/mmid.cu	void ggml_cuda_mm_ids_zero_skipped(	1
+193	hip	ggml/src/ggml-cuda/mmq.cu	ggml_cuda_mm_ids_zero_skipped(ids, dst, stream);	1
+193	hip	ggml/src/ggml-cuda/mmid-f32.cuh	ggml_cuda_mm_ids_zero_skipped(ids, dst, stream);	1
+194	cpu	src/llama-moe-cache.cpp	getenv("LLAMA_MOE_FIXED_MAX_TOKENS")	1
+194	cpu	src/llama-moe-cache.cpp	static bool skips_ids_any_batch(const layer & l) {	1
+194	hip	src/llama-moe-cache.cpp	getenv("LLAMA_MOE_FIXED_MAX_TOKENS")	1
+194	hip	src/llama-moe-cache.cpp	static bool skips_ids_any_batch(const layer & l) {	1
