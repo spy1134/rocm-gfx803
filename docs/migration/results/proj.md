@@ -23,7 +23,7 @@ The projection gives the LoRA's divergence and costs 1.7-2.7% of the generation 
 
 ## KL divergence
 
-Against the CPU logits of OpenUncensored's own Q4_K_M file (`b9/gate/base-c512.bin`: 8 x 512 tokens of chat text),
+Against the CPU logits of OpenUncensored's own Q4_K_M file (8 x 512 tokens of chat text),
 on the card, `-fitt 1536`, f16 KV cache (as the reference).
 
 | Configuration | default batch | `-ub 1` |
